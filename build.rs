@@ -1,0 +1,14 @@
+fn main() {
+    // The core's own gRPC API, client side only. proto/ is a copy of hiddify-core's v2/hcore and
+    // v2/hcommon protos: copy them again when the core's API changes.
+    tonic_prost_build::configure()
+        .build_server(false)
+        .compile_protos(&["proto/v2/hcore/hcore_service.proto"], &["proto"])
+        .expect("compile the core's protos");
+
+    slint_build::compile_with_config(
+        "ui/app.slint",
+        slint_build::CompilerConfiguration::new().with_style("fluent".into()),
+    )
+    .expect("compile the UI");
+}

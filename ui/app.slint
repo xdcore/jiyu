@@ -1,0 +1,511 @@
+import { LineEdit, Switch, ComboBox, ScrollView, TextEdit, Button, Palette } from "std-widgets.slint";
+
+// Blue on black, from the logo; light mode keeps the same blues.
+export global Theme {
+    in-out property <bool> dark: true;
+    out property <color> bg: dark ? #0a0e15 : #f2f6fa;
+    out property <color> surface: dark ? #101722 : #ffffff;
+    out property <color> border: dark ? #1b2838 : #d3dee9;
+    out property <color> text: dark ? #e6eef5 : #0d1622;
+    out property <color> muted: dark ? #7d8da1 : #5b6b7e;
+    out property <color> accent: #22d3ee;
+    out property <color> accent2: #1e90e8;
+    out property <color> danger: #ff5c7a;
+}
+
+component Card inherits Rectangle {
+    in property <string> title;
+    background: Theme.surface;
+    border-radius: 14px;
+    border-width: 1px;
+    border-color: Theme.border;
+    VerticalLayout {
+        padding: 16px;
+        spacing: 14px;
+        Text {
+            text: root.title;
+            color: Theme.accent;
+            font-size: 12px;
+            font-weight: 700;
+            letter-spacing: 2px;
+        }
+        @children
+    }
+}
+
+component Field inherits VerticalLayout {
+    in property <string> label;
+    spacing: 6px;
+    Text {
+        text: root.label;
+        color: Theme.muted;
+        font-size: 12px;
+    }
+    @children
+}
+
+component SwitchRow inherits HorizontalLayout {
+    in property <string> text;
+    in-out property <bool> checked;
+    callback toggled();
+    alignment: space-between;
+    Text {
+        text: root.text;
+        color: Theme.text;
+        vertical-alignment: center;
+    }
+    Switch {
+        checked <=> root.checked;
+        toggled => { root.toggled(); }
+    }
+}
+
+component Hamburger inherits Rectangle {
+    callback clicked();
+    width: 38px;
+    height: 38px;
+    border-radius: 10px;
+    background: ta.has-hover ? Theme.surface : transparent;
+    for i in 3: Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: parent.height / 2 - 7px + i * 6px;
+        width: 18px;
+        height: 2px;
+        border-radius: 1px;
+        background: Theme.accent;
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component MenuItem inherits Rectangle {
+    in property <string> text;
+    in property <bool> active;
+    callback clicked();
+    height: 44px;
+    border-radius: 10px;
+    background: root.active ? Theme.accent.with-alpha(0.12) : ta.has-hover ? Theme.border : transparent;
+    Rectangle {
+        x: 0;
+        width: 3px;
+        height: 22px;
+        border-radius: 2px;
+        background: root.active ? Theme.accent : transparent;
+        drop-shadow-color: root.active ? Theme.accent : transparent;
+        drop-shadow-blur: 6px;
+    }
+    Text {
+        x: 18px;
+        text: root.text;
+        color: root.active ? Theme.accent : Theme.text;
+        font-weight: root.active ? 700 : 400;
+        vertical-alignment: center;
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component IconButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    callback clicked();
+    width: 38px;
+    height: 38px;
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: ta.has-hover && root.enabled ? Theme.accent : Theme.border;
+    background: Theme.surface;
+    opacity: root.enabled ? 1 : 0.4;
+    Text {
+        text: root.text;
+        color: Theme.accent;
+        font-size: 20px;
+    }
+    ta := TouchArea {
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { if root.enabled { root.clicked(); } }
+    }
+}
+
+component PowerButton inherits Rectangle {
+    // off, connecting, on, stopping
+    in property <string> state;
+    callback clicked();
+    property <bool> on: state == "on";
+    property <bool> busy: state == "connecting" || state == "stopping";
+    width: 76px;
+    height: 76px;
+    border-radius: self.width / 2;
+    background: on ? @linear-gradient(135deg, Theme.accent 0%, Theme.accent2 100%) : Theme.surface;
+    border-width: on ? 0px : 2px;
+    border-color: Theme.accent;
+    drop-shadow-color: on || busy ? Theme.accent.with-alpha(0.7) : Theme.accent.with-alpha(0.15);
+    drop-shadow-blur: on ? 28px : 12px;
+    // pulses only while busy: animation-tick() redraws every frame, so it is never read at rest
+    opacity: busy ? 0.55 + 0.45 * Math.abs(Math.sin(animation-tick() / 1s * 180deg)) : 1;
+    Path {
+        width: 30px;
+        height: 30px;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        commands: "M 12 3 L 12 12 M 6.3 6.3 A 8 8 0 1 0 17.7 6.3";
+        stroke: root.on ? #06121c : Theme.accent;
+        stroke-width: 2.4px;
+        fill: transparent;
+    }
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => { if !root.busy { root.clicked(); } }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "Jiyu";
+    icon: @image-url("../assets/icon.png");
+    preferred-width: 420px;
+    preferred-height: 740px;
+    min-width: 340px;
+    min-height: 560px;
+    background: Theme.bg;
+    default-font-size: 14px;
+
+    in-out property <bool> dark <=> Theme.dark;
+    init => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
+    changed dark => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
+
+    // 0 home, 1 settings
+    in-out property <int> page: 0;
+    in-out property <bool> menu-open: false;
+
+    // home
+    in property <[string]> profiles;
+    in-out property <int> profile-index;
+    in property <string> state: "off";
+    in property <string> status-text: "Disconnected";
+    in property <string> up: "0 B/s";
+    in property <string> down: "0 B/s";
+    in property <string> message;
+    in-out property <bool> adding;
+    in property <string> add-error;
+    callback toggle-connection();
+    callback select-profile(int);
+    callback add-profile(string, string);
+    callback delete-profile();
+
+    // settings
+    in-out property <bool> start-on-login;
+    in-out property <string> url-test;
+    in-out property <string> remote-dns;
+    in-out property <string> direct-dns;
+    in-out property <bool> fake-dns;
+    in property <[string]> noise-levels;
+    in-out property <int> noise-index;
+    in-out property <string> noise-count;
+    in-out property <string> noise-size;
+    in-out property <string> noise-delay;
+    callback settings-changed();
+
+    VerticalLayout {
+        HorizontalLayout {
+            padding: 12px;
+            padding-bottom: 8px;
+            spacing: 10px;
+            alignment: start;
+            Hamburger {
+                clicked => { root.menu-open = true; }
+            }
+            VerticalLayout {
+                alignment: center;
+                Image {
+                    source: @image-url("../assets/logo-mark.png");
+                    height: 30px;
+                    width: 26px;
+                }
+            }
+            Text {
+                text: root.page == 0 ? "JIYU" : "SETTINGS";
+                color: Theme.text;
+                font-size: 18px;
+                font-weight: 700;
+                letter-spacing: 5px;
+                vertical-alignment: center;
+            }
+        }
+        Rectangle {
+            height: 1px;
+            background: Theme.border;
+        }
+
+        if root.page == 0: Rectangle {
+            vertical-stretch: 1;
+            VerticalLayout {
+                width: parent.width;
+                height: parent.height;
+                padding: 20px;
+                spacing: 10px;
+                Text {
+                    text: "PROFILE";
+                    color: Theme.muted;
+                    font-size: 12px;
+                    letter-spacing: 2px;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    ComboBox {
+                        horizontal-stretch: 1;
+                        model: root.profiles.length > 0 ? root.profiles : ["No profile"];
+                        enabled: root.profiles.length > 0 && root.state == "off";
+                        current-index <=> root.profile-index;
+                        selected => { root.select-profile(self.current-index); }
+                    }
+                    IconButton {
+                        text: "+";
+                        enabled: root.state == "off";
+                        clicked => { root.adding = true; }
+                    }
+                    IconButton {
+                        text: "−";
+                        enabled: root.profiles.length > 0 && root.state == "off";
+                        clicked => { root.delete-profile(); }
+                    }
+                }
+                if root.profiles.length == 0: Text {
+                    text: "Add a WireGuard profile with +";
+                    color: Theme.muted;
+                    font-size: 12px;
+                }
+
+                VerticalLayout {
+                    vertical-stretch: 1;
+                    alignment: center;
+                    spacing: 14px;
+                    Image {
+                        source: @image-url("../assets/logo-mark.png");
+                        height: 150px;
+                        opacity: root.state == "on" ? 1 : 0.3;
+                        animate opacity { duration: 400ms; }
+                    }
+                    Text {
+                        text: root.status-text;
+                        color: root.state == "on" ? Theme.accent : Theme.text;
+                        font-size: 22px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                    }
+                    if root.state == "on": Text {
+                        text: "↑ " + root.up + "     ↓ " + root.down;
+                        color: Theme.muted;
+                        horizontal-alignment: center;
+                    }
+                    if root.message != "": Text {
+                        text: root.message;
+                        color: Theme.danger;
+                        wrap: word-wrap;
+                        horizontal-alignment: center;
+                    }
+                }
+                // room for the power button
+                Rectangle { height: 70px; }
+            }
+            PowerButton {
+                x: parent.width - self.width - 24px;
+                y: parent.height - self.height - 24px;
+                state: root.state;
+                clicked => { root.toggle-connection(); }
+            }
+        }
+
+        if root.page == 1: ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                padding: 20px;
+                spacing: 16px;
+                Card {
+                    title: "GENERAL";
+                    Field {
+                        label: "URL test";
+                        LineEdit {
+                            text <=> root.url-test;
+                            placeholder-text: "https://1.1.1.1";
+                            edited => { root.settings-changed(); }
+                        }
+                    }
+                    SwitchRow {
+                        text: "Dark mode";
+                        checked <=> root.dark;
+                        toggled => { root.settings-changed(); }
+                    }
+                    SwitchRow {
+                        text: "Start when I log in";
+                        checked <=> root.start-on-login;
+                        toggled => { root.settings-changed(); }
+                    }
+                }
+                Card {
+                    title: "DNS";
+                    Field {
+                        label: "Remote DNS";
+                        LineEdit {
+                            text <=> root.remote-dns;
+                            placeholder-text: "1.1.1.1";
+                            edited => { root.settings-changed(); }
+                        }
+                    }
+                    Field {
+                        label: "Domestic DNS";
+                        LineEdit {
+                            text <=> root.direct-dns;
+                            placeholder-text: "1.1.1.1";
+                            edited => { root.settings-changed(); }
+                        }
+                    }
+                    SwitchRow {
+                        text: "Fake DNS";
+                        checked <=> root.fake-dns;
+                        toggled => { root.settings-changed(); }
+                    }
+                }
+                Card {
+                    title: "UDP NOISE";
+                    Text {
+                        text: "Fake packets before each handshake of WireGuard and the other UDP protocols, so a filter that blocks them by their first packets lets them through.";
+                        color: Theme.muted;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                    Field {
+                        label: "Level";
+                        ComboBox {
+                            model: root.noise-levels;
+                            current-index <=> root.noise-index;
+                            selected => { root.settings-changed(); }
+                        }
+                    }
+                    if root.noise-levels[root.noise-index] == "custom": Field {
+                        label: "Packets (count, or a range like 2-4)";
+                        LineEdit {
+                            text <=> root.noise-count;
+                            edited => { root.settings-changed(); }
+                        }
+                    }
+                    if root.noise-levels[root.noise-index] == "custom": Field {
+                        label: "Size in bytes (like 48-190)";
+                        LineEdit {
+                            text <=> root.noise-size;
+                            edited => { root.settings-changed(); }
+                        }
+                    }
+                    if root.noise-levels[root.noise-index] == "custom": Field {
+                        label: "Delay in ms";
+                        LineEdit {
+                            text <=> root.noise-delay;
+                            edited => { root.settings-changed(); }
+                        }
+                    }
+                }
+                Text {
+                    text: "Changes apply on the next connect.";
+                    color: Theme.muted;
+                    font-size: 12px;
+                    horizontal-alignment: center;
+                }
+            }
+        }
+    }
+
+    // the side menu: a dimmed backdrop that closes it, and the panel sliding in from the left
+    if root.menu-open: Rectangle {
+        background: #00000080;
+        TouchArea {
+            clicked => { root.menu-open = false; }
+        }
+    }
+    Rectangle {
+        width: 240px;
+        x: root.menu-open ? 0 : -self.width - 30px;
+        animate x { duration: 180ms; easing: ease-out; }
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: Theme.border;
+        drop-shadow-color: Theme.accent.with-alpha(0.25);
+        drop-shadow-blur: 24px;
+        // swallows clicks, so the backdrop under the panel does not close it
+        TouchArea { }
+        VerticalLayout {
+            padding: 12px;
+            spacing: 6px;
+            alignment: start;
+            HorizontalLayout {
+                spacing: 10px;
+                padding-bottom: 14px;
+                alignment: start;
+                Hamburger {
+                    clicked => { root.menu-open = false; }
+                }
+                Text {
+                    text: "JIYU";
+                    color: Theme.text;
+                    font-size: 18px;
+                    font-weight: 700;
+                    letter-spacing: 5px;
+                    vertical-alignment: center;
+                }
+            }
+            MenuItem {
+                text: "Home";
+                active: root.page == 0;
+                clicked => {
+                    root.page = 0;
+                    root.menu-open = false;
+                }
+            }
+            MenuItem {
+                text: "Settings";
+                active: root.page == 1;
+                clicked => {
+                    root.page = 1;
+                    root.menu-open = false;
+                }
+            }
+        }
+    }
+
+    if root.adding: Rectangle {
+        background: #000000a0;
+        TouchArea { }
+        Card {
+            title: "ADD WIREGUARD PROFILE";
+            x: 20px;
+            width: parent.width - 40px;
+            height: min(parent.height - 80px, 440px);
+            y: (parent.height - self.height) / 2;
+            name := LineEdit { placeholder-text: "Name"; }
+            config := TextEdit {
+                vertical-stretch: 1;
+                placeholder-text: "Paste a WireGuard config ([Interface] … [Peer] …) or a wg:// link";
+            }
+            if root.add-error != "": Text {
+                text: root.add-error;
+                color: Theme.danger;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+                Button {
+                    text: "Cancel";
+                    clicked => { root.adding = false; }
+                }
+                Button {
+                    text: "Save";
+                    primary: true;
+                    clicked => { root.add-profile(name.text, config.text); }
+                }
+            }
+        }
+    }
+}
