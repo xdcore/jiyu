@@ -1,4 +1,52 @@
-import { LineEdit, Switch, ComboBox, ScrollView, TextEdit, Button, Palette } from "std-widgets.slint";
+import { LineEdit, Switch, ComboBox, ScrollView, TextEdit, Button, Palette, ProgressIndicator, CheckBox, ListView } from "std-widgets.slint";
+
+// A config of the selected profile, as its list shows it.
+export struct ConfigItem {
+    name: string,
+    summary: string,
+}
+
+// A value of a config, on its page: where it is (keys with dots), its text, and string, number,
+// bool or list.
+export struct ConfigFieldItem {
+    path: string,
+    text: string,
+    kind: string,
+}
+
+// A routing rule as the rule list shows it.
+export struct RuleItem {
+    name: string,
+    // its outbound's label, and proxy, direct or block for its colour
+    outbound: string,
+    kind: string,
+    summary: string,
+    enabled: bool,
+    builtin: bool,
+}
+
+// A list field of the rule page: one value per line.
+export struct RuleField {
+    label: string,
+    hint: string,
+    text: string,
+    lines: int,
+}
+
+export struct Choice {
+    label: string,
+    on: bool,
+}
+
+// A rule-set file of the routing rules, as the routing page lists it.
+export struct RuleSetRow {
+    name: string,
+    status: string,
+    done: bool,
+    // being downloaded now; progress is 0..1, or below 0 while the size is unknown
+    active: bool,
+    progress: float,
+}
 
 // Blue on black, from the logo; light mode keeps the same blues.
 export global Theme {
@@ -11,6 +59,7 @@ export global Theme {
     out property <color> accent: #22d3ee;
     out property <color> accent2: #1e90e8;
     out property <color> danger: #ff5c7a;
+    out property <color> ok: #34d399;
 }
 
 component Card inherits Rectangle {
@@ -22,7 +71,7 @@ component Card inherits Rectangle {
     VerticalLayout {
         padding: 16px;
         spacing: 14px;
-        Text {
+        if root.title != "": Text {
             text: root.title;
             color: Theme.accent;
             font-size: 12px;
@@ -30,6 +79,226 @@ component Card inherits Rectangle {
             letter-spacing: 2px;
         }
         @children
+    }
+}
+
+// One settings section in the settings list: opens its page.
+component SectionRow inherits Rectangle {
+    in property <string> title;
+    in property <string> description;
+    callback clicked();
+    min-height: 72px;
+    background: Theme.surface;
+    border-radius: 14px;
+    border-width: 1px;
+    border-color: ta.has-hover ? Theme.accent : Theme.border;
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 12px;
+        padding-top: 12px;
+        padding-bottom: 12px;
+        spacing: 12px;
+        VerticalLayout {
+            alignment: center;
+            spacing: 4px;
+            Text {
+                text: root.title;
+                color: Theme.text;
+                font-size: 15px;
+                font-weight: 600;
+            }
+            Text {
+                text: root.description;
+                color: Theme.muted;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            Path {
+                width: 18px;
+                height: 18px;
+                viewbox-width: 24;
+                viewbox-height: 24;
+                commands: "M 9 5 L 16 12 L 9 19";
+                stroke: Theme.accent;
+                stroke-width: 2px;
+                fill: transparent;
+            }
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// A text box as tall as its text, wrapped lines included, so nothing is cut off.
+component ListEdit inherits Rectangle {
+    in property <string> initial;
+    in property <string> placeholder;
+    in property <bool> read-only;
+    callback edited(string);
+    height: max(44px, measure.preferred-height + 24px);
+    // the same text at the box's inner width, never shown: its height is the box's
+    measure := Text {
+        visible: false;
+        width: root.width - 28px;
+        text: box.text == "" ? " " : box.text;
+        wrap: word-wrap;
+    }
+    box := TextEdit {
+        width: root.width;
+        height: root.height;
+        text: root.initial;
+        placeholder-text: root.placeholder;
+        read-only: root.read-only;
+        wrap: word-wrap;
+        edited(text) => { root.edited(text); }
+    }
+}
+
+// Three dots: opens a menu.
+component DotsButton inherits Rectangle {
+    in property <bool> enabled: true;
+    callback clicked();
+    width: 38px;
+    height: 38px;
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: ta.has-hover && root.enabled ? Theme.accent : Theme.border;
+    background: Theme.surface;
+    opacity: root.enabled ? 1 : 0.4;
+    for i in 3: Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: parent.height / 2 - 8px + i * 6px;
+        width: 4px;
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.accent;
+    }
+    ta := TouchArea {
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { if root.enabled { root.clicked(); } }
+    }
+}
+
+component MenuRow inherits Rectangle {
+    in property <string> text;
+    in property <bool> danger;
+    callback clicked();
+    height: 40px;
+    border-radius: 8px;
+    background: ta.has-hover ? Theme.border : transparent;
+    Text {
+        x: 14px;
+        text: root.text;
+        color: root.danger ? Theme.danger : Theme.text;
+        vertical-alignment: center;
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// A rule of the routing page: its outbound in its colour, its name and what it matches; opens its page.
+component RuleCard inherits Rectangle {
+    in property <RuleItem> item;
+    // how far it is dragged from its place, while it is
+    in property <length> offset;
+    in property <bool> dragging;
+    callback clicked();
+    callback toggled(bool);
+    callback dragged(length);
+    callback dropped();
+    background: Theme.surface;
+    border-radius: 14px;
+    border-width: 1px;
+    border-color: ta.has-hover || root.dragging ? Theme.accent : Theme.border;
+    drop-shadow-color: root.dragging ? Theme.accent.with-alpha(0.4) : transparent;
+    drop-shadow-blur: 16px;
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    HorizontalLayout {
+        padding: 14px;
+        padding-left: 6px;
+        spacing: 10px;
+        // the drag handle: the card follows the pointer, and drops where it is let go
+        Rectangle {
+            width: 28px;
+            for i in 3: Rectangle {
+                x: (parent.width - self.width) / 2;
+                y: parent.height / 2 - 6px + i * 5px;
+                width: 14px;
+                height: 2px;
+                border-radius: 1px;
+                background: handle.has-hover || root.dragging ? Theme.accent : Theme.muted;
+            }
+            handle := TouchArea {
+                mouse-cursor: root.dragging ? grabbing : grab;
+                // the pointer's place in the handle moves with the card: add where the card already is
+                moved => { if self.pressed { root.dragged(root.offset + self.mouse-y - self.pressed-y); } }
+                pointer-event(e) => {
+                    if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel { root.dropped(); }
+                }
+            }
+        }
+        VerticalLayout {
+            spacing: 3px;
+            alignment: center;
+            Text {
+                text: root.item.outbound + (root.item.builtin ? "  ·  built-in" : "");
+                color: root.item.kind == "block" ? Theme.danger : root.item.kind == "direct" ? Theme.ok : Theme.accent;
+                font-size: 11px;
+                font-weight: 700;
+                letter-spacing: 1px;
+            }
+            Text {
+                text: root.item.name;
+                color: root.item.enabled ? Theme.text : Theme.muted;
+                font-size: 15px;
+                font-weight: 600;
+            }
+            if root.item.summary != "": Text {
+                text: root.item.summary;
+                color: Theme.muted;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            Switch {
+                checked: root.item.enabled;
+                toggled => { root.toggled(self.checked); }
+            }
+        }
+    }
+}
+
+component BackButton inherits Rectangle {
+    callback clicked();
+    width: 38px;
+    height: 38px;
+    border-radius: 10px;
+    background: ta.has-hover ? Theme.surface : transparent;
+    Path {
+        width: 20px;
+        height: 20px;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        commands: "M 15 5 L 8 12 L 15 19";
+        stroke: Theme.accent;
+        stroke-width: 2.2px;
+        fill: transparent;
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
     }
 }
 
@@ -180,6 +449,11 @@ export component AppWindow inherits Window {
     // 0 home, 1 settings
     in-out property <int> page: 0;
     in-out property <bool> menu-open: false;
+    // in settings: -1 the list of sections, 0 general, 1 DNS, 2 UDP noise, 3 routing; the menu always opens the list
+    in-out property <int> section: -1;
+    property <bool> in-section: root.page == 1 && root.section >= 0;
+    // 4 is a rule of the routing page, whose back goes to the routing page
+    property <[string]> section-titles: ["GENERAL", "DNS", "UDP NOISE", "ROUTING", "RULE", "MHR"];
 
     // home
     in property <[string]> profiles;
@@ -190,15 +464,86 @@ export component AppWindow inherits Window {
     in property <string> down: "0 B/s";
     in property <string> message;
     in-out property <bool> adding;
-    in property <string> add-error;
+    in-out property <string> add-error;
     callback toggle-connection();
     callback select-profile(int);
     callback add-profile(string, string);
     callback delete-profile();
+    // the profile dialog: -1 adds a profile, else edits that one
+    in-out property <int> editing: -1;
+    in-out property <string> dialog-name;
+    in-out property <string> dialog-content;
+    in-out property <bool> confirm-delete;
+    // the selected profile is a subscription, which can be downloaded again
+    in property <bool> profile-remote;
+    callback edit-profile();
+    callback update-profile();
+    in-out property <string> dialog-user-agent;
+    in-out property <int> dialog-route;
+    in property <[string]> route-labels;
+    // what the subscription says is left
+    in property <string> profile-usage;
+    // the selected profile's configs, the one picked, and the list over Home
+    in property <[ConfigItem]> configs;
+    in-out property <int> picked;
+    in property <string> picked-name;
+    in property <string> picked-summary;
+    in-out property <bool> configs-open;
+    callback pick-config(int);
+    callback edit-config(int);
+    // the config page
+    in property <string> config-title;
+    in property <string> config-summary;
+    in property <[ConfigFieldItem]> config-fields;
+    in property <string> config-error;
+    callback config-field-edited(int, string);
+    // MHR
+    in-out property <string> mhr-ids;
+    in-out property <string> mhr-key;
+    in-out property <string> mhr-worker;
+    in-out property <string> mhr-front;
+    in-out property <string> mhr-names;
+    in property <string> mhr-note;
+    callback mhr-new-key();
+    callback mhr-save-script(string);
 
     // settings
     in-out property <bool> start-on-login;
     in-out property <string> url-test;
+    // the current app's test addresses, then Custom
+    in property <[string]> url-presets;
+    in-out property <int> url-test-index;
+    in property <[string]> ipv6-modes;
+    in property <[string]> ipv6-notes;
+    in-out property <int> ipv6-index;
+    in property <[RuleItem]> rules;
+    // the rule being dragged, how far, and a card's height with the gap, to count places by
+    property <int> drag-index: -1;
+    property <length> drag-offset;
+    property <length> drag-step: 1px;
+    // moves rule i by this many places, rounded
+    callback move-rule-by(int, float);
+    callback open-rule(int);
+    callback add-rule();
+    callback rule-toggled(int, bool);
+    // the rule page
+    in property <bool> rule-builtin;
+    in-out property <string> rule-name;
+    in-out property <bool> rule-enabled;
+    in property <[string]> outbound-labels;
+    in-out property <int> rule-outbound;
+    in property <[string]> network-labels;
+    in-out property <int> rule-network;
+    in property <[Choice]> rule-protocols;
+    in property <[RuleField]> rule-fields;
+    callback rule-edited();
+    callback rule-field-edited(int, string);
+    callback rule-protocol-toggled(int, bool);
+    callback duplicate-rule();
+    callback delete-rule();
+    in property <[RuleSetRow]> rule-sets;
+    in property <bool> downloading;
+    callback download-rule-sets();
     in-out property <string> remote-dns;
     in-out property <string> direct-dns;
     in-out property <bool> fake-dns;
@@ -215,8 +560,15 @@ export component AppWindow inherits Window {
             padding-bottom: 8px;
             spacing: 10px;
             alignment: start;
-            Hamburger {
+            if !root.in-section && root.page != 2: Hamburger {
                 clicked => { root.menu-open = true; }
+            }
+            if root.in-section: BackButton {
+                clicked => { root.section = root.section == 4 ? 3 : -1; }
+            }
+            // a config's page goes back to Home
+            if root.page == 2: BackButton {
+                clicked => { root.page = 0; }
             }
             VerticalLayout {
                 alignment: center;
@@ -227,7 +579,7 @@ export component AppWindow inherits Window {
                 }
             }
             Text {
-                text: root.page == 0 ? "JIYU" : "SETTINGS";
+                text: root.page == 0 ? "JIYU" : root.page == 2 ? "CONFIG" : root.in-section ? root.section-titles[root.section] : "SETTINGS";
                 color: Theme.text;
                 font-size: 18px;
                 font-weight: 700;
@@ -265,16 +617,61 @@ export component AppWindow inherits Window {
                     IconButton {
                         text: "+";
                         enabled: root.state == "off";
-                        clicked => { root.adding = true; }
+                        clicked => {
+                            root.editing = -1;
+                            root.dialog-name = "";
+                            root.dialog-content = "";
+                            root.dialog-user-agent = "";
+                            root.dialog-route = 0;
+                            root.add-error = "";
+                            root.adding = true;
+                        }
                     }
-                    IconButton {
-                        text: "−";
+                    dots := DotsButton {
                         enabled: root.profiles.length > 0 && root.state == "off";
-                        clicked => { root.delete-profile(); }
+                        clicked => { menu.show(); }
+                        menu := PopupWindow {
+                            x: parent.width - self.width;
+                            y: parent.height + 6px;
+                            width: 170px;
+                            Rectangle {
+                                background: Theme.surface;
+                                border-radius: 10px;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                drop-shadow-color: #00000080;
+                                drop-shadow-blur: 12px;
+                                VerticalLayout {
+                                    padding: 6px;
+                                    MenuRow {
+                                        text: "Edit";
+                                        clicked => {
+                                            root.edit-profile();
+                                            root.adding = true;
+                                        }
+                                    }
+                                    if root.profile-remote: MenuRow {
+                                        text: "Update";
+                                        clicked => { root.update-profile(); }
+                                    }
+                                    MenuRow {
+                                        text: "Delete";
+                                        danger: true;
+                                        clicked => { root.confirm-delete = true; }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
+                if root.profile-usage != "": Text {
+                    text: root.profile-usage;
+                    color: Theme.accent;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
                 if root.profiles.length == 0: Text {
-                    text: "Add a WireGuard profile with +";
+                    text: "Add a profile with +: a subscription link, share links or a config";
                     color: Theme.muted;
                     font-size: 12px;
                 }
@@ -311,6 +708,55 @@ export component AppWindow inherits Window {
                 // room for the power button
                 Rectangle { height: 70px; }
             }
+            // the picked config, beside the power button: opens the profile's configs
+            if root.configs.length > 0: Rectangle {
+                x: 20px;
+                y: parent.height - 24px - 38px - self.height / 2;
+                width: parent.width - 20px - 24px - 76px - 14px;
+                height: 58px;
+                background: Theme.surface;
+                border-radius: 14px;
+                border-width: 1px;
+                border-color: bar.has-hover ? Theme.accent : Theme.border;
+                bar := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.configs-open = true; }
+                }
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 12px;
+                    spacing: 8px;
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 2px;
+                        Text {
+                            text: root.picked-name;
+                            color: Theme.text;
+                            font-weight: 600;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: root.picked-summary + "  ·  " + root.configs.length + " configs";
+                            color: Theme.muted;
+                            font-size: 11px;
+                            overflow: elide;
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Path {
+                            width: 14px;
+                            height: 14px;
+                            viewbox-width: 24;
+                            viewbox-height: 24;
+                            commands: "M 5 15 L 12 8 L 19 15";
+                            stroke: Theme.accent;
+                            stroke-width: 2.4px;
+                            fill: transparent;
+                        }
+                    }
+                }
+            }
             PowerButton {
                 x: parent.width - self.width - 24px;
                 y: parent.height - self.height - 24px;
@@ -319,21 +765,102 @@ export component AppWindow inherits Window {
             }
         }
 
-        if root.page == 1: ScrollView {
+        // a config's page: every value of it, each editable
+        if root.page == 2: ScrollView {
             vertical-stretch: 1;
             VerticalLayout {
                 padding: 20px;
                 spacing: 16px;
+                alignment: start;
                 Card {
-                    title: "GENERAL";
-                    Field {
-                        label: "URL test";
-                        LineEdit {
-                            text <=> root.url-test;
-                            placeholder-text: "https://1.1.1.1";
-                            edited => { root.settings-changed(); }
+                    Text {
+                        text: root.config-title;
+                        color: Theme.text;
+                        font-size: 17px;
+                        font-weight: 700;
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: root.config-summary;
+                        color: Theme.muted;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                    if root.config-error != "": Text {
+                        text: root.config-error;
+                        color: Theme.danger;
+                        wrap: word-wrap;
+                    }
+                }
+                Card {
+                    for f[i] in root.config-fields: VerticalLayout {
+                        spacing: 6px;
+                        if f.kind == "bool": SwitchRow {
+                            text: f.path;
+                            checked: f.text == "true";
+                            toggled => { root.config-field-edited(i, self.checked ? "true" : "false"); }
+                        }
+                        if f.kind != "bool": Text {
+                            text: f.path + (f.kind == "list" ? "  (one per line)" : "");
+                            color: Theme.muted;
+                            font-size: 12px;
+                        }
+                        if f.kind != "bool": ListEdit {
+                            initial: f.text;
+                            edited(text) => { root.config-field-edited(i, text); }
                         }
                     }
+                }
+                Text {
+                    text: "Saved as you type; a profile's update downloads it again and replaces your changes.";
+                    color: Theme.muted;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
+                }
+            }
+        }
+
+        if root.page == 1 && root.section == -1: VerticalLayout {
+            vertical-stretch: 1;
+            padding: 20px;
+            spacing: 12px;
+            alignment: start;
+            SectionRow {
+                title: "General";
+                description: "Theme, start on login, URL test, IPv6";
+                clicked => { root.section = 0; }
+            }
+            SectionRow {
+                title: "DNS";
+                description: "Remote and domestic servers, fake DNS";
+                clicked => { root.section = 1; }
+            }
+            SectionRow {
+                title: "Routing";
+                description: "Rules: direct, block or proxy, and their rule-set files";
+                clicked => { root.section = 3; }
+            }
+            SectionRow {
+                title: "UDP noise";
+                description: "Fake packets before WireGuard handshakes";
+                clicked => { root.section = 2; }
+            }
+            SectionRow {
+                title: "MHR";
+                description: "Your Google Apps Script: a way to update subscriptions when only Google is reachable";
+                clicked => { root.section = 5; }
+            }
+        }
+
+        if root.in-section: ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                padding: 20px;
+                spacing: 16px;
+                // the page's own height, not stretched to the window's
+                alignment: start;
+                if root.section == 0: Card {
                     SwitchRow {
                         text: "Dark mode";
                         checked <=> root.dark;
@@ -344,9 +871,290 @@ export component AppWindow inherits Window {
                         checked <=> root.start-on-login;
                         toggled => { root.settings-changed(); }
                     }
+                    Field {
+                        label: "URL test";
+                        ComboBox {
+                            model: root.url-presets;
+                            current-index <=> root.url-test-index;
+                            selected => { root.settings-changed(); }
+                        }
+                    }
+                    if root.url-test-index == root.url-presets.length - 1: LineEdit {
+                        text <=> root.url-test;
+                        placeholder-text: "https://1.1.1.1";
+                        edited => { root.settings-changed(); }
+                    }
+                    Field {
+                        label: "IPv6 route";
+                        ComboBox {
+                            model: root.ipv6-modes;
+                            current-index <=> root.ipv6-index;
+                            selected => { root.settings-changed(); }
+                        }
+                        Text {
+                            text: root.ipv6-notes[root.ipv6-index];
+                            color: Theme.muted;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                    }
                 }
-                Card {
-                    title: "DNS";
+                if root.section == 3: HorizontalLayout {
+                    spacing: 12px;
+                    Text {
+                        text: "Rules are checked from the top: the first that matches decides where a connection goes.";
+                        color: Theme.muted;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    Button {
+                        text: "Add rule";
+                        clicked => {
+                            root.add-rule();
+                            root.section = 4;
+                        }
+                    }
+                }
+                if root.section == 3: VerticalLayout {
+                    spacing: 10px;
+                    for rule[i] in root.rules: Rectangle {
+                        height: card.preferred-height;
+                        // the dragged card above the others
+                        z: root.drag-index == i ? 1 : 0;
+                        card := RuleCard {
+                            width: parent.width;
+                            y: root.drag-index == i ? root.drag-offset : 0;
+                            offset: root.drag-index == i ? root.drag-offset : 0;
+                            dragging: root.drag-index == i;
+                            item: rule;
+                            clicked => {
+                                root.open-rule(i);
+                                root.section = 4;
+                            }
+                            toggled(on) => { root.rule-toggled(i, on); }
+                            dragged(dy) => {
+                                root.drag-index = i;
+                                root.drag-offset = dy;
+                                root.drag-step = self.height + 10px;
+                            }
+                            dropped => {
+                                if root.drag-index == i {
+                                    root.move-rule-by(i, root.drag-offset / root.drag-step);
+                                }
+                                root.drag-index = -1;
+                                root.drag-offset = 0;
+                            }
+                        }
+                    }
+                }
+
+                if root.section == 4: Card {
+                    if root.rule-builtin: Text {
+                        text: "A built-in rule cannot be changed: only switched and moved. Duplicate it and edit the copy.";
+                        color: Theme.muted;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                    Field {
+                        label: "Name";
+                        LineEdit {
+                            text <=> root.rule-name;
+                            read-only: root.rule-builtin;
+                            edited => { root.rule-edited(); }
+                        }
+                    }
+                    SwitchRow {
+                        text: "Enabled";
+                        checked <=> root.rule-enabled;
+                        toggled => { root.rule-edited(); }
+                    }
+                    Field {
+                        label: "Outbound if match";
+                        ComboBox {
+                            model: root.outbound-labels;
+                            current-index <=> root.rule-outbound;
+                            enabled: !root.rule-builtin;
+                            selected => { root.rule-edited(); }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+                        Button {
+                            text: "Duplicate";
+                            clicked => { root.duplicate-rule(); }
+                        }
+                        if !root.rule-builtin: Button {
+                            text: "Delete";
+                            clicked => {
+                                root.delete-rule();
+                                root.section = 3;
+                            }
+                        }
+                    }
+                }
+                if root.section == 4 && root.rule-sets.length > 0: Card {
+                    title: "RULE-SET FILES";
+                    HorizontalLayout {
+                        alignment: end;
+                        Button {
+                            text: "Download";
+                            enabled: !root.downloading;
+                            clicked => { root.download-rule-sets(); }
+                        }
+                    }
+                    for file in root.rule-sets: VerticalLayout {
+                        spacing: 6px;
+                        HorizontalLayout {
+                            spacing: 10px;
+                            VerticalLayout {
+                                padding-top: 5px;
+                                alignment: start;
+                                Rectangle {
+                                    width: 10px;
+                                    height: 10px;
+                                    border-radius: 5px;
+                                    background: file.done ? Theme.accent : transparent;
+                                    border-width: 1.5px;
+                                    border-color: file.done ? Theme.accent : Theme.muted;
+                                }
+                            }
+                            VerticalLayout {
+                                spacing: 2px;
+                                Text {
+                                    text: file.name;
+                                    color: Theme.text;
+                                }
+                                Text {
+                                    text: file.status;
+                                    color: Theme.muted;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                        if file.active: ProgressIndicator {
+                            height: 4px;
+                            indeterminate: file.progress < 0;
+                            progress: max(file.progress, 0);
+                        }
+                    }
+                    Text {
+                        text: "Download gets the latest version of each file from GitHub, one after another, through your connection when you are connected. A file is used only once it has downloaded whole.";
+                        color: Theme.muted;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                }
+                if root.section == 4: Card {
+                    title: "MATCH";
+                    Field {
+                        label: "Networks";
+                        ComboBox {
+                            model: root.network-labels;
+                            current-index <=> root.rule-network;
+                            enabled: !root.rule-builtin;
+                            selected => { root.rule-edited(); }
+                        }
+                    }
+                    Field {
+                        label: "Protocol (none ticked: all)";
+                        for p[i] in root.rule-protocols: CheckBox {
+                            text: p.label;
+                            checked: p.on;
+                            enabled: !root.rule-builtin;
+                            toggled => { root.rule-protocol-toggled(i, self.checked); }
+                        }
+                    }
+                    for f[i] in root.rule-fields: Field {
+                        label: f.label;
+                        ListEdit {
+                            initial: f.text;
+                            placeholder: root.rule-builtin ? "" : f.hint + " (one per line)";
+                            read-only: root.rule-builtin;
+                            edited(text) => { root.rule-field-edited(i, text); }
+                        }
+                    }
+                }
+                if root.section == 5: Card {
+                    Text {
+                        text: "MHR is for when only Google is reachable: requests go through your Apps Script. Google (your script) and your Worker see the plain content of what it opens. Here it is a profile's update route.";
+                        color: Theme.muted;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                    Field {
+                        label: "Deployment IDs (AKfycb…, one per line)";
+                        ListEdit {
+                            initial: root.mhr-ids;
+                            edited(text) => {
+                                root.mhr-ids = text;
+                                root.settings-changed();
+                            }
+                        }
+                    }
+                    Field {
+                        label: "Key (AUTH_KEY)";
+                        HorizontalLayout {
+                            spacing: 8px;
+                            LineEdit {
+                                text <=> root.mhr-key;
+                                edited => { root.settings-changed(); }
+                            }
+                            Button {
+                                text: "New key";
+                                clicked => { root.mhr-new-key(); }
+                            }
+                        }
+                    }
+                    Field {
+                        label: "Cloudflare Worker URL (optional)";
+                        LineEdit {
+                            text <=> root.mhr-worker;
+                            placeholder-text: "Empty: the script fetches sites itself";
+                            edited => { root.settings-changed(); }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Button {
+                            text: "Save Code.gs";
+                            clicked => { root.mhr-save-script("Code.gs"); }
+                        }
+                        Button {
+                            text: "Save worker.js";
+                            clicked => { root.mhr-save-script("worker.js"); }
+                        }
+                    }
+                    Text {
+                        text: root.mhr-note != "" ? root.mhr-note : "script.google.com > New project: paste Code.gs, Deploy > New deployment > Web app, Execute as: Me, Who has access: Anyone; copy the Deployment ID above.";
+                        color: Theme.muted;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                    Field {
+                        label: "Google front";
+                        LineEdit {
+                            text <=> root.mhr-front;
+                            placeholder-text: "Automatic (scanner)";
+                            edited => { root.settings-changed(); }
+                        }
+                    }
+                    Field {
+                        label: "Server names, one per line";
+                        ListEdit {
+                            initial: root.mhr-names;
+                            placeholder: "www.google.com";
+                            edited(text) => {
+                                root.mhr-names = text;
+                                root.settings-changed();
+                            }
+                        }
+                    }
+                }
+                if root.section == 1: Card {
                     Field {
                         label: "Remote DNS";
                         LineEdit {
@@ -369,8 +1177,7 @@ export component AppWindow inherits Window {
                         toggled => { root.settings-changed(); }
                     }
                 }
-                Card {
-                    title: "UDP NOISE";
+                if root.section == 2: Card {
                     Text {
                         text: "Fake packets before each handshake of WireGuard and the other UDP protocols, so a filter that blocks them by their first packets lets them through.";
                         color: Theme.muted;
@@ -460,6 +1267,7 @@ export component AppWindow inherits Window {
                 active: root.page == 0;
                 clicked => {
                     root.page = 0;
+                    root.section = -1;
                     root.menu-open = false;
                 }
             }
@@ -468,7 +1276,101 @@ export component AppWindow inherits Window {
                 active: root.page == 1;
                 clicked => {
                     root.page = 1;
+                    root.section = -1;
                     root.menu-open = false;
+                }
+            }
+        }
+    }
+
+    // the selected profile's configs over Home: pick one, or open its page
+    if root.configs-open: Rectangle {
+        background: #000000a0;
+        TouchArea {
+            clicked => { root.configs-open = false; }
+        }
+        Rectangle {
+            x: 0;
+            width: parent.width;
+            y: parent.height * 0.25;
+            height: parent.height * 0.75;
+            background: Theme.surface;
+            border-radius: 18px;
+            border-width: 1px;
+            border-color: Theme.border;
+            // swallows clicks, so the backdrop under the sheet does not close it
+            TouchArea { }
+            VerticalLayout {
+                width: parent.width;
+                height: parent.height;
+                padding: 14px;
+                padding-bottom: 0;
+                spacing: 8px;
+                HorizontalLayout {
+                    Text {
+                        text: "CONFIGS  ·  " + root.configs.length;
+                        color: Theme.accent;
+                        font-size: 12px;
+                        font-weight: 700;
+                        letter-spacing: 2px;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    Button {
+                        text: "Close";
+                        clicked => { root.configs-open = false; }
+                    }
+                }
+                ListView {
+                    for c[i] in root.configs: Rectangle {
+                        height: 56px;
+                        border-radius: 10px;
+                        background: i == root.picked ? Theme.accent.with-alpha(0.12) : row.has-hover ? Theme.border : transparent;
+                        row := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.pick-config(i);
+                                root.configs-open = false;
+                            }
+                        }
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 6px;
+                            spacing: 8px;
+                            Rectangle {
+                                width: 3px;
+                                background: i == root.picked ? Theme.accent : transparent;
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                spacing: 2px;
+                                Text {
+                                    text: c.name;
+                                    color: i == root.picked ? Theme.accent : Theme.text;
+                                    font-weight: i == root.picked ? 700 : 400;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: c.summary;
+                                    color: Theme.muted;
+                                    font-size: 11px;
+                                    overflow: elide;
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                Button {
+                                    text: "Edit";
+                                    clicked => {
+                                        root.edit-config(i);
+                                        root.configs-open = false;
+                                        root.page = 2;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -478,15 +1380,45 @@ export component AppWindow inherits Window {
         background: #000000a0;
         TouchArea { }
         Card {
-            title: "ADD WIREGUARD PROFILE";
+            title: root.editing < 0 ? "ADD PROFILE" : "EDIT PROFILE";
             x: 20px;
             width: parent.width - 40px;
-            height: min(parent.height - 80px, 440px);
+            height: min(parent.height - 60px, 540px);
             y: (parent.height - self.height) / 2;
-            name := LineEdit { placeholder-text: "Name"; }
-            config := TextEdit {
+            LineEdit {
+                text <=> root.dialog-name;
+                placeholder-text: "Name (optional)";
+            }
+            TextEdit {
                 vertical-stretch: 1;
-                placeholder-text: "Paste a WireGuard config ([Interface] … [Peer] …) or a wg:// link";
+                wrap: word-wrap;
+                text <=> root.dialog-content;
+                placeholder-text: "Paste here";
+            }
+            Text {
+                text: "A subscription link (https://… or hiddify://…), share links one per line (vless, vmess, trojan, ss, hy2, tuic, wg, ssh…), or a sing-box, Clash, WireGuard or OpenVPN config.";
+                color: Theme.muted;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+            Text {
+                text: "For a subscription link: its user agent, and the way it is downloaded";
+                color: Theme.muted;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                LineEdit {
+                    horizontal-stretch: 1;
+                    text <=> root.dialog-user-agent;
+                    placeholder-text: "User agent (default: Hiddify's)";
+                }
+                ComboBox {
+                    width: 120px;
+                    model: root.route-labels;
+                    current-index <=> root.dialog-route;
+                }
             }
             if root.add-error != "": Text {
                 text: root.add-error;
@@ -503,7 +1435,40 @@ export component AppWindow inherits Window {
                 Button {
                     text: "Save";
                     primary: true;
-                    clicked => { root.add-profile(name.text, config.text); }
+                    clicked => { root.add-profile(root.dialog-name, root.dialog-content); }
+                }
+            }
+        }
+    }
+
+    if root.confirm-delete: Rectangle {
+        background: #000000a0;
+        TouchArea { }
+        Card {
+            title: "DELETE PROFILE";
+            height: 170px;
+            x: 20px;
+            width: parent.width - 40px;
+            y: (parent.height - self.height) / 2;
+            Text {
+                text: "Delete " + root.profiles[root.profile-index] + "? This cannot be undone.";
+                color: Theme.text;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+                Button {
+                    text: "Cancel";
+                    clicked => { root.confirm-delete = false; }
+                }
+                Button {
+                    text: "Delete";
+                    primary: true;
+                    clicked => {
+                        root.delete-profile();
+                        root.confirm-delete = false;
+                    }
                 }
             }
         }

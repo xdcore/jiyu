@@ -14,7 +14,8 @@ pub mod hcore {
 
 use crate::store::Settings;
 use hcore::core_client::CoreClient;
-use hcore::{ChangeHiddifySettingsRequest, EnsureAdminBgServiceProgress as Progress, EnsureAdminBgServiceRequest, ParseRequest};
+use hcore::{ChangeHiddifySettingsRequest, EnsureAdminBgServiceProgress as Progress, EnsureAdminBgServiceRequest, FetchUrlRequest, ParseRequest};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
@@ -120,6 +121,13 @@ impl Core {
         Ok(Self { _process: process, fg: CoreClient::new(channel), cli })
     }
 
+    /// Gives this core the settings, without the TUN, which the VPN service owns: it builds profiles
+    /// and downloads through the fetch routes with them.
+    pub async fn apply(&self, settings: &Settings) -> Result<(), String> {
+        let request = ChangeHiddifySettingsRequest { hiddify_settings_json: settings.core_json(false) };
+        self.fg.clone().change_hiddify_settings(request).await.map(|_| ()).map_err(|e| e.message().to_string())
+    }
+
     /// Checks a profile with the core's parser: Ok if it can run it.
     pub async fn parse(&self, content: &str) -> Result<String, String> {
         let res = self
@@ -135,13 +143,32 @@ impl Core {
         Ok(res.content)
     }
 
+    /// Downloads a URL in the core, directly and with Chrome's TLS handshake: the body and the
+    /// headers, names in lower case.
+    /// route is a fetch route: "" straight, fragment, warp or mhr (the settings' options).
+    pub async fn fetch(&self, url: &str, user_agent: &str, route: &str) -> Result<(String, HashMap<String, String>), String> {
+        let request = FetchUrlRequest { url: url.into(), user_agent: user_agent.into(), timeout_ms: 30_000, route: route.into() };
+        let res = self
+            .fg
+            .clone()
+            .fetch_url(request)
+            .await
+            .map_err(|e| e.message().to_string())?
+            .into_inner();
+        if res.error != hcore::FetchUrlError::None as i32 {
+            return Err(if res.error_detail.is_empty() { "the download failed".into() } else { res.error_detail });
+        }
+        if !(200..300).contains(&res.status_code) {
+            return Err(format!("the server answered HTTP {}", res.status_code));
+        }
+        let headers = res.headers.into_iter().map(|h| (h.name.to_lowercase(), h.value)).collect();
+        Ok((String::from_utf8_lossy(&res.body).into_owned(), headers))
+    }
+
     /// Connects a profile as a VPN through the installed VPN service, as the current app does.
     pub async fn connect(&self, name: &str, content: &str, settings: &Settings) -> Result<ServiceClient, String> {
         let mut fg = self.fg.clone();
-        // the service owns the TUN; this core only builds the profile with the same settings
-        fg.change_hiddify_settings(ChangeHiddifySettingsRequest { hiddify_settings_json: settings.core_json(false) })
-            .await
-            .map_err(|e| e.message().to_string())?;
+        self.apply(settings).await?;
         let config = self.parse(content).await?;
 
         let mut events = fg
@@ -149,6 +176,8 @@ impl Core {
                 config_content: config,
                 config_name: name.into(),
                 settings_json: settings.core_json(true),
+                // the downloaded rule-sets: the service cannot read Jiyu's files
+                resources: crate::rules::resources(&settings.rule_sets()),
                 owner_pid: std::process::id() as i32,
                 cli_path: self.cli.to_string_lossy().into(),
                 owner_user: std::env::var("USER").unwrap_or_default(),

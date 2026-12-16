@@ -394,8 +394,12 @@ message FetchUrlRequest {
   string url = 1;
   // Sent as is: servers pick the format of a subscription by it.
   string user_agent = 2;
-  // For the whole download, redirects included; 0 for the default (30 s).
+  // For the whole download, redirects included; 0 for the default (30 s). A route through a
+  // tunnel adds the time the tunnel takes to come up.
   int32 timeout_ms = 3;
+  // The way to the server (a fetch route, config.FetchRouteOptions' mode): "" straight, "fragment"
+  // (the TLS tricks' fragments), "warp" or "mhr" (a tunnel of its own, with the settings' options).
+  string route = 4;
 }
 
 message HttpHeader {

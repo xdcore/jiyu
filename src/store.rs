@@ -18,6 +18,26 @@ pub struct Settings {
     pub noise_count: String,
     pub noise_size: String,
     pub noise_delay: String,
+    /// What the profile starts on until a proxy is picked: lowest (ping) or last (connection).
+    pub default_proxy: String,
+    /// ipv4_only, prefer_ipv4 or prefer_ipv6
+    pub ipv6_mode: String,
+    /// The routing rules in their order, the built-in ones among them.
+    pub rules: Vec<crate::rules::Rule>,
+    /// MHR, the way through the user's Google Apps Script (hiddify-core config/mhr.go MHROptions).
+    pub mhr: Mhr,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(default)]
+pub struct Mhr {
+    pub deployment_ids: Vec<String>,
+    /// Code.gs's AUTH_KEY, written into the Code.gs and worker.js the user saves
+    pub auth_key: String,
+    pub worker_url: String,
+    /// The Google front; empty, the core's scanner finds one
+    pub front: String,
+    pub server_names: Vec<String>,
 }
 
 impl Default for Settings {
@@ -34,6 +54,10 @@ impl Default for Settings {
             noise_count: "4".into(),
             noise_size: "48-190".into(),
             noise_delay: "4".into(),
+            default_proxy: "lowest".into(),
+            ipv6_mode: "ipv4_only".into(),
+            rules: crate::rules::default_rules(),
+            mhr: Mhr::default(),
         }
     }
 }
@@ -52,6 +76,18 @@ impl Settings {
             "enable-tun": tun,
             "enable-fake-dns": self.fake_dns,
             "wireguard-noise": noise,
+            "default-proxy": self.default_proxy,
+            "ipv6-mode": self.ipv6_mode,
+            "route-rule": crate::rules::route_rule(&self.rules),
+            "rule-set-files": crate::rules::rule_set_files(&self.rule_sets()),
+            // the core makes MHR's certificate itself and adds where it is
+            "mhr": {
+                "deployment-ids": self.mhr.deployment_ids,
+                "auth-key": self.mhr.auth_key,
+                "worker-url": self.mhr.worker_url,
+                "front-address": self.mhr.front,
+                "server-names": self.mhr.server_names,
+            },
         });
         // an emptied field keeps the core's default instead of an empty address
         for (key, value) in [
@@ -65,26 +101,47 @@ impl Settings {
         }
         v.to_string()
     }
+
+    /// The rule-sets the enabled rules use.
+    pub fn rule_sets(&self) -> Vec<String> {
+        crate::rules::rule_sets(&self.rules)
+    }
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(default)]
 pub struct Profile {
     pub name: String,
-    /// As the user gave it: a WireGuard config file or a wg:// link. The core parses it at connect.
+    /// What the user gave, or what their subscription answered.
     pub content: String,
+    /// The subscription it was downloaded from, or "" for one given as it is.
+    pub url: String,
+    /// The subscription's download: its user agent ("" the app's) and fetch route ("" straight).
+    pub user_agent: String,
+    pub route: String,
+    /// What the subscription says is used and left.
+    pub usage: Option<Usage>,
+    /// The core's parse of content: the configs the list shows and its pages edit, null for a
+    /// profile saved before it had them (parsed again then).
+    pub parsed: serde_json::Value,
+    /// The config connected, by its place among the configs (configs::entries).
+    pub picked: usize,
 }
 
-#[derive(Serialize, Deserialize, Default)]
+/// A subscription's subscription-userinfo: bytes, and when it ends (Unix seconds, 0 never).
+#[derive(Serialize, Deserialize, Clone, Copy, Default, PartialEq, Debug)]
+pub struct Usage {
+    pub upload: u64,
+    pub download: u64,
+    pub total: u64,
+    pub expire: u64,
+}
+
+#[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(default)]
 pub struct Profiles {
     pub items: Vec<Profile>,
     pub selected: usize,
-}
-
-/// Only WireGuard for now: a wg-quick file or a wg:// / wireguard:// link.
-pub fn is_wireguard(content: &str) -> bool {
-    let c = content.trim();
-    c.contains("[Interface]") || c.starts_with("wg://") || c.starts_with("wireguard://")
 }
 
 pub fn config_dir() -> PathBuf {
@@ -112,7 +169,9 @@ fn save<T: Serialize>(name: &str, value: &T) -> std::io::Result<()> {
 }
 
 pub fn load_settings() -> Settings {
-    load("settings.json")
+    let mut s: Settings = load("settings.json");
+    s.rules = crate::rules::with_builtins(std::mem::take(&mut s.rules));
+    s
 }
 pub fn save_settings(s: &Settings) -> std::io::Result<()> {
     save("settings.json", s)
@@ -146,13 +205,6 @@ pub fn set_start_on_login(on: bool) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn wireguard_only() {
-        assert!(is_wireguard("[Interface]\nPrivateKey = x\n[Peer]\n"));
-        assert!(is_wireguard("  wg://1.2.3.4:222/?pk=a"));
-        assert!(!is_wireguard("vless://uuid@host:443"));
-    }
 
     #[test]
     fn noise_values_only_for_custom() {

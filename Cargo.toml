@@ -4,7 +4,9 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-slint = "1.19"
+# Software rendering only: measured on Linux, the GPU renderers (OpenGL or Vulkan) took 140-170 MB
+# for the graphics driver against 34 MB, and loaded the NVIDIA driver of a hybrid laptop
+slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "accessibility"] }
 tokio = { version = "1", features = ["rt-multi-thread", "process", "io-util", "fs", "macros", "time"] }
 tonic = "0.14"
 tonic-prost = "0.14"
@@ -13,6 +15,13 @@ prost-types = "0.14"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 dirs = "6"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"] }
+sha2 = "0.11"
+flate2 = "1"
+base64 = "0.22"
+url = "2"
+percent-encoding = "2"
+getrandom = "0.3"
 
 [build-dependencies]
 slint-build = "1.19"
