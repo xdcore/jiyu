@@ -29,6 +29,10 @@ pub struct Peer {
     pub transport: Transport,
     /// TLS's server name
     pub server_name: String,
+    /// TLS's browser (Stealth's): the settings' fingerprint
+    pub hello: Option<&'static crate::tls::Hello>,
+    /// the TLS tricks' fragments on a TCP or TLS way
+    pub tricks: crate::fragment::Tricks,
 }
 
 /// Proton's UDP ports (the Windows app's, 443 left out)
@@ -47,14 +51,10 @@ fn str_of<'a>(v: &'a Value, k: &str) -> &'a str {
     v.get(k).and_then(Value::as_str).unwrap_or("")
 }
 
-fn bool_of(v: &Value, k: &str) -> bool {
-    v.get(k).and_then(Value::as_bool).unwrap_or(false)
-}
-
 /// The ways to the servers of the settings' Proton profile (config/proton.go ProtonEndpoints), each with
-/// its server's index: server by server, each protocol in order, each port. Stealth runs in Rust with
-/// the Chrome fingerprint and no ClientHello fragment; with another fingerprint or the fragment it is
-/// uTLS's, the Go engine's, and Auto leaves it out.
+/// its server's index: server by server, each protocol in order, each port, TCP and Stealth with the TLS
+/// tricks' fragments. Stealth runs in Rust with a fingerprint crate::tls has (Chrome 114 to 155, Firefox
+/// 102 to 148, Auto); with another one it is uTLS's, the Go engine's, and Auto leaves it out.
 pub fn ways(s: &Value) -> Result<Vec<(usize, Peer)>, String> {
     let p = s.get("proton").cloned().unwrap_or(Value::Null);
     let servers: Vec<&Value> = p.get("servers").and_then(Value::as_array).map(|a| a.iter().collect()).unwrap_or_default();
@@ -62,18 +62,17 @@ pub fn ways(s: &Value) -> Result<Vec<(usize, Peer)>, String> {
         return Err("Proton: sign in and pick a server in Settings > Proton".into());
     }
     let protocol = str_of(&p, "protocol");
-    // Auto (the core's systemFingerprint) is Firefox on Linux
     let fingerprint = str_of(s, "tls-fingerprint");
-    let fragment = bool_of(s.get("tls-tricks").unwrap_or(&Value::Null), "enable-fragment");
-    let stealth = fingerprint == "chrome" && !fragment;
+    let tricks = crate::fragment::Tricks::from_settings(s, false)?;
+    let hello = crate::tls::hello(fingerprint);
+    let stealth = hello.is_some();
     let protocols: Vec<(&str, Transport)> = match protocol {
         "" | "auto" if stealth => vec![("wireguard-udp", Transport::Udp), ("wireguard-tcp", Transport::Tcp), ("wireguard-tls", Transport::Tls)],
         "" | "auto" => vec![("wireguard-udp", Transport::Udp), ("wireguard-tcp", Transport::Tcp)],
         "wireguard-udp" => vec![("wireguard-udp", Transport::Udp)],
         "wireguard-tcp" => vec![("wireguard-tcp", Transport::Tcp)],
-        "wireguard-tls" if fragment => return Err("Stealth with the ClientHello fragment".into()),
         "wireguard-tls" if stealth => vec![("wireguard-tls", Transport::Tls)],
-        "wireguard-tls" => return Err(format!("Stealth with the {} fingerprint", if fingerprint.is_empty() { "Auto (Firefox)" } else { fingerprint })),
+        "wireguard-tls" => return Err(format!("Stealth with the {} fingerprint", if fingerprint.is_empty() { "Auto" } else { fingerprint })),
         other => return Err(format!("Proton over {other}")),
     };
     let ports = |key: &str| -> Vec<u16> { p.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_u64().map(|x| x as u16)).collect()).unwrap_or_default() };
@@ -114,7 +113,9 @@ pub fn ways(s: &Value) -> Result<Vec<(usize, Peer)>, String> {
                     (Transport::Tls, name) => name.to_string(),
                     _ => String::new(),
                 };
-                peers.push((index, Peer { host: ip.to_string(), port, public_key: public, transport: *transport, server_name }));
+                let hello = if *transport == Transport::Tls { hello } else { None };
+                let tricks = if *transport == Transport::Udp { Default::default() } else { tricks.clone() };
+                peers.push((index, Peer { host: ip.to_string(), port, public_key: public, transport: *transport, server_name, hello, tricks }));
             }
         }
     }
@@ -143,8 +144,8 @@ const TUNNEL_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 2, 0, 2);
 /// WireGuard handshake on it with the settings' noise, then a DNS question to Proton's resolver
 /// through the tunnel; a server's time is its fastest answer. Probes alone misled the core's test (a
 /// middlebox answers TCP connects, a network passes Proton's ping and drops WireGuard): this one asks
-/// through the tunnel. Err: the settings take a test this one does not run (a chain, the TLS tricks'
-/// TCP fragments, Stealth with another fingerprint), the core's; else each server's result and, when
+/// through the tunnel. Err: the settings take a test this one does not run (a chain, Stealth with a
+/// fingerprint only uTLS has), the core's; else each server's result and, when
 /// none worked, the first way's failure.
 pub async fn test(s: &Value) -> Result<(Vec<Tested>, String), String> {
     test_within(s, WAY_TIME).await
@@ -155,10 +156,6 @@ async fn test_within(s: &Value, deadline: Duration) -> Result<(Vec<Tested>, Stri
         return Err("a chain hop".into());
     }
     let ways = ways(s)?;
-    let tricks = s.get("tls-tricks").unwrap_or(&Value::Null);
-    if ways.iter().any(|w| w.1.transport != Transport::Udp) && (bool_of(tricks, "enable-segment-fragment") || bool_of(tricks, "enable-oob")) {
-        return Err("the TLS tricks' TCP fragments".into());
-    }
     let p = s.get("proton").unwrap_or(&Value::Null);
     let private = key(str_of(p, "private-key"))?;
     let n = s.get("wireguard-noise").unwrap_or(&Value::Null);
@@ -272,8 +269,8 @@ async fn way(peer: &Peer, private: &[u8; 32], noise: Option<&crate::noise::Noise
         (Some(socket), None, Reading(reading))
     } else {
         let tcp = tokio::net::TcpStream::connect(address).await.map_err(|e| format!("not reached: {e}"))?;
-        let tls_name = (peer.transport == Transport::Tls).then_some(peer.server_name.as_str());
-        let (mut read, write) = crate::tunsafe::open(tcp, tls_name).await.map_err(|e| e.to_string())?;
+        let tls = peer.hello.map(|h| (peer.server_name.as_str(), h));
+        let (mut read, write) = crate::tunsafe::open(tcp, tls, &peer.tricks).await.map_err(|e| e.to_string())?;
         let reading = tokio::spawn(async move {
             let mut frames = crate::tunsafe::Receive::default();
             while let Ok(packet) = frames.packet(&mut read).await {

@@ -276,7 +276,7 @@ impl Default for Argo {
     }
 }
 
-/// The ClientHello's and the TCP segments' fragment and the OOB byte (hiddify-core config
+/// The ClientHello's and the TCP segments' fragment (hiddify-core config
 /// hiddify_option.go TLSTricks); ranges "a" or "a-b" as crate::tricks checks them.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
@@ -293,9 +293,6 @@ pub struct TlsTricks {
     pub segment_size: String,
     pub segment_sleep: String,
     pub segment_max_split: String,
-    pub oob: bool,
-    /// "0, 65, 0x41": one byte with each of the first pieces
-    pub oob_bytes: String,
 }
 
 impl Default for TlsTricks {
@@ -312,8 +309,6 @@ impl Default for TlsTricks {
             segment_size: "10-100".into(),
             segment_sleep: "10-20".into(),
             segment_max_split: String::new(),
-            oob: false,
-            oob_bytes: "0".into(),
         }
     }
 }
@@ -514,8 +509,6 @@ impl Settings {
                 "segment-size": t.segment_size,
                 "segment-sleep": t.segment_sleep,
                 "segment-max-split": t.segment_max_split,
-                "enable-oob": t.oob,
-                "oob-bytes": t.oob_bytes,
             },
             "tls-fingerprint": self.tls_fingerprint,
             "region": self.region,

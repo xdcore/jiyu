@@ -1125,8 +1125,6 @@ fn show_settings(ui: &AppWindow, s: &store::Settings) {
     ui.set_trick_segment_size(t.segment_size.as_str().into());
     ui.set_trick_segment_sleep(t.segment_sleep.as_str().into());
     ui.set_trick_segment_max_split(t.segment_max_split.as_str().into());
-    ui.set_trick_oob(t.oob);
-    ui.set_trick_oob_bytes(t.oob_bytes.as_str().into());
 
     let names: Vec<SharedString> = utls::FAMILIES.iter().map(|f| f.0.into()).collect();
     ui.set_utls_families(ModelRc::new(VecModel::from(names)));
@@ -1250,8 +1248,6 @@ fn read_settings(ui: &AppWindow, s: &mut store::Settings) {
     tricks::take(&mut t.segment_size, &ui.get_trick_segment_size(), "range");
     tricks::take(&mut t.segment_sleep, &ui.get_trick_segment_sleep(), "range");
     tricks::take(&mut t.segment_max_split, &ui.get_trick_segment_max_split(), "split");
-    t.oob = ui.get_trick_oob();
-    tricks::take(&mut t.oob_bytes, &ui.get_trick_oob_bytes(), "oob");
 }
 
 /// The Argo page's servers: got, tested and picked through the core (argo.rs).

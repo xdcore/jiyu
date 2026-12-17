@@ -3,8 +3,8 @@
 //! OpenPGP message, Proton's EdDSA modulus key). Numbers are little-endian, 2048 bits.
 
 use base64::Engine as _;
-use boring::bn::{BigNum, BigNumContext, BigNumRef};
-use boring::sha::{sha256, sha512};
+use btls::bn::{BigNum, BigNumContext, BigNumRef};
+use btls::sha::{sha256, sha512};
 
 const BITS: usize = 2048;
 /// go-srp's modulusPubkey: the Ed25519 key of its first packet
@@ -78,7 +78,7 @@ pub fn modulus(signed: &str) -> Result<Vec<u8>, String> {
         half[32 - n..].copy_from_slice(mpi);
         at += 2 + n;
     }
-    if unsafe { boring_sys::ED25519_verify(digest.as_ptr(), digest.len(), signature.as_ptr(), MODULUS_KEY.as_ptr()) } != 1 {
+    if unsafe { btls_sys::ED25519_verify(digest.as_ptr(), digest.len(), signature.as_ptr(), MODULUS_KEY.as_ptr()) } != 1 {
         return Err(bad());
     }
     b64(&lines.join("\n"))
@@ -130,7 +130,7 @@ pub fn proofs(version: i64, password: &[u8], salt: &str, signed_modulus: &str, s
 }
 
 fn proofs_with(secret: &[u8], hashed: &[u8], modulus: &[u8], server_ephemeral: &[u8], ctx: &mut BigNumContext) -> Result<Proofs, String> {
-    let e = |e: boring::error::ErrorStack| e.to_string();
+    let e = |e: btls::error::ErrorStack| e.to_string();
     let one = BigNum::from_u32(1).map_err(e)?;
     let g = BigNum::from_u32(2).map_err(e)?;
     let n = number(modulus)?;

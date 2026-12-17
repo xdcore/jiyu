@@ -8,16 +8,20 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 pub type Reader = Box<dyn AsyncRead + std::marker::Send + Unpin>;
 pub type Writer = Box<dyn AsyncWrite + std::marker::Send + Unpin>;
 
-/// A connected TCP stream's halves for the frames: bare, or in Chrome's TLS to `tls_name` (Stealth;
-/// its handshake within 5 s, as Proton's client). Proton's servers lose a handshake sent right after
-/// the connect, so it waits 100 ms first (bind_std_tcp.go).
-pub async fn open(tcp: tokio::net::TcpStream, tls_name: Option<&str>) -> std::io::Result<(Reader, Writer)> {
-    let (read, write): (Reader, Writer) = match tls_name {
-        Some(name) => {
-            let tls = tokio::time::timeout(Duration::from_secs(5), crate::tls::connect_unverified(tcp, name))
+/// A connected TCP stream's halves for the frames: bare, or in a browser's TLS to a server name (Stealth;
+/// its handshake within 5 s, as Proton's client), with the TLS tricks' fragments on its writes. Proton's
+/// servers lose a handshake sent right after the connect, so it waits 100 ms first (bind_std_tcp.go).
+pub async fn open(tcp: tokio::net::TcpStream, tls: Option<(&str, &crate::tls::Hello)>, tricks: &crate::fragment::Tricks) -> std::io::Result<(Reader, Writer)> {
+    let (read, write): (Reader, Writer) = match tls {
+        Some((name, hello)) => {
+            let tls = tokio::time::timeout(Duration::from_secs(5), crate::tls::connect_unverified(tricks.wrap(tcp), name, hello))
                 .await
                 .map_err(|_| std::io::Error::other("TLS handshake timed out"))??;
             let (read, write) = tokio::io::split(tls);
+            (Box::new(read), Box::new(write))
+        }
+        None if !tricks.is_off() => {
+            let (read, write) = tokio::io::split(tricks.wrap(tcp));
             (Box::new(read), Box::new(write))
         }
         None => {

@@ -8,6 +8,8 @@ use crate::core::hcore::{
     ProtonCertificateResponse, ProtonLoginResponse, ProtonLoginState, ProtonPhysicalServer, ProtonServer, ProtonServersResponse, ProtonSession,
 };
 use crate::store::Settings;
+use jiyu_net::fragment::Tricks;
+use jiyu_net::tls::Hello;
 use base64::Engine as _;
 use serde::Serialize;
 use serde_json::Value;
@@ -29,11 +31,22 @@ const UDP_PORTS: [i32; 5] = [88, 1224, 51820, 500, 4500];
 /// a filtered API answers nothing: each request gives up soon
 const REQUEST_TIME: Duration = Duration::from_secs(20);
 
-/// Whether this module runs the settings' Proton calls for this session, not the core.
-pub fn runs(settings: &Settings, session: Option<&ProtonSession>) -> bool {
-    matches!(settings.fetch_mode(&settings.proton.fetch_route).as_str(), "" | "direct")
-        && matches!(settings.tls_fingerprint.as_str(), "" | "chrome")
-        && session.is_none_or(|s| s.android_device.is_empty())
+/// How this module reaches Proton's API: the TLS's browser and the fragments on its TCP.
+pub type Way = (&'static Hello, Tricks);
+
+/// The way this module runs the settings' Proton calls for this session, or None: the core runs them
+/// (another fetch route than direct and fragment, a fingerprint only uTLS has, an Android session). The
+/// core's Proton client takes Auto as Chrome (hcore/proton.go newProtonClient), and the fragment route
+/// as FetchFragmentDialerOptions: the hello's fragment always, the segments' when on.
+pub fn runs(settings: &Settings, session: Option<&ProtonSession>) -> Option<Way> {
+    let fingerprint = if settings.tls_fingerprint.is_empty() { "chrome" } else { settings.tls_fingerprint.as_str() };
+    let hello = jiyu_net::tls::hello(fingerprint).filter(|_| session.is_none_or(|s| s.android_device.is_empty()))?;
+    let tricks = match settings.fetch_mode(&settings.proton.fetch_route).as_str() {
+        "" | "direct" => Tricks::default(),
+        "fragment" => Tricks::from_settings(&serde_json::from_str(&settings.core_json(false)).ok()?, true).ok()?,
+        _ => return None,
+    };
+    Some((hello, tricks))
 }
 
 enum Error {
@@ -70,6 +83,7 @@ fn int(v: &Value, name: &str) -> i64 {
 }
 
 struct Client {
+    way: Way,
     uid: String,
     access: String,
     refresh: String,
@@ -78,9 +92,9 @@ struct Client {
 }
 
 impl Client {
-    fn new(session: Option<&ProtonSession>) -> Self {
+    fn new(session: Option<&ProtonSession>, way: Way) -> Self {
         let s = session.cloned().unwrap_or_default();
-        Client { uid: s.uid, access: s.access_token, refresh: s.refresh_token, human: String::new() }
+        Client { way, uid: s.uid, access: s.access_token, refresh: s.refresh_token, human: String::new() }
     }
 
     fn session(&self) -> ProtonSession {
@@ -116,7 +130,7 @@ impl Client {
             headers.push(("content-type", "application/json; charset=utf-8".into()));
         }
         headers.extend(extra.iter().cloned());
-        jiyu_net::https::request(method, &format!("{API}{path}"), &headers, payload.map(<[u8]>::to_vec), REQUEST_TIME)
+        jiyu_net::https::request(method, &format!("{API}{path}"), &headers, payload.map(<[u8]>::to_vec), REQUEST_TIME, self.way.0, &self.way.1)
             .await
             .map_err(|e| Error::Other(format!("proton: {e}")))
     }
@@ -330,7 +344,7 @@ impl Client {
                 s
             });
             let (mut public, mut private) = ([0u8; 32], [0u8; 64]);
-            unsafe { boring_sys::ED25519_keypair_from_seed(public.as_mut_ptr(), private.as_mut_ptr(), key.as_ptr()) };
+            unsafe { btls_sys::ED25519_keypair_from_seed(public.as_mut_ptr(), private.as_mut_ptr(), key.as_ptr()) };
             // the PEM of PublicKey.Pem: CRLF, the base64 of its SubjectPublicKeyInfo on one line
             let der = [&[0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00][..], &public].concat();
             let pem = format!("-----BEGIN PUBLIC KEY-----\r\n{}\r\n-----END PUBLIC KEY-----", base64::engine::general_purpose::STANDARD.encode(der));
@@ -404,8 +418,8 @@ fn wireguard_key(seed: &[u8; 32]) -> [u8; 32] {
     key
 }
 
-pub async fn login(username: &str, password: &str, session: Option<&ProtonSession>, captcha_token: &str) -> ProtonLoginResponse {
-    let mut client = Client::new(session);
+pub async fn login(username: &str, password: &str, session: Option<&ProtonSession>, captcha_token: &str, way: Way) -> ProtonLoginResponse {
+    let mut client = Client::new(session, way);
     let result = client.login(username, password, captcha_token).await;
     let mut response = ProtonLoginResponse { session: Some(client.session()), ..Default::default() };
     match result {
@@ -421,7 +435,7 @@ pub async fn login(username: &str, password: &str, session: Option<&ProtonSessio
 }
 
 /// Sends the authenticator app's code (SrpAuthenticator.SendTwoFactorCodeAsync).
-pub async fn two_factor(session: Option<&ProtonSession>, code: &str) -> ProtonLoginResponse {
+pub async fn two_factor(session: Option<&ProtonSession>, code: &str, way: Way) -> ProtonLoginResponse {
     #[derive(Serialize)]
     #[serde(rename_all = "PascalCase")]
     struct TwoFactor<'a> {
@@ -429,7 +443,7 @@ pub async fn two_factor(session: Option<&ProtonSession>, code: &str) -> ProtonLo
         #[serde(rename = "FIDO2")]
         fido2: Option<()>,
     }
-    let mut client = Client::new(session);
+    let mut client = Client::new(session, way);
     let result = client.call("POST", "auth/v4/2fa", Some(json(&TwoFactor { two_factor_code: code, fido2: None })), &[]).await;
     let mut response = ProtonLoginResponse { session: Some(client.session()), ..Default::default() };
     match result {
@@ -439,8 +453,8 @@ pub async fn two_factor(session: Option<&ProtonSession>, code: &str) -> ProtonLo
     response
 }
 
-pub async fn servers(session: Option<&ProtonSession>) -> ProtonServersResponse {
-    let mut client = Client::new(session);
+pub async fn servers(session: Option<&ProtonSession>, way: Way) -> ProtonServersResponse {
+    let mut client = Client::new(session, way);
     // the whole sequence, whatever each request does
     let result = tokio::time::timeout(Duration::from_secs(120), client.servers()).await.unwrap_or_else(|_| Err(Error::Other("proton: no server list in 2 minutes".into())));
     let mut response = result.unwrap_or_else(|e| {
@@ -451,8 +465,8 @@ pub async fn servers(session: Option<&ProtonSession>) -> ProtonServersResponse {
     response
 }
 
-pub async fn certificate(session: Option<&ProtonSession>, key: &str) -> ProtonCertificateResponse {
-    let mut client = Client::new(session);
+pub async fn certificate(session: Option<&ProtonSession>, key: &str, way: Way) -> ProtonCertificateResponse {
+    let mut client = Client::new(session, way);
     let seed = base64::engine::general_purpose::STANDARD.decode(key).ok().and_then(|k| <[u8; 32]>::try_from(k).ok());
     let result = client.certificate(seed).await;
     let mut response = ProtonCertificateResponse { session: Some(client.session()), ..Default::default() };
@@ -469,8 +483,8 @@ pub async fn certificate(session: Option<&ProtonSession>, key: &str) -> ProtonCe
 }
 
 /// Signs out at Proton (ApiClient.GetLogoutResponse).
-pub async fn logout(session: Option<&ProtonSession>) -> Result<(), String> {
-    Client::new(session).call("DELETE", "auth/v4", None, &[]).await.map(|_| ()).map_err(|e| e.shown().1)
+pub async fn logout(session: Option<&ProtonSession>, way: Way) -> Result<(), String> {
+    Client::new(session, way).call("DELETE", "auth/v4", None, &[]).await.map(|_| ()).map_err(|e| e.shown().1)
 }
 
 #[cfg(test)]
@@ -496,7 +510,7 @@ mod tests {
             let mut seed = [0u8; 32];
             getrandom::fill(&mut seed).unwrap();
             let (mut public, mut private) = ([0u8; 32], [0u8; 64]);
-            unsafe { boring_sys::ED25519_keypair_from_seed(public.as_mut_ptr(), private.as_mut_ptr(), seed.as_ptr()) };
+            unsafe { btls_sys::ED25519_keypair_from_seed(public.as_mut_ptr(), private.as_mut_ptr(), seed.as_ptr()) };
             let montgomery = curve25519_dalek::edwards::CompressedEdwardsY(public).decompress().unwrap().to_montgomery();
             assert_eq!(curve25519_dalek::montgomery::MontgomeryPoint::mul_base_clamped(wireguard_key(&seed)), montgomery);
         }
@@ -520,7 +534,7 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn proton_signs_the_modulus_srp_reads() {
-        let mut client = Client::new(None);
+        let mut client = Client::new(None, (jiyu_net::tls::hello("chrome").unwrap(), Tricks::default()));
         let unauth = client.call("POST", "auth/v4/sessions", None, &[]).await.unwrap_or_else(|e| panic!("{:?}", e.shown()));
         client.take_tokens(&unauth);
         let info = client.call("POST", "auth/v4/info", Some(r#"{"Username":"jiyu-srp-check","Intent":"Proton"}"#.into()), &[]).await;

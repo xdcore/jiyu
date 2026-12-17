@@ -1,9 +1,14 @@
 [workspace]
 members = [".", "service", "net"]
+exclude = ["vendor"]
+
+# btls's BoringSSL with Jiyu's patch (vendor/btls-sys/patches/jiyu.patch): the hellos uTLS sends
+[patch.crates-io]
+btls-sys = { path = "vendor/btls-sys" }
 
 [package]
 name = "jiyu"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 
 [dependencies]
@@ -29,7 +34,7 @@ getrandom = "0.3"
 libc = "0.2"
 # Proton's test and API, in Rust (net/src/proton.rs, src/proton_api.rs)
 jiyu-net = { path = "net" }
-boring-sys = "5.7"
+btls-sys = "0.5.6"
 
 [dev-dependencies]
 # boringtun's x25519-dalek pins this one

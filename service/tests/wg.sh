@@ -171,11 +171,19 @@ if [ "$mode" = rust ]; then
   export SETTINGS="{\"enable-tun\":true,\"chain-status\":\"off\",\"remote-dns-address\":\"udp://203.0.113.53\",\"tls-fingerprint\":\"chrome\",\"builtin-profile\":\"proton\",\"proton\":{\"private-key\":\"$client_key\",\"protocol\":\"wireguard-tls\",\"tls-port\":8443,\"servers\":[{\"public-key\":\"$server_pub\",\"udp-ip\":\"10.99.0.1\",\"tls-ip\":\"10.99.0.1\"}]}}"
   $probe start
   check "web through Stealth" '[ "$(curl -s -m 5 http://203.0.113.80:8080/hello)" = hello ]'
-  check "on the Rust engine, Chrome's TLS" "grep -q 'over TLS (Chrome)' '$work/service.log'"
+  check "on the Rust engine, Chrome's TLS" "grep -q 'over TLS (hellochrome_155)' '$work/service.log'"
   check "one of Proton's server names" "grep -q '^sni [a-z]' '$work/tls-relay.log'"
   check "TLS 1.3" "grep -q '^tls TLSv1.3' '$work/tls-relay.log'"
   check "upload as type 2 in TLS" "grep -q 'type 2' '$work/tls-relay.log'"
   echo "download MB/s over Stealth: $(speed)"
+  $probe stop
+
+  echo "--- Stealth as Firefox (Auto) with the TLS tricks' fragments"
+  export SETTINGS="{\"enable-tun\":true,\"chain-status\":\"off\",\"remote-dns-address\":\"udp://203.0.113.53\",\"tls-tricks\":{\"enable-fragment\":true,\"fragment-size\":\"20-40\",\"fragment-sleep\":\"1-3\",\"enable-segment-fragment\":true,\"segment-packets\":\"1-2\",\"segment-size\":\"30-60\"},\"builtin-profile\":\"proton\",\"proton\":{\"private-key\":\"$client_key\",\"protocol\":\"wireguard-tls\",\"tls-port\":8443,\"servers\":[{\"public-key\":\"$server_pub\",\"udp-ip\":\"10.99.0.1\",\"tls-ip\":\"10.99.0.1\"}]}}"
+  $probe start
+  check "web through Stealth in fragments" '[ "$(curl -s -m 5 http://203.0.113.80:8080/hello)" = hello ]'
+  check "on the Rust engine, Firefox's TLS" "grep -q 'over TLS (hellofirefox_148)' '$work/service.log'"
+  echo "download MB/s over Stealth, Firefox, fragments: $(speed)"
   $probe stop
 
   echo "--- a rebind after unanswered handshakes"

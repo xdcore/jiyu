@@ -1,40 +1,162 @@
-//! TLS that is Chrome's: BoringSSL, the library Chrome itself runs, set up as Chrome 155 sets it
-//! (net/socket/ssl_client_socket_impl.cc), so its ClientHello is Chrome's own, not a copy of it.
-//! uTLS's HelloChrome_155 is the reference the tests compare it to.
+//! TLS that looks like a browser's: BoringSSL (btls, with the extension order, record size limit and
+//! delegated credentials knobs, and Jiyu's patch in vendor/btls-sys), set up as each browser's ClientHello
+//! is, so the hello is a browser library's own, not a copy of its bytes. The references are the uTLS
+//! hellos the core sends for the same names (src/hellos/*.hex, written by uTLS); the tests compare them.
 
-use boring::ssl::{CertificateCompressionAlgorithm, CertificateCompressor, SslConnector, SslMethod, SslVerifyMode, SslVersion};
-use boring::x509::X509;
-use boring::x509::store::X509StoreBuilder;
+use btls::ssl::{CertificateCompressionAlgorithm, CertificateCompressor, KeyShare, SslConnector, SslMethod, SslOptions, SslVerifyMode, SslVersion};
+use btls::x509::X509;
+use btls::x509::store::X509StoreBuilder;
 use foreign_types::ForeignTypeRef;
 use std::io;
+use std::pin::Pin;
 use tokio::io::{AsyncRead, AsyncWrite};
 
-pub type TlsStream<S> = tokio_boring::SslStream<S>;
+pub type TlsStream<S> = tokio_btls::SslStream<S>;
 
-const CIPHERS: &str = "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:\
+/// One browser's ClientHello.
+#[derive(Debug, PartialEq)]
+pub struct Hello {
+    pub name: &'static str,
+    /// BoringSSL's cipher list; with `tls13` its TLS 1.3 suites first, in this order (Firefox's)
+    ciphers: &'static str,
+    tls13: bool,
+    groups: &'static str,
+    /// the key shares sent; empty is BoringSSL's (Chrome's): the first group, and X25519 after a hybrid
+    key_shares: &'static [KeyShare],
+    sigalgs: &'static [u16],
+    /// Chrome's GREASE and shuffled extensions, else this fixed order (Firefox)
+    order: &'static [u16],
+    alpn: &'static [u8],
+    /// ALPS for h2: Some(true) on its new codepoint (Chrome 133 and later)
+    alps: Option<bool>,
+    /// certificate compression: brotli (Chrome), or zlib, brotli and zstd (Firefox 148)
+    compression: &'static [u16],
+    /// GREASE ECH, with Firefox's fixed payload length when not 0
+    ech: Option<u16>,
+    /// Chrome 155's trust anchors and GREASE signature algorithm
+    trust_anchors: bool,
+    sct: bool,
+    ticket: bool,
+    psk_modes: bool,
+    delegated_credentials: Option<&'static str>,
+    record_size_limit: Option<u16>,
+}
+
+const CHROME_CIPHERS: &str = "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:\
 ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-RSA-AES128-SHA:\
 ECDHE-RSA-AES256-SHA:AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA";
-const GROUPS: &str = "X25519MLKEM768:X25519:P-256:P-384";
-// ML-DSA 44, 65, 87, then ecdsa_secp256r1_sha256, rsa_pss_rsae_sha256, rsa_pkcs1_sha256,
-// ecdsa_secp384r1_sha384, rsa_pss_rsae_sha384, rsa_pkcs1_sha384, rsa_pss_rsae_sha512, rsa_pkcs1_sha512
-const SIGALGS: [u16; 11] = [0x0904, 0x0905, 0x0906, 0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601];
-// Chrome 155's trust anchor IDs (uTLS chrome155TrustAnchorIDs)
-const TRUST_ANCHORS: [&[u8]; 28] = [
-    &[0x82, 0xdf, 0x13, 0x02, 0x01], &[0x82, 0xdf, 0x13, 0x02, 0x06], &[0x82, 0xdf, 0x13, 0x02, 0x0d],
-    &[0x82, 0xdf, 0x13, 0x02, 0x0e], &[0x82, 0xdf, 0x13, 0x02, 0x0f], &[0x82, 0xdf, 0x13, 0x02, 0x12],
-    &[0x82, 0xdf, 0x13, 0x02, 0x13], &[0x82, 0xdf, 0x13, 0x02, 0x14],
-    &[0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x07], &[0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x08],
-    &[0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x09], &[0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x0a],
-    &[0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x0b], &[0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x0c],
-    &[0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x0d], &[0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x12],
-    &[0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x13],
-    &[0xd6, 0x79, 0x09, 0x01], &[0xd6, 0x79, 0x09, 0x04], &[0xd6, 0x79, 0x09, 0x05], &[0xd6, 0x79, 0x09, 0x06],
-    &[0xd6, 0x79, 0x09, 0x07], &[0xd6, 0x79, 0x09, 0x08], &[0xd6, 0x79, 0x09, 0x0a], &[0xd6, 0x79, 0x09, 0x0b],
-    &[0xd6, 0x79, 0x09, 0x0c], &[0xd6, 0x79, 0x09, 0x0d], &[0xd6, 0x79, 0x09, 0x0f],
+const FIREFOX_CIPHERS: &str = "TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_256_GCM_SHA384:\
+ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:\
+ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-SHA:ECDHE-ECDSA-AES128-SHA:\
+ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA:AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA";
+// ecdsa_secp256r1_sha256, rsa_pss_rsae_sha256, rsa_pkcs1_sha256, ecdsa_secp384r1_sha384, rsa_pss_rsae_sha384,
+// rsa_pkcs1_sha384, rsa_pss_rsae_sha512, rsa_pkcs1_sha512
+const CHROME_SIGALGS: &[u16] = &[0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601];
+// ML-DSA 44, 65, 87 first (advertised only: vendor/btls-sys/patches/jiyu.patch)
+const CHROME_155_SIGALGS: &[u16] = &[0x0904, 0x0905, 0x0906, 0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601];
+const FIREFOX_SIGALGS: &[u16] = &[0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601, 0x0203, 0x0201];
+const FIREFOX_DC: &str = "ecdsa_secp256r1_sha256:ecdsa_secp384r1_sha384:ecdsa_secp521r1_sha512:ecdsa_sha1";
+const H2_H1: &[u8] = b"\x02h2\x08http/1.1";
+const BROTLI: &[u16] = &[2];
+// sni, ems, renegotiation_info, groups, ec_point_formats, session_ticket, alpn, status_request,
+// delegated_credentials, key_share, supported_versions, sigalgs, psk_key_exchange_modes, record_size_limit, ECH
+const FIREFOX_ORDER: &[u16] = &[0, 23, 0xff01, 10, 11, 35, 16, 5, 34, 51, 43, 13, 45, 28, 0xfe0d];
+// Firefox 148's: no session_ticket nor psk_key_exchange_modes, SCT and compress_certificate added
+const FIREFOX_148_ORDER: &[u16] = &[0, 23, 0xff01, 10, 11, 16, 5, 34, 18, 51, 43, 13, 28, 27, 0xfe0d];
+
+const fn chrome(name: &'static str, groups: &'static str, alps_new: bool, ech: bool) -> Hello {
+    Hello {
+        name,
+        ciphers: CHROME_CIPHERS,
+        tls13: false,
+        groups,
+        key_shares: &[],
+        sigalgs: CHROME_SIGALGS,
+        order: &[],
+        alpn: H2_H1,
+        alps: Some(alps_new),
+        compression: BROTLI,
+        ech: if ech { Some(0) } else { None },
+        trust_anchors: false,
+        sct: true,
+        ticket: true,
+        psk_modes: true,
+        delegated_credentials: None,
+        record_size_limit: None,
+    }
+}
+
+const fn firefox(name: &'static str, alpn: &'static [u8], ech: bool) -> Hello {
+    Hello {
+        name,
+        ciphers: FIREFOX_CIPHERS,
+        tls13: true,
+        groups: "X25519:P-256:P-384:P-521:ffdhe2048:ffdhe3072",
+        key_shares: &[KeyShare::X25519, KeyShare::P256],
+        sigalgs: FIREFOX_SIGALGS,
+        order: FIREFOX_ORDER,
+        alpn,
+        alps: None,
+        compression: &[],
+        ech: if ech { Some(223) } else { None },
+        trust_anchors: false,
+        sct: false,
+        ticket: true,
+        psk_modes: true,
+        delegated_credentials: Some(FIREFOX_DC),
+        record_size_limit: Some(0x4001),
+    }
+}
+
+const PQ_DRAFT: &str = "X25519Kyber768Draft00:X25519:P-256:P-384";
+const MLKEM: &str = "X25519MLKEM768:X25519:P-256:P-384";
+
+/// Chrome 114 to 155 and Firefox 102 to 148, as uTLS has them. The PSK ones are their hellos without a
+/// session to resume: no pre_shared_key, as the browser's first connection.
+pub const HELLOS: [Hello; 12] = [
+    Hello { sigalgs: CHROME_155_SIGALGS, trust_anchors: true, ..chrome("hellochrome_155", MLKEM, true, true) },
+    chrome("hellochrome_133", MLKEM, true, true),
+    chrome("hellochrome_131", MLKEM, false, true),
+    chrome("hellochrome_120_pq", PQ_DRAFT, false, true),
+    chrome("hellochrome_120", "X25519:P-256:P-384", false, true),
+    chrome("hellochrome_115_pq_psk", PQ_DRAFT, false, false),
+    chrome("hellochrome_115_pq", PQ_DRAFT, false, false),
+    chrome("hellochrome_114_padding_psk_shuf", "X25519:P-256:P-384", false, false),
+    Hello {
+        groups: "X25519MLKEM768:X25519:P-256:P-384:P-521:ffdhe2048:ffdhe3072",
+        key_shares: &[KeyShare::X25519_MLKEM768, KeyShare::X25519, KeyShare::P256],
+        order: FIREFOX_148_ORDER,
+        compression: &[1, 2, 3],
+        sct: true,
+        ticket: false,
+        psk_modes: false,
+        ..firefox("hellofirefox_148", H2_H1, true)
+    },
+    firefox("hellofirefox_120", H2_H1, true),
+    firefox("hellofirefox_105", H2_H1, false),
+    firefox("hellofirefox_102", b"\x02h2", false),
 ];
 
-/// Brotli, the one certificate compression Chrome offers.
+/// The hello a `tls-fingerprint` setting names, when this TLS can make it: the core's names (sing-box's
+/// short ones, Xray's hello names, in any case), Auto ("") this system's browser as the core's
+/// systemFingerprint has it. None for one only the core's uTLS has (Safari, iOS, older ones, random).
+pub fn hello(name: &str) -> Option<&'static Hello> {
+    let name = name.to_ascii_lowercase();
+    let name = match name.as_str() {
+        "" if cfg!(any(target_os = "macos", target_os = "ios")) => return None,
+        "" if cfg!(target_os = "linux") => "hellofirefox_148",
+        "" | "chrome" | "hellochrome_auto" | "chrome_psk" | "chrome_psk_shuffle" | "chrome_padding_psk_shuffle" | "chrome_pq" | "chrome_pq_psk" => {
+            "hellochrome_155"
+        }
+        "firefox" | "hellofirefox_auto" => "hellofirefox_148",
+        other => other,
+    };
+    HELLOS.iter().find(|h| h.name == name)
+}
+
 struct Brotli;
+struct Zlib;
+struct Zstd;
 
 impl CertificateCompressor for Brotli {
     const ALGORITHM: CertificateCompressionAlgorithm = CertificateCompressionAlgorithm::BROTLI;
@@ -46,25 +168,46 @@ impl CertificateCompressor for Brotli {
     }
 }
 
+impl CertificateCompressor for Zlib {
+    const ALGORITHM: CertificateCompressionAlgorithm = CertificateCompressionAlgorithm::ZLIB;
+    const CAN_COMPRESS: bool = false;
+    const CAN_DECOMPRESS: bool = true;
+
+    fn decompress<W: io::Write>(&self, input: &[u8], output: &mut W) -> io::Result<()> {
+        io::copy(&mut flate2::read::ZlibDecoder::new(input), output).map(|_| ())
+    }
+}
+
+impl CertificateCompressor for Zstd {
+    const ALGORITHM: CertificateCompressionAlgorithm = CertificateCompressionAlgorithm::ZSTD;
+    const CAN_COMPRESS: bool = false;
+    const CAN_DECOMPRESS: bool = true;
+
+    fn decompress<W: io::Write>(&self, input: &[u8], output: &mut W) -> io::Result<()> {
+        let mut decoder = ruzstd::decoding::StreamingDecoder::new(input).map_err(io::Error::other)?;
+        io::copy(&mut decoder, output).map(|_| ())
+    }
+}
+
 fn other(e: impl std::fmt::Display) -> io::Error {
-    io::Error::other(format!("Chrome TLS: {e}"))
+    io::Error::other(format!("TLS: {e}"))
 }
 
-/// A Chrome handshake to `server_name` over `stream`, its certificate not checked: Proton's Stealth,
+/// A handshake to `server_name` over `stream` as `hello`, its certificate not checked: Proton's Stealth,
 /// whose WireGuard handshake authenticates.
-pub async fn connect_unverified<S>(stream: S, server_name: &str) -> io::Result<TlsStream<S>>
+pub async fn connect_unverified<S>(stream: S, server_name: &str, hello: &Hello) -> io::Result<TlsStream<S>>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
 {
-    handshake(stream, server_name, false).await
+    handshake(stream, server_name, hello, false).await
 }
 
-/// A Chrome handshake to `server_name` over `stream`, its certificate checked against the system's roots.
-pub async fn connect<S>(stream: S, server_name: &str) -> io::Result<TlsStream<S>>
+/// A handshake to `server_name` over `stream` as `hello`, its certificate checked against the system's roots.
+pub async fn connect<S>(stream: S, server_name: &str, hello: &Hello) -> io::Result<TlsStream<S>>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
 {
-    handshake(stream, server_name, true).await
+    handshake(stream, server_name, hello, true).await
 }
 
 /// The system's root certificates: the bundle SSL_CERT_FILE names, or the distribution's.
@@ -80,20 +223,65 @@ fn roots() -> io::Result<Vec<X509>> {
     Err(other("no root certificates on this system"))
 }
 
-async fn handshake<S>(stream: S, server_name: &str, verify: bool) -> io::Result<TlsStream<S>>
+// Chrome 155's trust anchor IDs (uTLS chrome155TrustAnchorIDs)
+const TRUST_ANCHORS: [&[u8]; 28] = [
+    &[0x82, 0xdf, 0x13, 0x02, 0x01], &[0x82, 0xdf, 0x13, 0x02, 0x06], &[0x82, 0xdf, 0x13, 0x02, 0x0d],
+    &[0x82, 0xdf, 0x13, 0x02, 0x0e], &[0x82, 0xdf, 0x13, 0x02, 0x0f], &[0x82, 0xdf, 0x13, 0x02, 0x12],
+    &[0x82, 0xdf, 0x13, 0x02, 0x13], &[0x82, 0xdf, 0x13, 0x02, 0x14],
+    &[0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x07], &[0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x08],
+    &[0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x09], &[0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x0a],
+    &[0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x0b], &[0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x0c],
+    &[0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x0d], &[0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x12],
+    &[0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x13],
+    &[0xd6, 0x79, 0x09, 0x01], &[0xd6, 0x79, 0x09, 0x04], &[0xd6, 0x79, 0x09, 0x05], &[0xd6, 0x79, 0x09, 0x06],
+    &[0xd6, 0x79, 0x09, 0x07], &[0xd6, 0x79, 0x09, 0x08], &[0xd6, 0x79, 0x09, 0x0a], &[0xd6, 0x79, 0x09, 0x0b],
+    &[0xd6, 0x79, 0x09, 0x0c], &[0xd6, 0x79, 0x09, 0x0d], &[0xd6, 0x79, 0x09, 0x0f],
+];
+
+async fn handshake<S>(stream: S, server_name: &str, h: &Hello, verify: bool) -> io::Result<TlsStream<S>>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
 {
+    let refused = |what: &str| other(format!("BoringSSL refused {}'s {what}", h.name));
+    let chrome = h.order.is_empty();
     let mut b = SslConnector::builder(SslMethod::tls()).map_err(other)?;
     b.set_min_proto_version(Some(SslVersion::TLS1_2)).map_err(other)?;
     b.set_max_proto_version(Some(SslVersion::TLS1_3)).map_err(other)?;
-    b.set_cipher_list(CIPHERS).map_err(other)?;
-    b.set_curves_list(GROUPS).map_err(other)?;
-    b.set_grease_enabled(true);
-    b.set_permute_extensions(true);
+    b.set_preserve_tls13_cipher_list(h.tls13);
+    b.set_cipher_list(h.ciphers).map_err(other)?;
+    b.set_curves_list(h.groups).map_err(other)?;
+    b.set_grease_enabled(chrome);
+    b.set_permute_extensions(chrome);
+    if !chrome {
+        // the hello's order; BoringSSL puts any extension it does not list after these
+        unsafe {
+            if btls_sys::SSL_CTX_set_extension_order(b.as_ptr(), h.order.as_ptr(), h.order.len() as _) != 1 {
+                return Err(refused("extension order"));
+            }
+        }
+    }
     b.enable_ocsp_stapling();
-    b.set_alpn_protos(b"\x02h2\x08http/1.1").map_err(other)?;
-    b.add_certificate_compression_algorithm(Brotli).map_err(other)?;
+    if h.sct {
+        b.enable_signed_cert_timestamps();
+    }
+    if !h.ticket {
+        b.set_options(SslOptions::NO_TICKET);
+    }
+    b.set_alpn_protos(h.alpn).map_err(other)?;
+    for algorithm in h.compression {
+        match algorithm {
+            1 => b.add_certificate_compression_algorithm(Zlib),
+            2 => b.add_certificate_compression_algorithm(Brotli),
+            _ => b.add_certificate_compression_algorithm(Zstd),
+        }
+        .map_err(other)?;
+    }
+    if let Some(sigalgs) = h.delegated_credentials {
+        b.set_delegated_credentials(sigalgs).map_err(other)?;
+    }
+    if let Some(limit) = h.record_size_limit {
+        b.set_record_size_limit(limit);
+    }
     if verify {
         let mut store = X509StoreBuilder::new().map_err(other)?;
         for root in roots()? {
@@ -104,42 +292,64 @@ where
     } else {
         b.set_verify(SslVerifyMode::NONE);
     }
-    let anchors: Vec<u8> = TRUST_ANCHORS.iter().flat_map(|id| [&[id.len() as u8][..], id].concat()).collect();
     unsafe {
         let ctx = b.as_ptr();
-        boring_sys::SSL_CTX_enable_signed_cert_timestamps(ctx);
-        if boring_sys::SSL_CTX_set_verify_algorithm_prefs(ctx, SIGALGS.as_ptr(), SIGALGS.len()) != 1
-            || boring_sys::SSL_CTX_set1_requested_trust_anchors(ctx, anchors.as_ptr(), anchors.len()) != 1
-        {
-            return Err(other("BoringSSL refused Chrome's settings"));
+        if btls_sys::SSL_CTX_set_verify_algorithm_prefs(ctx, h.sigalgs.as_ptr(), h.sigalgs.len()) != 1 {
+            return Err(refused("signature algorithms"));
+        }
+        if h.trust_anchors {
+            let anchors: Vec<u8> = TRUST_ANCHORS.iter().flat_map(|id| [&[id.len() as u8][..], id].concat()).collect();
+            if btls_sys::SSL_CTX_set1_requested_trust_anchors(ctx, anchors.as_ptr(), anchors.len()) != 1 {
+                return Err(refused("trust anchors"));
+            }
         }
     }
     let mut config = b.build().configure().map_err(other)?;
     config.set_verify_hostname(verify);
-    config.set_enable_ech_grease(true);
+    if let Some(payload) = h.ech {
+        config.set_enable_ech_grease(true);
+        unsafe { btls_sys::SSL_set_ech_grease_payload_len(config.as_ptr(), payload) };
+    }
+    // AES first, as uTLS's Chrome on any machine; Firefox's GREASE ECH takes AES-GCM or ChaCha20 at random, as uTLS's
+    config.set_aes_hw_override(chrome || random_bit());
+    if !h.key_shares.is_empty() {
+        config.set_client_key_shares(h.key_shares).map_err(other)?;
+    }
     unsafe {
         let ssl = config.as_ptr();
-        // ALPS for h2, on its new codepoint (17613) as Chrome 133 and later
-        if boring_sys::SSL_add_application_settings(ssl, b"h2".as_ptr(), 2, std::ptr::null(), 0) != 1 {
-            return Err(other("BoringSSL refused ALPS"));
+        btls_sys::SSL_set_omit_psk_key_exchange_modes(ssl, (!h.psk_modes).into());
+        btls_sys::SSL_set_grease_sigalgs(ssl, h.trust_anchors.into());
+        if let Some(new_codepoint) = h.alps {
+            if btls_sys::SSL_add_application_settings(ssl, b"h2".as_ptr(), 2, std::ptr::null(), 0) != 1 {
+                return Err(refused("ALPS"));
+            }
+            btls_sys::SSL_set_alps_use_new_codepoint(ssl, new_codepoint.into());
         }
-        boring_sys::SSL_set_alps_use_new_codepoint(ssl, 1);
     }
-    tokio_boring::connect(config, server_name, stream).await.map_err(other)
+    let ssl = config.into_ssl(server_name).map_err(other)?;
+    let mut tls = TlsStream::new(ssl, stream).map_err(other)?;
+    Pin::new(&mut tls).connect().await.map_err(other)?;
+    Ok(tls)
+}
+
+fn random_bit() -> bool {
+    let mut b = [0u8];
+    let _ = getrandom::fill(&mut b);
+    b[0] & 1 == 1
 }
 
 #[cfg(test)]
 mod tests {
-    use super::connect_unverified;
+    use super::{HELLOS, Hello, connect_unverified, hello};
     use tokio::io::AsyncReadExt;
 
     /// The ClientHello the client sends: its record, read on a local listener that never answers.
-    async fn hello() -> Vec<u8> {
+    async fn sent(h: &'static Hello) -> Vec<u8> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let client = tokio::spawn(async move {
             let stream = tokio::net::TcpStream::connect(address).await.unwrap();
-            let _ = connect_unverified(stream, "www.example.com").await;
+            let _ = connect_unverified(stream, "www.example.com", h).await;
         });
         let (mut server, _) = listener.accept().await.unwrap();
         let mut header = [0u8; 5];
@@ -150,86 +360,111 @@ mod tests {
         [header.to_vec(), body].concat()
     }
 
-    fn u16s(b: &[u8]) -> Vec<u16> {
-        b.chunks(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect()
+    fn reference(name: &str) -> Vec<u8> {
+        let path = format!("{}/src/hellos/{}.hex", env!("CARGO_MANIFEST_DIR"), name.trim_start_matches("hello"));
+        let hex = std::fs::read_to_string(path).unwrap();
+        (0..hex.trim().len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect()
+    }
+
+    fn u16_at(b: &[u8], i: usize) -> u16 {
+        u16::from_be_bytes([b[i], b[i + 1]])
     }
 
     fn grease(v: u16) -> bool {
         v & 0x0f0f == 0x0a0a && v >> 8 == v & 0xff
     }
 
-    /// cipher suites, extensions in order, and each extension's body
-    fn parse(record: &[u8]) -> (Vec<u16>, Vec<(u16, Vec<u8>)>) {
+    /// A list of u16 with GREASE values as 0x0a0a.
+    fn u16s(b: &[u8]) -> Vec<u16> {
+        b.chunks(2).map(|c| u16::from_be_bytes([c[0], c[1]])).map(|v| if grease(v) { 0x0a0a } else { v }).collect()
+    }
+
+    /// What of a hello is the browser's, the random parts left out: the versions, the session ID's length,
+    /// the cipher suites, the extensions (in order, or sorted for a shuffled hello) and their bodies, a key
+    /// share's group and length, the ECH GREASE's suite and payload length, the padding's length.
+    fn shape(record: &[u8], shuffled: bool) -> Vec<String> {
         assert_eq!(record[0], 22, "a handshake record");
         let h = &record[5..];
         assert_eq!(h[0], 1, "a ClientHello");
-        let mut i = 4 + 2 + 32;
-        assert_eq!(h[i], 32, "a 32-byte session ID, as Chrome's");
-        i += 1 + 32;
-        let n = usize::from(u16::from_be_bytes([h[i], h[i + 1]]));
-        let ciphers = u16s(&h[i + 2..i + 2 + n]);
+        let mut out = vec![format!("record {:02x}{:02x} hello {:02x}{:02x} session id {}", record[1], record[2], h[4], h[5], h[38])];
+        let mut i = 4 + 2 + 32 + 1 + usize::from(h[38]);
+        let n = usize::from(u16_at(h, i));
+        out.push(format!("ciphers {:04x?}", u16s(&h[i + 2..i + 2 + n])));
         i += 2 + n;
-        assert_eq!(&h[i..i + 2], &[1, 0], "no compression");
-        i += 2;
-        let end = i + 2 + usize::from(u16::from_be_bytes([h[i], h[i + 1]]));
+        out.push(format!("compression {:02x?}", &h[i..i + 1 + usize::from(h[i])]));
+        i += 1 + usize::from(h[i]);
+        let end = i + 2 + usize::from(u16_at(h, i));
         i += 2;
         let mut extensions = Vec::new();
         while i < end {
-            let kind = u16::from_be_bytes([h[i], h[i + 1]]);
-            let n = usize::from(u16::from_be_bytes([h[i + 2], h[i + 3]]));
-            extensions.push((kind, h[i + 4..i + 4 + n].to_vec()));
-            i += 4 + n;
+            let kind = u16_at(h, i);
+            let body = &h[i + 4..i + 4 + usize::from(u16_at(h, i + 2))];
+            i += 4 + body.len();
+            let kind = if grease(kind) { 0x0a0a } else { kind };
+            let body = match kind {
+                10 | 13 => format!("{:04x?}", u16s(&body[2..])),
+                43 => format!("{:04x?}", u16s(&body[1..])),
+                51 => {
+                    let (mut shares, mut j) = (Vec::new(), 2);
+                    while j < body.len() {
+                        let n = usize::from(u16_at(body, j + 2));
+                        shares.push(format!("{:04x}:{n}", u16s(&body[j..j + 2])[0]));
+                        j += 4 + n;
+                    }
+                    shares.join(" ")
+                }
+                // kdf, AEAD (AES-128-GCM or ChaCha20), the enc's and the payload's lengths
+                0xfe0d => format!("kdf {:04x} aead {} enc {} payload {}", u16_at(body, 1), if [1, 3].contains(&u16_at(body, 3)) { "ok" } else { "?" }, u16_at(body, 6), body.len() - 42),
+                21 => format!("{} zeros", body.iter().filter(|b| **b == 0).count()),
+                _ => body.iter().map(|b| format!("{b:02x}")).collect(),
+            };
+            extensions.push(format!("{kind:04x} {body}"));
         }
-        (ciphers, extensions)
+        if shuffled {
+            // GREASE first and last, padding after it; between them any order
+            let last = extensions.iter().rposition(|e| e.starts_with("0a0a")).unwrap();
+            extensions[1..last].sort();
+        }
+        out.extend(extensions);
+        out
     }
 
     #[tokio::test]
-    async fn client_hello_is_chrome_155s() {
-        let (ciphers, extensions) = parse(&hello().await);
-        assert!(grease(ciphers[0]), "GREASE first");
-        assert_eq!(
-            ciphers[1..],
-            [0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc013, 0xc014, 0x009c, 0x009d, 0x002f, 0x0035]
-        );
-        // uTLS HelloChrome_155's: GREASE twice, then each once
-        let kinds: Vec<u16> = extensions.iter().map(|e| e.0).collect();
-        assert!(grease(kinds[0]) && grease(*kinds.last().unwrap()), "GREASE first and last: {kinds:x?}");
-        let mut middle = kinds[1..kinds.len() - 1].to_vec();
-        middle.sort();
-        let mut chrome = vec![0, 5, 10, 11, 13, 16, 18, 23, 27, 35, 43, 45, 51, 17613, 0xca34, 0xfe0d, 0xff01];
-        chrome.sort();
-        assert_eq!(middle, chrome);
-        let body = |kind: u16| extensions.iter().find(|e| e.0 == kind).unwrap().1.clone();
-        let groups = u16s(&body(10)[2..]);
-        assert!(grease(groups[0]));
-        assert_eq!(groups[1..], [0x11ec, 0x001d, 0x0017, 0x0018]);
-        let sigalgs = u16s(&body(13)[2..]);
-        assert!(grease(sigalgs[0]));
-        assert_eq!(sigalgs[1..], [0x0904, 0x0905, 0x0906, 0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601]);
-        assert_eq!(body(16), b"\x00\x0c\x02h2\x08http/1.1");
-        assert_eq!(body(17613), b"\x00\x03\x02h2");
-        assert_eq!(body(27), [2, 0, 2], "brotli");
-        assert_eq!(body(45), [1, 1], "psk_dhe_ke");
-        assert_eq!(body(11), [1, 0]);
-        assert_eq!(body(5), [1, 0, 0, 0, 0]);
-        let versions = u16s(&body(43)[1..]);
-        assert!(grease(versions[0]));
-        assert_eq!(versions[1..], [0x0304, 0x0303]);
-        // key shares: GREASE (one byte), X25519MLKEM768 (1216 bytes), X25519 (32)
-        let shares = body(51);
-        let mut i = 2;
-        let mut got = Vec::new();
-        while i < shares.len() {
-            let group = u16::from_be_bytes([shares[i], shares[i + 1]]);
-            let n = usize::from(u16::from_be_bytes([shares[i + 2], shares[i + 3]]));
-            got.push((if grease(group) { 0x0a0a } else { group }, n));
-            i += 4 + n;
+    async fn each_hello_is_utls_s() {
+        for h in &HELLOS {
+            let shuffled = h.order.is_empty();
+            let mut want = shape(&reference(h.name), shuffled);
+            let mut got = shape(&sent(h).await, shuffled);
+            // Chrome's GREASE ECH payload is one of BoringSSL's four lengths, uTLS's too
+            for shape in [&mut want, &mut got] {
+                for line in shape.iter_mut().filter(|l| l.starts_with("fe0d") && h.ech == Some(0)) {
+                    let payload: usize = line.rsplit(' ').next().unwrap().parse().unwrap();
+                    assert!([144, 176, 208, 240].contains(&payload), "{}: {line}", h.name);
+                    *line = line.replace(&format!("payload {payload}"), "payload chrome's");
+                }
+            }
+            if h.ech == Some(0) {
+                // a short ECH payload can leave the hello under 512 bytes, which BoringSSL pads, as Chrome itself; uTLS never
+                got.retain(|line| !line.starts_with("0015"));
+            }
+            assert_eq!(got, want, "{}", h.name);
         }
-        assert_eq!(got, [(0x0a0a, 1), (0x11ec, 1216), (0x001d, 32)]);
-        assert_eq!(body(0xca34).len(), 2 + 8 * 6 + 9 * 9 + 11 * 5, "the 28 trust anchor IDs");
-        assert!([144, 176, 208, 240].contains(&(body(0xfe0d).len() - 42)), "ECH GREASE's payload, as BoringSSL's");
-        // Chrome shuffles its extensions each time
-        let again: Vec<u16> = parse(&hello().await).1.iter().map(|e| e.0).collect();
-        assert_ne!(again[1..again.len() - 1], kinds[1..kinds.len() - 1]);
+    }
+
+    #[tokio::test]
+    async fn chrome_shuffles_its_extensions() {
+        let order = |record: Vec<u8>| shape(&record, false);
+        let h = hello("chrome").unwrap();
+        assert_ne!(order(sent(h).await), order(sent(h).await));
+    }
+
+    #[test]
+    fn names_reach_their_hellos() {
+        assert_eq!(hello("chrome").unwrap().name, "hellochrome_155");
+        assert_eq!(hello("HelloChrome_120").unwrap().name, "hellochrome_120");
+        assert_eq!(hello("chrome_pq").unwrap().name, "hellochrome_155");
+        assert_eq!(hello("firefox").unwrap().name, "hellofirefox_148");
+        assert_eq!(hello("").unwrap().name, "hellofirefox_148", "Auto on Linux is Firefox, as the core's");
+        assert!(hello("hellochrome_112_psk_shuf").is_none() && hello("safari").is_none() && hello("random").is_none());
     }
 }

@@ -1,5 +1,5 @@
 //! The fragment page's values, as the current app's tls_tricks_page.dart takes them: ranges the
-//! core reads, the OOB bytes, the method and the presets.
+//! core reads, the method and the presets.
 
 use crate::store::TlsTricks;
 
@@ -21,24 +21,13 @@ fn min(range: &str) -> u32 {
     range.split('-').next().and_then(|m| m.parse().ok()).unwrap_or(0)
 }
 
-/// The OOB bytes: 0..255, decimal or 0x hex, split on commas or spaces; joined with ", ".
-pub fn oob_bytes(input: &str) -> Option<String> {
-    let parts: Vec<&str> = input.split(|c: char| c == ',' || c.is_whitespace()).filter(|p| !p.is_empty()).collect();
-    let byte = |p: &str| match p.to_ascii_lowercase().strip_prefix("0x") {
-        Some(hex) => u8::from_str_radix(hex, 16).is_ok(),
-        None => p.parse::<u8>().is_ok(),
-    };
-    (!parts.is_empty() && parts.iter().all(|p| byte(p))).then(|| parts.join(", "))
-}
-
 /// A field of the page checked by its kind, as the core will read it: "range" (size, sleep),
-/// "packets" (the segments, from 1), "split" (empty no limit, else from 1) or "oob".
+/// "packets" (the segments, from 1), "split" (empty no limit, else from 1).
 pub fn check(input: &str, kind: &str) -> Option<String> {
     match kind {
         // Xray refuses segment 0
         "packets" => range(input, false).filter(|r| min(r) >= 1),
         "split" => range(input, true).filter(|r| r.is_empty() || min(r) >= 1),
-        "oob" => oob_bytes(input),
         _ => range(input, false),
     }
 }
@@ -111,15 +100,6 @@ mod tests {
         assert_eq!(field, "10-30");
         take(&mut field, "20-40", "range");
         assert_eq!(field, "20-40");
-    }
-
-    #[test]
-    fn oob() {
-        assert_eq!(oob_bytes("0,65  0x41").as_deref(), Some("0, 65, 0x41"));
-        assert_eq!(oob_bytes("255, 0XFF").as_deref(), Some("255, 0XFF"));
-        for bad in ["", " , ", "256", "0x100", "0x", "-1", "a"] {
-            assert_eq!(oob_bytes(bad), None, "{bad}");
-        }
     }
 
     #[test]

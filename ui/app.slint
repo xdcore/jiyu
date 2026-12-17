@@ -1419,8 +1419,6 @@ export component AppWindow inherits Window {
     in-out property <string> trick-segment-size;
     in-out property <string> trick-segment-sleep;
     in-out property <string> trick-segment-max-split;
-    in-out property <bool> trick-oob;
-    in-out property <string> trick-oob-bytes;
     // uTLS: what the settings list says, the fingerprint in use ("" Auto), the family it is in (-1 none),
     // the family opened and its fingerprints
     in property <string> utls-current;
@@ -2115,7 +2113,7 @@ export component AppWindow inherits Window {
                 SectionRow {
                     title: "Fragment";
                     icon: Icons.fragment;
-                    description: "ClientHello and TCP segment fragment, OOB byte";
+                    description: "ClientHello and TCP segment fragment";
                     clicked => { root.section = 7; }
                 }
                 SectionRow {
@@ -2833,25 +2831,6 @@ export component AppWindow inherits Window {
                         text <=> root.trick-segment-max-split;
                         valid: root.trick-ok(root.trick-segment-max-split, "split");
                         hint: "Empty for no limit, or a number from 1";
-                        edited => { root.settings-changed(); }
-                    }
-                }
-                if root.section == 7: Card {
-                    title: "OOB BYTE (URG FLAG)";
-                    Note {
-                        text: "Sends one extra byte with each of the first pieces as TCP urgent data, which sets the URG flag. The server's TCP takes it out; a filter that keeps it reads the ClientHello wrong. With more than one byte, keep a sleep between pieces.";
-                    }
-                    SwitchRow {
-                        text: "Send the OOB byte";
-                        checked <=> root.trick-oob;
-                        toggled => { root.settings-changed(); }
-                    }
-                    TrickField {
-                        label: "OOB bytes (0–255, comma-separated)";
-                        enabled: root.trick-oob;
-                        text <=> root.trick-oob-bytes;
-                        valid: root.trick-ok(root.trick-oob-bytes, "oob");
-                        hint: "Bytes 0–255, comma-separated (0x41 for hex)";
                         edited => { root.settings-changed(); }
                     }
                 }

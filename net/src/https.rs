@@ -1,5 +1,5 @@
-//! An HTTPS request as Chrome makes it: Chrome's TLS (crate::tls) with the certificate checked, then
-//! HTTP/2 or HTTP/1.1, whichever the server took of Chrome's ALPN. One connection a request.
+//! An HTTPS request as a browser makes it: its TLS (crate::tls) with the certificate checked, then
+//! HTTP/2 or HTTP/1.1, whichever the server took of its ALPN. One connection a request.
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
@@ -9,10 +9,18 @@ use std::time::Duration;
 /// The largest answer read
 const MAX_BODY: usize = 64 << 20;
 
-/// Sends `method` to `url` (https only) with `headers` and `body`; the status and the body, or why
-/// not, all within `timeout`.
-pub async fn request(method: &str, url: &str, headers: &[(&str, String)], body: Option<Vec<u8>>, timeout: Duration) -> Result<(u16, Vec<u8>), String> {
-    tokio::time::timeout(timeout, send(method, url, headers, body)).await.map_err(|_| format!("{url}: no answer in {} s", timeout.as_secs()))?
+/// Sends `method` to `url` (https only) with `headers` and `body` in `hello`'s TLS, with `tricks`'
+/// fragments; the status and the body, or why not, all within `timeout`.
+pub async fn request(
+    method: &str,
+    url: &str,
+    headers: &[(&str, String)],
+    body: Option<Vec<u8>>,
+    timeout: Duration,
+    hello: &crate::tls::Hello,
+    tricks: &crate::fragment::Tricks,
+) -> Result<(u16, Vec<u8>), String> {
+    tokio::time::timeout(timeout, send(method, url, headers, body, hello, tricks)).await.map_err(|_| format!("{url}: no answer in {} s", timeout.as_secs()))?
 }
 
 /// TCP to the host's addresses, IPv4 first, each given 5 s: an IPv6 route that leads nowhere (a
@@ -34,7 +42,14 @@ async fn dial(host: &str, port: u16) -> Result<tokio::net::TcpStream, String> {
     Err(why)
 }
 
-async fn send(method: &str, url: &str, headers: &[(&str, String)], body: Option<Vec<u8>>) -> Result<(u16, Vec<u8>), String> {
+async fn send(
+    method: &str,
+    url: &str,
+    headers: &[(&str, String)],
+    body: Option<Vec<u8>>,
+    hello: &crate::tls::Hello,
+    tricks: &crate::fragment::Tricks,
+) -> Result<(u16, Vec<u8>), String> {
     let uri: http::Uri = url.parse().map_err(|e| format!("{url}: {e}"))?;
     if uri.scheme_str() != Some("https") {
         return Err(format!("{url}: not https"));
@@ -42,7 +57,7 @@ async fn send(method: &str, url: &str, headers: &[(&str, String)], body: Option<
     let host = uri.host().ok_or_else(|| format!("{url}: no host"))?.to_string();
     let port = uri.port_u16().unwrap_or(443);
     let tcp = dial(&host, port).await?;
-    let tls = crate::tls::connect(tcp, &host).await.map_err(|e| format!("{host}: {e}"))?;
+    let tls = crate::tls::connect(tricks.wrap(tcp), &host, hello).await.map_err(|e| format!("{host}: {e}"))?;
     let h2 = tls.ssl().selected_alpn_protocol() == Some(b"h2");
 
     let mut request = http::Request::builder().method(method);
@@ -78,9 +93,22 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn a_real_site_over_chromes_tls() {
-        let (status, _) = super::request("GET", "https://www.google.com/generate_204", &[], None, std::time::Duration::from_secs(15)).await.unwrap();
+        let chrome = crate::tls::hello("chrome").unwrap();
+        let (status, _) = super::request("GET", "https://www.google.com/generate_204", &[], None, std::time::Duration::from_secs(15), chrome, &Default::default()).await.unwrap();
         assert_eq!(status, 204);
-        let refused = super::request("GET", "https://expired.badssl.com/", &[], None, std::time::Duration::from_secs(15)).await;
+        let refused = super::request("GET", "https://expired.badssl.com/", &[], None, std::time::Duration::from_secs(15), chrome, &Default::default()).await;
         assert!(refused.is_err(), "an expired certificate refused: {refused:?}");
+    }
+
+    /// `cargo test -p jiyu-net -- --ignored`: each browser's TLS completes a handshake with real servers
+    #[tokio::test]
+    #[ignore]
+    async fn each_hello_reaches_real_sites() {
+        for hello in &crate::tls::HELLOS {
+            for url in ["https://www.google.com/generate_204", "https://www.cloudflare.com/cdn-cgi/trace"] {
+                let answer = super::request("GET", url, &[], None, std::time::Duration::from_secs(15), hello, &Default::default()).await;
+                assert!(matches!(answer, Ok((200 | 204, _))), "{} {url}: {:?}", hello.name, answer.map(|a| a.0));
+            }
+        }
     }
 }

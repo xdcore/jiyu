@@ -472,8 +472,8 @@ async fn login_once(core: &Core, shared: &Shared, settings: &Settings, captcha_t
             device_frame: String::new(),
         }
     };
-    let response = if proton_api::runs(settings, request.session.as_ref()) {
-        Ok(proton_api::login(&request.username, &request.password, request.session.as_ref(), &request.captcha_token).await)
+    let response = if let Some(way) = proton_api::runs(settings, request.session.as_ref()) {
+        Ok(proton_api::login(&request.username, &request.password, request.session.as_ref(), &request.captcha_token, way).await)
     } else {
         call(core, settings, |mut c| async move { c.proton_login(request).await }).await
     };
@@ -488,8 +488,8 @@ pub async fn two_factor(core: &Core, shared: &Shared, settings: &Settings, code:
         st.error.clear();
         ProtonTwoFactorRequest { session: st.pending.clone(), code: code.trim().into(), tls_fingerprint: settings.tls_fingerprint.clone() }
     };
-    let response = if proton_api::runs(settings, request.session.as_ref()) {
-        Ok(proton_api::two_factor(request.session.as_ref(), &request.code).await)
+    let response = if let Some(way) = proton_api::runs(settings, request.session.as_ref()) {
+        Ok(proton_api::two_factor(request.session.as_ref(), &request.code, way).await)
     } else {
         call(core, settings, |mut c| async move { c.proton_two_factor(request).await }).await
     };
@@ -557,8 +557,8 @@ pub async fn load_servers(core: &Core, shared: &Shared, settings: &Settings) {
         st.error.clear();
         ProtonServersRequest { session: Some(st.account.session()), tls_fingerprint: settings.tls_fingerprint.clone() }
     };
-    let response = if proton_api::runs(settings, request.session.as_ref()) {
-        Ok(proton_api::servers(request.session.as_ref()).await)
+    let response = if let Some(way) = proton_api::runs(settings, request.session.as_ref()) {
+        Ok(proton_api::servers(request.session.as_ref(), way).await)
     } else {
         call(core, settings, |mut c| async move { c.proton_servers(request).await }).await
     };
@@ -611,8 +611,8 @@ async fn renew_certificate(core: &Core, shared: &Shared, settings: &Settings) {
         }
         ProtonCertificateRequest { session: Some(st.account.session()), tls_fingerprint: settings.tls_fingerprint.clone(), key: st.account.key.clone() }
     };
-    let response = if proton_api::runs(settings, request.session.as_ref()) {
-        Ok(proton_api::certificate(request.session.as_ref(), &request.key).await)
+    let response = if let Some(way) = proton_api::runs(settings, request.session.as_ref()) {
+        Ok(proton_api::certificate(request.session.as_ref(), &request.key, way).await)
     } else {
         call(core, settings, |mut c| async move { c.proton_certificate(request).await }).await
     };
@@ -752,8 +752,8 @@ pub async fn logout(core: &Core, shared: &Shared, settings: &Settings) {
     };
     if let Some(session) = session {
         let request = ProtonServersRequest { session: Some(session), tls_fingerprint: settings.tls_fingerprint.clone() };
-        if proton_api::runs(settings, request.session.as_ref()) {
-            let _ = proton_api::logout(request.session.as_ref()).await;
+        if let Some(way) = proton_api::runs(settings, request.session.as_ref()) {
+            let _ = proton_api::logout(request.session.as_ref(), way).await;
         } else {
             let _ = call(core, settings, |mut c| async move { c.proton_logout(request).await }).await;
         }

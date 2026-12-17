@@ -1,0 +1,139 @@
+diff --git a/include/openssl/ssl.h b/include/openssl/ssl.h
+index dd81949..4a85b54 100644
+--- a/include/openssl/ssl.h
++++ b/include/openssl/ssl.h
+@@ -5285,6 +5285,18 @@ OPENSSL_EXPORT int SSL_CTX_set_extension_order(SSL_CTX *ctx, const uint16_t *ids
+ // send record size limit extension.
+ OPENSSL_EXPORT void SSL_set_record_size_limit(SSL *ssl, uint16_t limit);
+ 
++// SSL_set_grease_sigalgs (Jiyu) puts a GREASE value first in |ssl|'s
++// ClientHello signature_algorithms when |enabled| is non-zero, as Chrome 155.
++OPENSSL_EXPORT void SSL_set_grease_sigalgs(SSL *ssl, int enabled);
++
++// SSL_set_omit_psk_key_exchange_modes (Jiyu) leaves the psk_key_exchange_modes
++// extension out of |ssl|'s ClientHello when |omit| is non-zero.
++OPENSSL_EXPORT void SSL_set_omit_psk_key_exchange_modes(SSL *ssl, int omit);
++
++// SSL_set_ech_grease_payload_len (Jiyu) fixes the GREASE ECH payload's length,
++// before the AEAD overhead; zero is BoringSSL's random length.
++OPENSSL_EXPORT void SSL_set_ech_grease_payload_len(SSL *ssl, uint16_t len);
++
+ // SSL_CTX_set_record_size_limit configures whether sockets on |ctx| should
+ // send record size limit extension.
+ OPENSSL_EXPORT void SSL_CTX_set_record_size_limit(SSL_CTX *ctx, uint16_t limit);
+diff --git a/ssl/encrypted_client_hello.cc b/ssl/encrypted_client_hello.cc
+index be01d9c..4635d2b 100644
+--- a/ssl/encrypted_client_hello.cc
++++ b/ssl/encrypted_client_hello.cc
+@@ -765,7 +765,10 @@ static bool setup_ech_grease(SSL_HANDSHAKE *hs) {
+   // estimate maximum_name_length to be between 32 and 100 bytes. Then round up
+   // to a multiple of 32, to match draft-ietf-tls-esni-13, section 6.1.3.
+   const size_t payload_len =
+-      32 * random_size(128 / 32, 224 / 32) + aead_overhead(aead);
++      (hs->config->ech_grease_payload_len != 0
++           ? hs->config->ech_grease_payload_len
++           : 32 * random_size(128 / 32, 224 / 32)) +
++      aead_overhead(aead);
+   bssl::ScopedCBB cbb;
+   CBB enc_cbb, payload_cbb;
+   uint8_t *payload;
+diff --git a/ssl/extensions.cc b/ssl/extensions.cc
+index 1240cc6..e4c62b9 100644
+--- a/ssl/extensions.cc
++++ b/ssl/extensions.cc
+@@ -995,6 +995,8 @@ static bool ext_sigalgs_add_clienthello(const SSL_HANDSHAKE *hs, CBB *out,
+   if (!CBB_add_u16(out_compressible, TLSEXT_TYPE_signature_algorithms) ||
+       !CBB_add_u16_length_prefixed(out_compressible, &contents) ||
+       !CBB_add_u16_length_prefixed(&contents, &sigalgs_cbb) ||
++      (hs->config->grease_sigalgs &&
++       !CBB_add_u16(&sigalgs_cbb, ssl_get_grease_value(hs, ssl_grease_sigalg))) ||
+       !tls12_add_verify_sigalgs(hs, &sigalgs_cbb) ||
+       !CBB_flush(out_compressible)) {
+     return false;
+@@ -2045,7 +2047,7 @@ static bool ext_psk_key_exchange_modes_add_clienthello(
+   }
+   // We do not support resumption with PAKEs, so do not offer any PSK key
+   // exchange modes, to signal the server not to send a ticket.
+-  if (hs->pake_prover != nullptr) {
++  if (hs->pake_prover != nullptr || hs->config->omit_psk_key_exchange_modes) {
+     return true;
+   }
+ 
+diff --git a/ssl/internal.h b/ssl/internal.h
+index c80e565..f1b32d2 100644
+--- a/ssl/internal.h
++++ b/ssl/internal.h
+@@ -1612,7 +1612,8 @@ enum ssl_grease_index_t {
+   ssl_grease_version,
+   ssl_grease_ticket_extension,
+   ssl_grease_ech_config_id,
+-  ssl_grease_last_index = ssl_grease_ech_config_id,
++  ssl_grease_sigalg,  // Jiyu
++  ssl_grease_last_index = ssl_grease_sigalg,
+ };
+ 
+ enum tls12_server_hs_state_t {
+@@ -3426,6 +3427,18 @@ struct SSL_CONFIG {
+   // record_size_limit is whether to send record size limit extension.
+   uint16_t record_size_limit = 0;
+ 
++  // grease_sigalgs puts a GREASE value first in the ClientHello's
++  // signature_algorithms (Jiyu: Chrome 155's).
++  bool grease_sigalgs = false;
++
++  // omit_psk_key_exchange_modes leaves the psk_key_exchange_modes extension out
++  // of the ClientHello (Jiyu: a uTLS hello without it).
++  bool omit_psk_key_exchange_modes = false;
++
++  // ech_grease_payload_len, if not zero, is the GREASE ECH payload's length
++  // before the AEAD overhead, instead of a random one (Jiyu: Firefox's 223).
++  uint16_t ech_grease_payload_len = 0;
++
+   // delegated_credentials, if not empty, is the set of signature algorithms
+   // supported by the client.
+   Array<uint16_t> delegated_credentials;
+diff --git a/ssl/ssl_lib.cc b/ssl/ssl_lib.cc
+index 117b9c9..93845fd 100644
+--- a/ssl/ssl_lib.cc
++++ b/ssl/ssl_lib.cc
+@@ -2204,6 +2204,24 @@ void SSL_set_record_size_limit(SSL *ssl, uint16_t limit) {
+   ssl->config->record_size_limit = limit;
+ }
+ 
++void SSL_set_grease_sigalgs(SSL *ssl, int enabled) {
++  if (ssl->config) {
++    ssl->config->grease_sigalgs = !!enabled;
++  }
++}
++
++void SSL_set_omit_psk_key_exchange_modes(SSL *ssl, int omit) {
++  if (ssl->config) {
++    ssl->config->omit_psk_key_exchange_modes = !!omit;
++  }
++}
++
++void SSL_set_ech_grease_payload_len(SSL *ssl, uint16_t len) {
++  if (ssl->config) {
++    ssl->config->ech_grease_payload_len = len;
++  }
++}
++
+ void SSL_CTX_set_record_size_limit(SSL_CTX *ctx, uint16_t limit) {
+   ctx->record_size_limit = limit;
+ }
+diff --git a/ssl/ssl_privkey.cc b/ssl/ssl_privkey.cc
+index 926d2c0..70216c8 100644
+--- a/ssl/ssl_privkey.cc
++++ b/ssl/ssl_privkey.cc
+@@ -575,7 +575,10 @@ static bool set_sigalg_prefs(Array<uint16_t> *out, Span<const uint16_t> prefs) {
+       // abstraction.
+       continue;
+     }
+-    if (get_signature_algorithm(pref) == nullptr) {
++    // Jiyu: ML-DSA-44/65/87 may be advertised for verifying, as Chrome does;
++    // a peer that picks one fails ssl_pkey_supports_algorithm.
++    if (get_signature_algorithm(pref) == nullptr &&
++        !(pref >= 0x0904 && pref <= 0x0906)) {
+       OPENSSL_PUT_ERROR(SSL, SSL_R_INVALID_SIGNATURE_ALGORITHM);
+       return false;
+     }

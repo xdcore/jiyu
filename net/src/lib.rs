@@ -1,5 +1,6 @@
 //! The network code both Jiyu's UI and its VPN service run.
 
+pub mod fragment;
 pub mod https;
 pub mod noise;
 pub mod packet;

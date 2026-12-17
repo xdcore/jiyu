@@ -1,5 +1,5 @@
 //! What a connect runs: the Rust engine when the profile is plain WireGuard (a WireGuard config, or
-//! Proton over UDP, TCP or Stealth with Chrome's TLS) in VPN mode with rules on names and addresses only; the Go engine module
+//! Proton over UDP, TCP or Stealth with a browser's TLS) in VPN mode with rules on names and addresses only; the Go engine module
 //! for everything else. The values are the core's (config/builder.go, proton.go, wireguard_chain.go,
 //! wireguard_noise.go), so a profile runs the same tunnel either way.
 
@@ -120,12 +120,6 @@ pub fn plan(start: &AdminBgStartRequest) -> Result<Plan, String> {
     plan.remote_dns = remote_dns;
     plan.direct_dns = direct_dns;
     plan.rules = rules;
-    if plan.peers.iter().any(|p| p.transport != Transport::Udp) {
-        let t = s.get("tls-tricks").cloned().unwrap_or(Value::Null);
-        if bool_of(&t, "enable-segment-fragment") || bool_of(&t, "enable-oob") {
-            return Err("WireGuard TCP with the TLS tricks' TCP fragments".into());
-        }
-    }
     Ok(plan)
 }
 
@@ -203,7 +197,7 @@ fn wireguard_config(content: &str) -> Result<Plan, String> {
     Ok(Plan {
         private_key: key(str_of(e, "private_key"))?,
         addresses,
-        peers: vec![Peer { host, port, public_key: key(public)?, transport: Transport::Udp, server_name: String::new() }],
+        peers: vec![Peer { host, port, public_key: key(public)?, transport: Transport::Udp, server_name: String::new(), hello: None, tricks: Default::default() }],
         preshared: if psk.is_empty() { None } else { Some(key(psk)?) },
         keepalive: p.get("persistent_keepalive_interval").and_then(Value::as_u64).filter(|&k| k > 0).map(|k| k as u16),
         reserved,
@@ -295,26 +289,33 @@ mod tests {
         // UDP's ports once each (51820 given and Proton's), then TCP on 443
         let udp: Vec<u16> = p.peers.iter().filter(|x| x.transport == Transport::Udp).map(|x| x.port).collect();
         assert_eq!(udp, vec![51820, 88, 1224, 500, 4500]);
-        assert_eq!(p.peers.last().unwrap().transport, Transport::Tcp);
-        assert!(p.peers.iter().all(|x| x.transport != Transport::Tls), "Auto's Stealth is Firefox's on Linux: Go's");
+        let last: Vec<Transport> = p.peers.iter().rev().take(2).map(|x| x.transport).collect();
+        assert_eq!(last, [Transport::Tls, Transport::Tcp]);
+        assert_eq!(p.peers.last().unwrap().hello.unwrap().name, "hellofirefox_148", "Auto's Stealth is Firefox's on Linux");
         s["proton"]["protocol"] = json!("wireguard-tls");
-        assert!(plan(&start(s.clone(), json!({}))).is_err_and(|e| e.contains("Firefox")));
+        s["tls-fingerprint"] = json!("safari");
+        assert!(plan(&start(s.clone(), json!({}))).is_err_and(|e| e.contains("safari")), "a fingerprint only uTLS has: Go's");
         s["tls-fingerprint"] = json!("chrome");
         let p = plan(&start(s.clone(), json!({}))).unwrap();
         assert_eq!((p.peers.len(), p.peers[0].transport, p.peers[0].port), (1, Transport::Tls, 443));
+        assert_eq!(p.peers[0].hello.unwrap().name, "hellochrome_155");
         assert_eq!(p.peers[0].server_name, jiyu_net::proton::server_name("198.51.100.1:443"));
         assert!(p.noise.is_none());
         s["proton"]["server-name"] = json!("example.com");
         assert_eq!(plan(&start(s.clone(), json!({}))).unwrap().peers[0].server_name, "example.com");
         s["proton"]["protocol"] = json!("auto");
         assert_eq!(plan(&start(s.clone(), json!({}))).unwrap().peers.last().unwrap().transport, Transport::Tls);
-        s["tls-tricks"] = json!({"enable-fragment": true});
-        assert!(plan(&start(s.clone(), json!({}))).unwrap().peers.iter().all(|x| x.transport != Transport::Tls), "Auto leaves Stealth to Go with the fragment");
-        s["proton"]["protocol"] = json!("wireguard-tls");
-        assert!(plan(&start(s.clone(), json!({}))).is_err_and(|e| e.contains("fragment")));
+        // the TLS tricks' fragments ride on the TCP and TLS ways, not on UDP's
+        s["tls-tricks"] = json!({"enable-fragment": true, "fragment-method": "sni", "enable-segment-fragment": true});
+        let p = plan(&start(s.clone(), json!({}))).unwrap();
+        let tls = p.peers.last().unwrap();
+        assert_eq!(tls.transport, Transport::Tls);
+        assert!(matches!(tls.tricks.hello, jiyu_net::fragment::Hello::SniCut { .. }) && tls.tricks.segments.is_some());
+        assert!(p.peers.iter().filter(|x| x.transport == Transport::Udp).all(|x| x.tricks.is_off()));
         s["proton"]["protocol"] = json!("wireguard-tcp");
-        s["tls-tricks"] = json!({"enable-segment-fragment": true});
-        assert!(plan(&start(s, json!({}))).is_err());
+        assert!(plan(&start(s.clone(), json!({}))).unwrap().peers.iter().all(|x| x.tricks.segments.is_some()));
+        s["tls-tricks"] = json!({"enable-fragment": true, "fragment-method": "range"});
+        assert!(plan(&start(s, json!({}))).is_err(), "a fragment the core refuses too");
     }
 
 }

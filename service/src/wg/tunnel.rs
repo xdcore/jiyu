@@ -1,5 +1,5 @@
 //! The running Rust engine: the TUN's packets through boringtun to the server over UDP (or TCP with
-//! TunSafe's framing, bare or in Chrome's TLS: Proton's Stealth), the app's noise before every handshake initiation, the reserved bytes of WARP,
+//! TunSafe's framing, bare or in a browser's TLS: Proton's Stealth), the app's noise before every handshake initiation, the reserved bytes of WARP,
 //! a new socket after handshakes go unanswered (the WireGuard fork's rebind), the DNS of the TUN
 //! answered by the rules, and each connection's bytes for the Traffic page.
 
@@ -96,6 +96,8 @@ struct Shared {
     peer: SocketAddr,
     transport: Transport,
     server_name: String,
+    hello: Option<&'static jiyu_net::tls::Hello>,
+    tricks: jiyu_net::fragment::Tricks,
     link: tokio::sync::RwLock<Arc<Link>>,
     // the link's generation: a reader of an older one stops
     generation: AtomicU64,
@@ -309,10 +311,10 @@ impl Shared {
         }
     }
 
-    /// The stream link's writer, with its reader: TCP, or Chrome's TLS on it for Stealth.
+    /// The stream link's writer, with its reader: TCP, or a browser's TLS on it for Stealth.
     async fn dial_tcp(self: &Arc<Self>) -> std::io::Result<tunsafe::Writer> {
-        let tls_name = (self.transport == Transport::Tls).then_some(self.server_name.as_str());
-        let (mut read, write) = tunsafe::open(marked_tcp(self.peer).await?, tls_name).await?;
+        let tls = self.hello.map(|h| (self.server_name.as_str(), h));
+        let (mut read, write) = tunsafe::open(marked_tcp(self.peer).await?, tls, &self.tricks).await?;
         let shared = self.clone();
         let generation = self.generation.load(Ordering::SeqCst);
         let mut stop = self.stop.clone();
@@ -613,6 +615,8 @@ impl Running {
             peer: address,
             transport: peer.transport,
             server_name: peer.server_name.clone(),
+            hello: peer.hello,
+            tricks: peer.tricks.clone(),
             link: tokio::sync::RwLock::new(Arc::new(link)),
             generation: AtomicU64::new(0),
             noise: plan.noise.clone(),
@@ -634,10 +638,10 @@ impl Running {
             stop: stop_rx.clone(),
             incoming,
         });
-        let transport = match peer.transport {
-            Transport::Udp => "UDP",
-            Transport::Tcp => "TCP",
-            Transport::Tls => "TLS (Chrome)",
+        let transport = match peer.hello {
+            Some(h) => format!("TLS ({})", h.name),
+            None if peer.transport == Transport::Udp => "UDP".into(),
+            None => "TCP".into(),
         };
         shared.say(2, format!("Rust engine: WireGuard to {address} over {transport}, MTU {}, {} rules", plan.mtu, shared.rules.len()));
         if peer.transport == Transport::Udp {
