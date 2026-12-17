@@ -116,7 +116,7 @@ many=$(seq 0 2999 | awk '{printf "%s\"100.%d.%d.0/24\"", (NR > 1 ? "," : ""), 64
 rules='{"rules":[{"enabled":true,"list_order":1,"name":"d","outbound":"direct","domain_suffix":["direct.test"]},{"enabled":true,"list_order":2,"name":"b","outbound":"block","domain":["blocked.test"],"ip_cidr":["198.18.0.0/15"]},{"enabled":true,"list_order":3,"name":"many","outbound":"direct","ip_cidr":['"$many"']}]}'
 extra=""
 [ "$mode" = go ] && extra=',"local-proxy-in-vpn":true' # anything the Rust engine leaves to Go
-export SETTINGS="{\"enable-tun\":true,\"chain-status\":\"off\",\"log-level\":\"warn\",\"log-file\":\"/dev/null\",\"ipv6-mode\":\"ipv4_only\",\"remote-dns-address\":\"udp://203.0.113.53\",\"direct-dns-address\":\"udp://10.99.0.1\",\"wireguard-noise\":{\"level\":\"dht\"},\"route-rule\":$rules$extra}"
+export SETTINGS="{\"enable-tun\":true,\"chain-status\":\"off\",\"log-level\":\"warn\",\"log-file\":\"/dev/null\",\"remote-dns-address\":\"udp://203.0.113.53\",\"direct-dns-address\":\"udp://10.99.0.1\",\"wireguard-noise\":{\"level\":\"dht\"},\"route-rule\":$rules$extra}"
 export CONFIG="{\"endpoints\":[{\"type\":\"wireguard\",\"tag\":\"wg\",\"address\":[\"10.8.0.2/32\"],\"private_key\":\"$client_key\",\"peers\":[{\"address\":\"10.99.0.1\",\"port\":51820,\"public_key\":\"$server_pub\",\"allowed_ips\":[\"0.0.0.0/0\"]}]}]}"
 
 echo "--- WireGuard over UDP ($mode engine)"
@@ -133,7 +133,7 @@ if [ "$mode" = rust ]; then
   check "other addresses through the TUN" 'ip route get 192.0.2.8 | grep -q "dev tun-jiyu"'
   check "a blocked name refused" 'dig +tries=1 +time=3 @172.19.0.53 blocked.test | grep -q REFUSED'
   check "a blocked range prohibited" 'ip route show table 19033 | grep -q "prohibit 198.18.0.0/15"'
-  check "no AAAA (IPv4 only)" '[ -z "$(dig +short +tries=1 +time=3 AAAA @172.19.0.53 site.test)" ]'
+  check "no AAAA: no IPv6 in the tunnel" '[ -z "$(dig +short +tries=1 +time=3 AAAA @172.19.0.53 site.test)" ]'
   curl -s --limit-rate 30k -o /dev/null http://203.0.113.80:8080/big &
   dl=$!
   sleep 2.5
@@ -155,10 +155,11 @@ echo "service rss after kB: $(rss)"
 if [ "$mode" = rust ]; then
   echo "--- Proton over TCP (TunSafe)"
   export CONFIG='{}'
-  export SETTINGS="{\"enable-tun\":true,\"chain-status\":\"off\",\"ipv6-mode\":\"ipv4_only\",\"remote-dns-address\":\"udp://203.0.113.53\",\"builtin-profile\":\"proton\",\"proton\":{\"private-key\":\"$client_key\",\"protocol\":\"wireguard-tcp\",\"tcp-port\":443,\"servers\":[{\"public-key\":\"$server_pub\",\"udp-ip\":\"10.99.0.1\",\"tcp-ip\":\"10.99.0.1\"}]}}"
+  export SETTINGS="{\"enable-tun\":true,\"chain-status\":\"off\",\"remote-dns-address\":\"udp://203.0.113.53\",\"builtin-profile\":\"proton\",\"proton\":{\"private-key\":\"$client_key\",\"protocol\":\"wireguard-tcp\",\"tcp-port\":443,\"servers\":[{\"public-key\":\"$server_pub\",\"udp-ip\":\"10.99.0.1\",\"tcp-ip\":\"10.99.0.1\"}]}}"
   $probe start
   check "web through WireGuard over TCP" '[ "$(curl -s -m 5 http://203.0.113.80:8080/hello)" = hello ]'
   check "the server saw Proton's address" "grep -q '^10.2.0.2' '$work/http.log'"
+  check "IPv6 into the TUN: Proton's tunnel has it" 'ip -6 route get 2001:db8::1 | grep -q "dev tun-jiyu"'
   echo "download MB/s over TCP: $(speed)"
   $probe stop
 

@@ -43,13 +43,6 @@ const URL_PRESETS: [&str; 11] = [
     "Custom",
 ];
 
-/// (core value, label, note)
-const IPV6_MODES: [(&str, &str, &str); 3] = [
-    ("ipv4_only", "Off (IPv4 only)", "Apps use IPv4 only. IPv6 is refused at once."),
-    ("prefer_ipv4", "On, IPv4 first", "IPv4 first. IPv6 only through a proxy verified to carry it."),
-    ("prefer_ipv6", "On, IPv6 first", "IPv6 first, only through a proxy verified to carry it."),
-];
-
 /// (core value, label)
 const INBOUND_MODES: [(&str, &str); 4] = [
     ("proxy", "Proxy service only"),
@@ -1068,9 +1061,6 @@ fn show_settings(ui: &AppWindow, s: &store::Settings) {
     ui.set_url_presets(ModelRc::new(VecModel::from(presets)));
     let custom = URL_PRESETS.len() - 1;
     ui.set_url_test_index(URL_PRESETS[..custom].iter().position(|&u| u == s.url_test).unwrap_or(custom) as i32);
-    ui.set_ipv6_modes(labels(&IPV6_MODES, 1));
-    ui.set_ipv6_notes(labels(&IPV6_MODES, 2));
-    ui.set_ipv6_index(index_of(&IPV6_MODES, &s.ipv6_mode));
     let labels = |items: &[(&str, &str)]| -> ModelRc<SharedString> {
         ModelRc::new(VecModel::from(items.iter().map(|i| SharedString::from(i.1)).collect::<Vec<_>>()))
     };
@@ -1190,7 +1180,6 @@ fn read_settings(ui: &AppWindow, s: &mut store::Settings) {
         ui.set_url_test(preset.into());
     }
     s.url_test = ui.get_url_test().trim().to_string();
-    s.ipv6_mode = IPV6_MODES[(ui.get_ipv6_index() as usize).min(2)].0.into();
 
     s.remote_dns = ui.get_remote_dns().trim().to_string();
     s.direct_dns = ui.get_direct_dns().trim().to_string();

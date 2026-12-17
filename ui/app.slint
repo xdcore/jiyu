@@ -1330,9 +1330,6 @@ export component AppWindow inherits Window {
     // the current app's test addresses, then Custom
     in property <[string]> url-presets;
     in-out property <int> url-test-index;
-    in property <[string]> ipv6-modes;
-    in property <[string]> ipv6-notes;
-    in-out property <int> ipv6-index;
     in property <[RuleItem]> rules;
     // the rule being dragged, how far, and a card's height with the gap, to count places by
     property <int> drag-index: -1;
@@ -2094,7 +2091,7 @@ export component AppWindow inherits Window {
                 SectionRow {
                     title: "General";
                     icon: Icons.general;
-                    description: "Theme, start on login, URL test, IPv6";
+                    description: "Theme, start on login, URL test";
                     clicked => { root.section = 0; }
                 }
                 SectionRow {
@@ -2201,20 +2198,6 @@ export component AppWindow inherits Window {
                         text <=> root.url-test;
                         placeholder-text: "https://1.1.1.1";
                         edited => { root.settings-changed(); }
-                    }
-                    Field {
-                        label: "IPv6 route";
-                        ComboBox {
-                            model: root.ipv6-modes;
-                            current-index <=> root.ipv6-index;
-                            selected => { root.settings-changed(); }
-                        }
-                        Text {
-                            text: root.ipv6-notes[root.ipv6-index];
-                            color: Theme.muted;
-                            font-size: 12px;
-                            wrap: word-wrap;
-                        }
                     }
                 }
                 if root.section == 3: HorizontalLayout {

@@ -98,11 +98,10 @@ struct Shared {
     generation: AtomicU64,
     noise: Option<Noise>,
     reserved: Option<[u8; 3]>,
-    has_v6: bool,
+    v6: net::V6,
     rules: Vec<Rule>,
     remote_dns: SocketAddr,
     direct_dns: SocketAddr,
-    ipv4_only: bool,
     netlink: Mutex<Netlink>,
     // the routes the lookups added, by address
     routed: Mutex<HashMap<IpAddr, Action>>,
@@ -480,7 +479,7 @@ impl Shared {
                 return;
             }
             // IPv6 with no IPv6 address in the tunnel: dropped, never sent from the real one
-            if p.flow.dst.is_ipv6() && !self.has_v6 {
+            if p.flow.dst.is_ipv6() && !self.v6.tunnel {
                 return;
             }
             self.stats.outgoing(p.flow, packet.len(), p.tcp_end);
@@ -504,7 +503,8 @@ impl Shared {
     async fn lookup(&self, query: Vec<u8>, flow: Flow) {
         let Some(question) = dns::question(&query) else { return };
         let by_name = rules::decide(&self.rules, Some(&question.name), None);
-        let answer = if question.qtype == dns::TYPE_AAAA && self.ipv4_only {
+        // no IPv6 in the tunnel: no IPv6 address, so apps go straight to IPv4
+        let answer = if question.qtype == dns::TYPE_AAAA && !self.v6.tunnel {
             dns::empty(&query)
         } else {
             match by_name {
@@ -534,7 +534,9 @@ impl Shared {
                         Action::Block => RouteKind::Prohibit,
                         Action::Proxy => RouteKind::Dev,
                     };
-                    routes.push((ip, if ip.is_ipv4() { 32 } else { 128 }, kind));
+                    if self.v6.routes(ip, kind) {
+                        routes.push((ip, if ip.is_ipv4() { 32 } else { 128 }, kind));
+                    }
                 }
             }
         }
@@ -609,10 +611,13 @@ impl Running {
         net::down();
         let tun = Tun::open(TUN).map_err(|e| format!("TUN: {e}"))?;
         let mut netlink = Netlink::open()?;
-        if let Err(e) = net::up(&plan.addresses, plan.mtu, &plan.rules, &mut netlink) {
-            net::down();
-            return Err(e);
-        }
+        let v6 = match net::up(&plan.addresses, plan.mtu, &plan.rules, &mut netlink) {
+            Ok(v6) => v6,
+            Err(e) => {
+                net::down();
+                return Err(e);
+            }
+        };
         let tun_index = netlink.index(TUN)?;
         let link = match peer.transport {
             Transport::Udp => Link::Udp(marked_udp(address).map_err(|e| {
@@ -634,11 +639,10 @@ impl Running {
             generation: AtomicU64::new(0),
             noise: plan.noise.clone(),
             reserved: plan.reserved,
-            has_v6: plan.addresses.iter().any(|(ip, _)| ip.is_ipv6()),
+            v6,
             rules: plan.rules,
             remote_dns: plan.remote_dns,
             direct_dns: plan.direct_dns,
-            ipv4_only: plan.ipv4_only,
             netlink: Mutex::new(netlink),
             routed: Mutex::new(HashMap::new()),
             tun_index,

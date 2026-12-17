@@ -20,8 +20,6 @@ pub struct Settings {
     pub noise_delay: String,
     /// What the profile starts on until a proxy is picked: lowest (ping) or last (connection).
     pub default_proxy: String,
-    /// ipv4_only, prefer_ipv4 or prefer_ipv6
-    pub ipv6_mode: String,
     /// The routing rules in their order, the built-in ones among them.
     pub rules: Vec<crate::rules::Rule>,
     /// MHR, the way through the user's Google Apps Script (hiddify-core config/mhr.go MHROptions).
@@ -446,7 +444,6 @@ impl Default for Settings {
             noise_size: "48-190".into(),
             noise_delay: "4".into(),
             default_proxy: "lowest".into(),
-            ipv6_mode: "ipv4_only".into(),
             rules: crate::rules::default_rules(),
             mhr: Mhr::default(),
             inbound: Inbound::default(),
@@ -544,7 +541,9 @@ impl Settings {
             "enable-fake-dns": self.fake_dns,
             "wireguard-noise": noise,
             "default-proxy": self.default_proxy,
-            "ipv6-mode": self.ipv6_mode,
+            // no setting: the tunnel finds out (the Go engine uses IPv6 only through a proxy that
+            // carries it, the Rust one only when the tunnel has an IPv6 address)
+            "ipv6-mode": "prefer_ipv4",
             "route-rule": crate::rules::route_rule(&self.rules),
             "rule-set-files": crate::rules::rule_set_files(&self.rule_sets()),
             "mhr": {

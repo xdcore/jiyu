@@ -40,7 +40,6 @@ pub struct Plan {
     pub noise: Option<Noise>,
     pub remote_dns: SocketAddr,
     pub direct_dns: SocketAddr,
-    pub ipv4_only: bool,
     pub rules: Vec<Rule>,
 }
 
@@ -107,11 +106,6 @@ pub fn plan(start: &AdminBgStartRequest) -> Result<Plan, String> {
             return Err(what.into());
         }
     }
-    let ipv4_only = match str_of(&s, "ipv6-mode") {
-        "ipv4_only" => true,
-        "" | "as_is" | "prefer_ipv4" | "prefer_ipv6" => false,
-        other => return Err(format!("IPv6 mode {other}")),
-    };
     let remote_dns = dns_server(s.get("remote-dns-address").and_then(Value::as_str).unwrap_or("1.1.1.1"))?;
     let direct_dns = dns_server(s.get("direct-dns-address").and_then(Value::as_str).unwrap_or("1.1.1.1"))?;
     let n = s.get("wireguard-noise").cloned().unwrap_or(Value::Null);
@@ -139,7 +133,6 @@ pub fn plan(start: &AdminBgStartRequest) -> Result<Plan, String> {
     plan.noise = if plan.peers.iter().all(|p| p.transport == Transport::Tcp) { None } else { noise };
     plan.remote_dns = remote_dns;
     plan.direct_dns = direct_dns;
-    plan.ipv4_only = ipv4_only;
     plan.rules = rules;
     if plan.peers.iter().any(|p| p.transport == Transport::Tcp) {
         let t = s.get("tls-tricks").cloned().unwrap_or(Value::Null);
@@ -164,7 +157,6 @@ fn empty_plan() -> Plan {
         noise: None,
         remote_dns: SocketAddr::from(([1, 1, 1, 1], 53)),
         direct_dns: SocketAddr::from(([1, 1, 1, 1], 53)),
-        ipv4_only: false,
         rules: vec![],
     }
 }
@@ -323,7 +315,7 @@ mod tests {
         assert_eq!(p.peers.len(), 1);
         assert_eq!(p.reserved, Some([1, 2, 3]));
         assert_eq!(p.mtu, 1408);
-        assert!(p.noise.is_some() && p.ipv4_only);
+        assert!(p.noise.is_some());
         assert_eq!(p.remote_dns, "1.1.1.1:53".parse().unwrap());
     }
 

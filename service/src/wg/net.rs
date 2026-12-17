@@ -49,23 +49,45 @@ pub fn resolved_runs() -> bool {
         || Command::new("resolvectl").arg("status").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
 }
 
+/// What up found of IPv6: the tunnel carries it (an IPv6 address the host took), and the host
+/// has a way of its own for it (a default route), which direct IPv6 needs.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct V6 {
+    pub tunnel: bool,
+    pub host: bool,
+}
+
 /// Puts the routing in place for the TUN (up, with its addresses and MTU) and the rules' addresses.
-pub fn up(addresses: &[(IpAddr, u8)], mtu: u16, rules: &[Rule], netlink: &mut Netlink) -> Result<(), String> {
+/// IPv6 only as far as there is any: none in the tunnel (or IPv6 off on the host), none routed.
+pub fn up(addresses: &[(IpAddr, u8)], mtu: u16, rules: &[Rule], netlink: &mut Netlink) -> Result<V6, String> {
     std::fs::write(marker(), b"1").map_err(|e| format!("{}: {e}", marker().display()))?;
     run("ip", &["link", "set", "dev", TUN, "mtu", &mtu.to_string(), "up"])?;
-    for (ip, prefix) in addresses {
-        run("ip", &["addr", "add", &format!("{ip}/{prefix}"), "dev", TUN])?;
+    let mut v6 = V6::default();
+    let mut added = Vec::new();
+    for &(ip, prefix) in addresses {
+        let result = run("ip", &["addr", "add", &format!("{ip}/{prefix}"), "dev", TUN]);
+        match (result, ip.is_ipv6()) {
+            (Ok(()), is_v6) => {
+                v6.tunnel |= is_v6;
+                added.push((ip, prefix));
+            }
+            (Err(e), false) => return Err(e),
+            (Err(e), true) => eprintln!("{SERVICE}: no IPv6 in the tunnel: {e}"),
+        }
     }
+    v6.host = v6.tunnel
+        && Command::new("ip").args(["-6", "route", "show", "default", "table", "main"]).stdin(Stdio::null()).output().is_ok_and(|o| !o.stdout.is_empty());
+    let addresses = &added[..];
     let index = netlink.index(TUN)?;
     let table = TABLE.to_string();
-    for family in ["-4", "-6"] {
+    for family in if v6.tunnel { &["-4", "-6"][..] } else { &["-4"][..] } {
         let steps = [
             run("ip", &[family, "route", "replace", "default", "dev", TUN, "table", &table]),
             run("ip", &[family, "rule", "add", "table", "main", "suppress_prefixlength", "0", "priority", &PRIORITY.to_string()]),
             run("ip", &[family, "rule", "add", "not", "fwmark", &format!("{MARK:#x}"), "table", &table, "priority", &(PRIORITY + 1).to_string()]),
         ];
         // IPv6 may be off on the host: then there is nothing of it to route
-        if family == "-4" {
+        if *family == "-4" {
             for step in steps {
                 step?;
             }
@@ -83,7 +105,7 @@ pub fn up(addresses: &[(IpAddr, u8)], mtu: u16, rules: &[Rule], netlink: &mut Ne
             Action::Proxy => RouteKind::Dev,
         };
         for (ip, prefix) in rule.addresses.cidrs() {
-            if seen.insert((ip, prefix)) {
+            if v6.routes(ip, kind) && seen.insert((ip, prefix)) {
                 routes.push((ip, prefix, kind));
             }
         }
@@ -108,7 +130,15 @@ pub fn up(addresses: &[(IpAddr, u8)], mtu: u16, rules: &[Rule], netlink: &mut Ne
         run("resolvectl", &["domain", TUN, "~."])?;
         let _ = run("resolvectl", &["default-route", TUN, "true"]);
     }
-    Ok(())
+    Ok(v6)
+}
+
+impl V6 {
+    /// Whether an address gets a route of this kind: IPv6 ones only when the tunnel carries IPv6,
+    /// and direct ones (back to the host's table) only when the host has IPv6 of its own.
+    pub fn routes(&self, ip: IpAddr, kind: RouteKind) -> bool {
+        ip.is_ipv4() || (self.tunnel && (kind != RouteKind::Throw || self.host))
+    }
 }
 
 /// Undoes up: the rules, the table, the firewall table; the TUN goes with its file. Also what an
@@ -258,5 +288,21 @@ impl Netlink {
             }
         }
         Ok(failed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipv6_routes_only_as_far_as_there_is_ipv6() {
+        let (v4, v6): (IpAddr, IpAddr) = ("1.2.3.4".parse().unwrap(), "2001:db8::1".parse().unwrap());
+        let none = V6::default();
+        assert!(none.routes(v4, RouteKind::Throw) && !none.routes(v6, RouteKind::Dev) && !none.routes(v6, RouteKind::Prohibit));
+        let tunnel_only = V6 { tunnel: true, host: false };
+        assert!(tunnel_only.routes(v6, RouteKind::Dev) && tunnel_only.routes(v6, RouteKind::Prohibit));
+        assert!(!tunnel_only.routes(v6, RouteKind::Throw), "direct IPv6 needs the host's own");
+        assert!(V6 { tunnel: true, host: true }.routes(v6, RouteKind::Throw));
     }
 }
