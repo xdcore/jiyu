@@ -63,6 +63,9 @@ export struct RuleSetRow {
 // A connection on the Traffic page.
 export struct TrafficRow {
     process: string,
+    // its process id, 0 when not found
+    pid: int,
+    // a program's row: how many connections it has, in place of a host
     host: string,
     // direct, proxy or block, for its colour
     kind: string,
@@ -1089,8 +1092,9 @@ export component AppWindow inherits Window {
         return t.is-float() && t.to-float() >= 1 && t.to-float() <= 65535 && Math.mod(t.to-float(), 1) == 0;
     }
 
-    // traffic: the connections, sorted by Rust
+    // traffic: the connections, or each program's with its own (traffic-programs), sorted by Rust
     in property <[TrafficRow]> traffic;
+    in-out property <bool> traffic-programs: true;
     // 0 speed, 1 total, 2 process, 3 domain, 4 rule
     in-out property <int> traffic-sort: 0;
     in-out property <bool> traffic-desc: true;
@@ -1367,6 +1371,27 @@ export component AppWindow inherits Window {
             property <length> total-w: self.speed-w;
             property <length> process-w: max(0px, self.inner - self.rule-w - self.speed-w - self.total-w) * 0.4;
             property <length> domain-w: max(0px, self.inner - self.rule-w - self.speed-w - self.total-w) * 0.6;
+            HorizontalLayout {
+                spacing: 6px;
+                padding-bottom: 8px;
+                alignment: start;
+                TabPill {
+                    text: "Programs";
+                    active: root.traffic-programs;
+                    clicked => {
+                        root.traffic-programs = true;
+                        root.traffic-sort-changed();
+                    }
+                }
+                TabPill {
+                    text: "Connections";
+                    active: !root.traffic-programs;
+                    clicked => {
+                        root.traffic-programs = false;
+                        root.traffic-sort-changed();
+                    }
+                }
+            }
             Rectangle {
                 height: 30px;
                 border-radius: 8px;
@@ -1383,7 +1408,7 @@ export component AppWindow inherits Window {
                     padding-left: 8px;
                     padding-right: 8px;
                     // n: column; sort: its sort index (Speed 0, Total 1, Process 2, Domain 3, Rule 4)
-                    for label[n] in ["PROCESS", "DOMAIN", "RULE", "SPEED", "TOTAL"]: Rectangle {
+                    for label[n] in ["PROCESS", root.traffic-programs ? "CONNECTIONS" : "DOMAIN", "RULE", "SPEED", "TOTAL"]: Rectangle {
                         property <int> sort: n < 3 ? n + 2 : n - 3;
                         preferred-width: n == 0 ? tp.process-w : n == 1 ? tp.domain-w : n == 2 ? tp.rule-w : n == 3 ? tp.speed-w : tp.total-w;
                         min-width: n == 2 ? 56px : n > 2 ? 78px : 0px;
@@ -1436,16 +1461,24 @@ export component AppWindow inherits Window {
                         spacing: 6px;
                         padding-left: 8px;
                         padding-right: 8px;
-                        Text {
+                        VerticalLayout {
                             preferred-width: tp.process-w;
                             min-width: 0;
                             horizontal-stretch: 0;
-                            text: t.process;
-                            color: Theme.text;
-                            font-weight: 700;
-                            font-size: 13px;
-                            overflow: elide;
-                            vertical-alignment: center;
+                            alignment: center;
+                            Text {
+                                text: t.process;
+                                color: Theme.text;
+                                font-weight: 700;
+                                font-size: 13px;
+                                overflow: elide;
+                            }
+                            if t.pid > 0: Text {
+                                text: "PID " + t.pid;
+                                color: Theme.muted;
+                                font-size: 11px;
+                                overflow: elide;
+                            }
                         }
                         Text {
                             preferred-width: tp.domain-w;
@@ -1461,7 +1494,8 @@ export component AppWindow inherits Window {
                             preferred-width: tp.rule-w;
                             min-width: 56px;
                             horizontal-stretch: 0;
-                            Rectangle {
+                            // a program's connections of more than one kind: none
+                            if t.kind != "": Rectangle {
                                 width: min(pill.preferred-width + 14px, parent.width);
                                 height: 18px;
                                 border-radius: 9px;

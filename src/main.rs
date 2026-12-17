@@ -515,17 +515,22 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
+    // the Traffic page's data while connected
+    let traffic: Arc<Mutex<Traffic>> = Arc::default();
     ui.on_traffic_sort_changed({
-        let weak = ui.as_weak();
+        let (weak, traffic) = (ui.as_weak(), traffic.clone());
         move || {
             let ui = weak.unwrap();
-            show_traffic(&ui, ui.get_traffic().iter().collect());
+            // disconnected, the page stays empty
+            if ui.get_state() == "on" {
+                show_traffic(&ui, &traffic.lock().unwrap());
+            }
         }
     });
 
     ui.on_toggle_connection({
-        let (weak, profiles, settings, cell, watchers, argo_state) =
-            (ui.as_weak(), profiles.clone(), settings.clone(), core_cell.clone(), watchers.clone(), argo_state.clone());
+        let (weak, profiles, settings, cell, watchers, argo_state, traffic) =
+            (ui.as_weak(), profiles.clone(), settings.clone(), core_cell.clone(), watchers.clone(), argo_state.clone(), traffic.clone());
         move || {
             let ui = weak.unwrap();
             let state = ui.get_state();
@@ -559,7 +564,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 return ui.set_message("Add a profile first.".into());
             };
             set_state(&ui, "connecting", "Connecting…");
-            let (weak, cell, watchers) = (weak.clone(), cell.clone(), watchers.clone());
+            let (weak, cell, watchers, traffic) = (weak.clone(), cell.clone(), watchers.clone(), traffic.clone());
             tokio::spawn(async move {
                 let result = match core(&cell).await {
                     Ok(core) => {
@@ -578,7 +583,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 match result {
                     Ok(client) => {
                         let _ = weak.upgrade_in_event_loop(|ui| set_state(&ui, "on", "Connected"));
-                        *watchers.lock().unwrap() = watch(client, weak);
+                        *watchers.lock().unwrap() = watch(client, weak, traffic);
                     }
                     Err(e) => {
                         let _ = weak.upgrade_in_event_loop(move |ui| {
@@ -625,7 +630,9 @@ fn stop_watching(watchers: &Mutex<Vec<JoinHandle<()>>>) {
 }
 
 /// Follows the running tunnel: its state, and its traffic each second.
-fn watch(client: ServiceClient, weak: Weak<AppWindow>) -> Vec<JoinHandle<()>> {
+fn watch(client: ServiceClient, weak: Weak<AppWindow>, traffic: Arc<Mutex<Traffic>>) -> Vec<JoinHandle<()>> {
+    // a new connection's programs start from nothing
+    *traffic.lock().unwrap() = Traffic::default();
     let status = {
         let (mut client, weak) = (client.clone(), weak.clone());
         tokio::spawn(async move {
@@ -653,9 +660,12 @@ fn watch(client: ServiceClient, weak: Weak<AppWindow>) -> Vec<JoinHandle<()>> {
                 Err(e) => return set_message(&weak, format!("Traffic: {}", e.message())),
             };
             let mut stream = res.into_inner();
+            let mut first = true;
             while let Ok(Some(list)) = stream.message().await {
-                let rows: Vec<TrafficRow> = list.items.into_iter().map(traffic_row).collect();
-                let _ = weak.upgrade_in_event_loop(move |ui| show_traffic(&ui, rows));
+                traffic.lock().unwrap().add(list.items, first);
+                first = false;
+                let traffic = traffic.clone();
+                let _ = weak.upgrade_in_event_loop(move |ui| show_traffic(&ui, &traffic.lock().unwrap()));
             }
         })
     };
@@ -679,9 +689,66 @@ fn watch(client: ServiceClient, weak: Weak<AppWindow>) -> Vec<JoinHandle<()>> {
     vec![status, connections, traffic]
 }
 
+/// The Traffic page's data while connected: the connections the core listed last, and each
+/// program's bytes sent and received since the connect, its closed connections' too.
+#[derive(Default)]
+struct Traffic {
+    connections: Vec<ConnectionInfo>,
+    // by program and process id
+    programs: HashMap<(String, u32), (i64, i64)>,
+}
+
+impl Traffic {
+    /// Takes the core's list of this second: each program's bytes grow by its connections' speeds,
+    /// the bytes of their last second (the first list has none: its bytes so far).
+    fn add(&mut self, list: Vec<ConnectionInfo>, first: bool) {
+        for c in &list {
+            let (up, down) = if first { (c.upload, c.download) } else { (c.upload_speed, c.download_speed) };
+            let bytes = self.programs.entry((c.process.clone(), c.pid)).or_default();
+            bytes.0 += up;
+            bytes.1 += down;
+        }
+        self.connections = list;
+    }
+
+    /// A row a program: its connections' speeds added up, its bytes since the connect, how many
+    /// connections it has now, and their rule when they all have the same.
+    fn program_rows(&self) -> Vec<TrafficRow> {
+        let mut live: HashMap<(&str, u32), (i64, i64, usize, &str)> = HashMap::new();
+        for c in &self.connections {
+            let p = live.entry((&c.process, c.pid)).or_insert((0, 0, 0, &c.kind));
+            p.0 += c.upload_speed;
+            p.1 += c.download_speed;
+            p.2 += 1;
+            if p.3 != c.kind {
+                p.3 = "";
+            }
+        }
+        self.programs
+            .iter()
+            .map(|((process, pid), &(up_total, down_total))| {
+                let (up, down, n, kind) = live.get(&(process.as_str(), *pid)).copied().unwrap_or((0, 0, 0, ""));
+                TrafficRow {
+                    process: if process.is_empty() { "—".into() } else { process.into() },
+                    pid: *pid as i32,
+                    host: format!("{n} connection{}", if n == 1 { "" } else { "s" }).into(),
+                    kind: kind.into(),
+                    up: speed(up).into(),
+                    down: speed(down).into(),
+                    up_total: size(up_total).into(),
+                    down_total: size(down_total).into(),
+                    speed: (up + down) as f32,
+                    total: (up_total + down_total) as f32,
+                }
+            })
+            .collect()
+    }
+}
+
 fn traffic_row(c: ConnectionInfo) -> TrafficRow {
     TrafficRow {
         process: if c.process.is_empty() { "—".into() } else { c.process.into() },
+        pid: c.pid as i32,
         host: c.host.into(),
         kind: c.kind.into(),
         up: speed(c.upload_speed).into(),
@@ -693,8 +760,14 @@ fn traffic_row(c: ConnectionInfo) -> TrafficRow {
     }
 }
 
-/// Shows the Traffic page's rows as its chips sort them; ties by host, so rows do not jump each second.
-fn show_traffic(ui: &AppWindow, mut rows: Vec<TrafficRow>) {
+/// Shows the Traffic page's rows, by program or by connection, as its chips sort them; ties by host,
+/// so rows do not jump each second.
+fn show_traffic(ui: &AppWindow, traffic: &Traffic) {
+    let mut rows = if ui.get_traffic_programs() {
+        traffic.program_rows()
+    } else {
+        traffic.connections.iter().cloned().map(traffic_row).collect()
+    };
     let desc = ui.get_traffic_desc();
     let sort = ui.get_traffic_sort();
     rows.sort_by(|a, b| {
@@ -706,7 +779,7 @@ fn show_traffic(ui: &AppWindow, mut rows: Vec<TrafficRow>) {
             _ => a.kind.cmp(&b.kind),
         };
         let order = if desc { order.reverse() } else { order };
-        order.then_with(|| a.host.cmp(&b.host)).then_with(|| a.process.cmp(&b.process))
+        order.then_with(|| a.host.cmp(&b.host)).then_with(|| a.process.cmp(&b.process)).then_with(|| a.pid.cmp(&b.pid))
     });
     // the same model refilled: a new one each second would scroll the list back to the top
     match ui.get_traffic().as_any().downcast_ref::<VecModel<TrafficRow>>() {
@@ -1518,5 +1591,44 @@ mod tests {
         assert_eq!(used_family("hellochrome_120"), 0);
         assert_eq!(used_family("hellofirefox_120"), 1);
         assert_eq!(used_family("hellogolang"), 8);
+    }
+
+    fn conn(process: &str, pid: u32, kind: &str, total: (i64, i64), speed: (i64, i64)) -> ConnectionInfo {
+        ConnectionInfo {
+            process: process.into(),
+            pid,
+            host: "example.com".into(),
+            kind: kind.into(),
+            upload: total.0,
+            download: total.1,
+            upload_speed: speed.0,
+            download_speed: speed.1,
+        }
+    }
+
+    #[test]
+    fn a_program_keeps_its_bytes_after_its_connections_close() {
+        let mut t = Traffic::default();
+        // the first list: bytes so far, no speeds
+        t.add(vec![conn("firefox", 10, "proxy", (100, 1000), (0, 0)), conn("firefox", 10, "direct", (5, 50), (0, 0))], true);
+        t.add(vec![conn("firefox", 10, "proxy", (130, 1300), (30, 300)), conn("curl", 22, "proxy", (7, 70), (7, 70))], false);
+        // curl's connection closed
+        t.add(vec![conn("firefox", 10, "proxy", (130, 1300), (0, 0))], false);
+
+        let mut rows = t.program_rows();
+        rows.sort_by(|a, b| a.process.cmp(&b.process));
+        let (curl, firefox) = (&rows[0], &rows[1]);
+        assert_eq!((curl.process.as_str(), curl.pid, curl.host.as_str(), curl.total), ("curl", 22, "0 connections", 77.0));
+        assert_eq!((firefox.pid, firefox.host.as_str(), firefox.kind.as_str()), (10, "1 connection", "proxy"));
+        assert_eq!(firefox.total, (105 + 1050 + 30 + 300) as f32);
+        assert_eq!(firefox.speed, 0.0);
+    }
+
+    #[test]
+    fn mixed_rules_show_none() {
+        let mut t = Traffic::default();
+        t.add(vec![conn("firefox", 10, "proxy", (1, 1), (0, 0)), conn("firefox", 10, "direct", (1, 1), (0, 0))], true);
+        let rows = t.program_rows();
+        assert_eq!((rows.len(), rows[0].kind.as_str(), rows[0].host.as_str()), (1, "", "2 connections"));
     }
 }

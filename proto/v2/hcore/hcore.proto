@@ -177,6 +177,7 @@ message ConnectionInfo {
   int64 download = 5;
   int64 upload_speed = 6; // bytes a second, over the last second
   int64 download_speed = 7;
+  uint32 pid = 8; // the process holding it (Linux), 0 when not found
 }
 
 message ConnectionList {
