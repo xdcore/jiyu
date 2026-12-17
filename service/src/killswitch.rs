@@ -137,7 +137,7 @@ fn write_private(path: &std::path::Path, content: &[u8]) {
     }
 }
 
-fn alive(pid: i32) -> bool {
+pub fn alive(pid: i32) -> bool {
     // SAFETY: signal 0 only checks the process exists; EPERM means it does
     let result = unsafe { libc::kill(pid, 0) };
     result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)

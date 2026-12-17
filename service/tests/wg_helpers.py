@@ -1,0 +1,83 @@
+"""The server side of service/tests/wg.sh, in the server's namespace:
+  dns ADDRESS name=ip ...       a DNS server on ADDRESS:53 that knows these names (A only)
+  relay ADDRESS PORT WG_PORT    TunSafe's WireGuard over TCP on ADDRESS:PORT, to WireGuard's UDP port
+"""
+import socket
+import struct
+import sys
+import threading
+
+
+def dns(address, entries):
+    names = dict(e.split("=", 1) for e in entries)
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind((address, 53))
+    while True:
+        query, peer = s.recvfrom(512)
+        if len(query) < 17:
+            continue
+        i, labels = 12, []
+        while i < len(query) and query[i]:
+            labels.append(query[i + 1:i + 1 + query[i]].decode("ascii", "replace"))
+            i += 1 + query[i]
+        qtype = struct.unpack(">H", query[i + 1:i + 3])[0]
+        name, end = ".".join(labels).lower(), i + 5
+        ip = names.get(name)
+        answer = b""
+        if ip and qtype == 1:
+            answer = b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 60, 4) + socket.inet_aton(ip)
+        rcode = 0 if ip else 3
+        header = query[:2] + struct.pack(">HHHHH", 0x8180 | rcode, 1, 1 if answer else 0, 0, 0)
+        s.sendto(header + query[12:end] + answer, peer)
+
+
+DATA = b"\x04\x00\x00\x00"
+
+
+def tunsafe(conn, wg_port):
+    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp.connect(("127.0.0.1", wg_port))
+
+    def down():
+        # as Proton's server: a data packet whose header the client can tell (the last one's, the
+        # counter one higher) goes as type 2, without it; the client counts every frame
+        prefix, count = None, 0
+        while True:
+            p = udp.recv(65535)
+            if len(p) >= 16 and p[:4] == DATA and p[:8] == prefix and int.from_bytes(p[8:16], "little") == count:
+                body = p[16:]
+                frame = bytes([0x80 | len(body) >> 8, len(body) & 0xFF]) + body
+            else:
+                frame = len(p).to_bytes(2, "big") + p
+                if len(p) >= 16 and p[:4] == DATA:
+                    prefix, count = p[:8], int.from_bytes(p[8:16], "little")
+            count += 1
+            try:
+                conn.sendall(frame)
+            except OSError:
+                return  # the client hung up
+
+    threading.Thread(target=down, daemon=True).start()
+    try:
+        while True:
+            header = conn.recv(2, socket.MSG_WAITALL)
+            if len(header) < 2:
+                return
+            kind, size = header[0] >> 6, (header[0] & 0x3F) << 8 | header[1]
+            body = conn.recv(size, socket.MSG_WAITALL) if size else b""
+            if kind != 0 or len(body) < size:
+                return  # the client sends whole packets only
+            udp.send(body)
+    finally:
+        conn.close()
+
+
+def relay(address, port, wg_port):
+    server = socket.create_server((address, int(port)))
+    while True:
+        conn, _ = server.accept()
+        threading.Thread(target=tunsafe, args=(conn, int(wg_port)), daemon=True).start()
+
+
+if __name__ == "__main__":
+    {"dns": lambda a: dns(a[0], a[1:]), "relay": lambda a: relay(*a)}[sys.argv[1]](sys.argv[2:])

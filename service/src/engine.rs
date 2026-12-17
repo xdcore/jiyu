@@ -83,16 +83,60 @@ impl Interceptor for ModuleSecret {
     }
 }
 
-/// The running module, if any; lifecycle orders starts, stops and reloads, one at a time.
+/// The running engine, if any: the Go module, or the Rust engine (crate::wg) for what it runs;
+/// lifecycle orders starts, stops and reloads, one at a time.
 #[derive(Default)]
 pub struct Engine {
     lifecycle: Mutex<()>,
     module: std::sync::Mutex<Option<Arc<Module>>>,
+    rust: std::sync::Mutex<Option<Arc<crate::wg::tunnel::Running>>>,
 }
 
 impl Engine {
     pub fn running(&self) -> bool {
-        self.current().is_some()
+        self.current().is_some() || self.rust().is_some()
+    }
+
+    /// The Rust engine, unless it ended on its own.
+    pub fn rust(&self) -> Option<Arc<crate::wg::tunnel::Running>> {
+        let mut rust = self.rust.lock().unwrap();
+        if rust.as_ref().is_some_and(|r| *r.ended.borrow()) {
+            rust.take();
+        }
+        rust.clone()
+    }
+
+    async fn stop_rust(&self) {
+        let rust = self.rust.lock().unwrap().take();
+        if let Some(rust) = rust {
+            rust.stop().await;
+        }
+    }
+
+    /// Starts the Rust engine for a start the plan takes: Ok(true) when it runs, Ok(false) for the
+    /// Go module to run it. What ran before is stopped first, either way.
+    async fn start_rust_locked(&self, start: &AdminBgStartRequest) -> bool {
+        self.stop_rust().await;
+        let plan = match crate::wg::plan::plan(start) {
+            Ok(plan) => plan,
+            Err(why) => {
+                eprintln!("{SERVICE}: the Go engine runs this connect: {why}");
+                return false;
+            }
+        };
+        self.unload_locked().await;
+        match crate::wg::tunnel::Running::start(plan).await {
+            Ok(running) => {
+                let running = Arc::new(running);
+                *self.rust.lock().unwrap() = Some(running.clone());
+                watch_owner(running, start.owner_pid);
+                true
+            }
+            Err(e) => {
+                eprintln!("{SERVICE}: the Rust engine did not start ({e}): the Go engine runs this connect");
+                false
+            }
+        }
     }
 
     /// The module, unless it exited on its own (its app gone, a crash).
@@ -118,6 +162,7 @@ impl Engine {
 
     pub async fn unload(&self) {
         let _lifecycle = self.lifecycle.lock().await;
+        self.stop_rust().await;
         self.unload_locked().await;
     }
 
@@ -134,6 +179,26 @@ impl Engine {
         *self.module.lock().unwrap() = Some(module.clone());
         Ok(module)
     }
+}
+
+/// The Rust engine stops once the app that started it is gone (two checks in a row), as the Go module
+/// does with its --owner-pid.
+fn watch_owner(running: Arc<crate::wg::tunnel::Running>, owner: i32) {
+    if owner <= 0 {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut gone = 0;
+        while !*running.ended.borrow() {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            gone = if crate::killswitch::alive(owner) { 0 } else { gone + 1 };
+            if gone >= 2 {
+                eprintln!("{SERVICE}: the app is gone: the Rust engine stops");
+                running.stop().await;
+                return;
+            }
+        }
+    });
 }
 
 async fn kill(module: &Module) {
@@ -301,6 +366,9 @@ impl HiddifyAdminBg for Admin {
         }
         // before the engine: its start lets nothing out either
         self.0.kill_switch.apply(&start).map_err(Status::failed_precondition)?;
+        if self.0.engine.start_rust_locked(&start).await {
+            return Ok(ok("OK"));
+        }
         let module = self.0.engine.load_locked(start.owner_pid).await?;
         let result = self.forward(&module, "start", |mut c| async move { c.start(start).await }).await;
         if result.is_err() {
@@ -316,6 +384,14 @@ impl HiddifyAdminBg for Admin {
         let start = request.into_inner();
         // also without an engine: the app reloads to lift the block of a kill switch turned off
         self.0.kill_switch.apply(&start).map_err(Status::failed_precondition)?;
+        // the Rust engine applies a change by starting again: in a moment, with nothing of the Go one to keep
+        if self.0.engine.rust().is_some() && !start.config_content.is_empty() {
+            if self.0.engine.start_rust_locked(&start).await {
+                return Ok(ok("OK"));
+            }
+            let module = self.0.engine.load_locked(start.owner_pid).await?;
+            return self.forward(&module, "start", |mut c| async move { c.start(start).await }).await;
+        }
         let module = self.0.engine.current().filter(|_| !start.config_content.is_empty());
         let Some(module) = module else {
             return Err(Status::failed_precondition("no running engine to reload"));
@@ -331,6 +407,9 @@ impl HiddifyAdminBg for Admin {
             return Err(Status::invalid_argument("missing tunnel configuration"));
         }
         self.0.kill_switch.apply(&start).map_err(Status::failed_precondition)?;
+        if self.0.engine.start_rust_locked(&start).await {
+            return Ok(ok("OK"));
+        }
         let module = self.0.engine.load_locked(start.owner_pid).await?;
         let result = self.forward(&module, "restart", |mut c| async move { c.restart(start).await }).await;
         if result.is_err() {
@@ -345,6 +424,7 @@ impl HiddifyAdminBg for Admin {
         if !self.0.engine.running() {
             return Ok(ok("Not Started"));
         }
+        self.0.engine.stop_rust().await;
         self.0.engine.unload_locked().await;
         Ok(ok("OK"))
     }
@@ -352,6 +432,9 @@ impl HiddifyAdminBg for Admin {
     /// At once, without waiting for a start, a stop or a reload under way: the app's liveness probe.
     async fn status(&self, _: Request<Empty>) -> Result<Response<AdminBgResponse>, Status> {
         let _busy = self.0.activity.begin()?;
+        if self.0.engine.rust().is_some() {
+            return Ok(ok("started"));
+        }
         let Some(module) = self.0.engine.current() else { return Ok(ok("stopped")) };
         match tokio::time::timeout(Duration::from_secs(5), module.admin().status(Empty {})).await {
             Ok(Ok(response)) => Ok(response),
@@ -421,6 +504,11 @@ impl tower::Service<http::Request<tonic::body::Body>> for CoreProxy {
                 Ok(busy) => busy,
                 Err(status) => return Ok(status.into_http()),
             };
+            // the Rust engine answers Jiyu's calls itself
+            if let Some(rust) = state.engine.rust() {
+                let mut api = crate::proto::hcore::core_server::CoreServer::new(crate::wg::api::Api(rust));
+                return Ok(api.call(request).await.unwrap_or_else(|e| match e {}));
+            }
             let Some(module) = state.engine.current() else {
                 return Ok(Status::unavailable("no engine runs").into_http());
             };

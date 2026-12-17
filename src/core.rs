@@ -110,6 +110,14 @@ fn cli_path() -> PathBuf {
     std::env::var_os("JIYU_CORE").map(PathBuf::from).unwrap_or_else(|| "/opt/jiyu/JiyuCli".into())
 }
 
+/// The core's own JSON: an object with its outbounds or endpoints.
+fn is_core_json(content: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(content)
+        .ok()
+        .and_then(|v| v.as_object().map(|o| o.contains_key("outbounds") || o.contains_key("endpoints")))
+        .unwrap_or(false)
+}
+
 /// Root's and nobody else's to change: pkexec runs it as root.
 fn root_owned(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -292,6 +300,16 @@ impl Core {
         Ok(res.content)
     }
 
+    /// A config as the engine reads it: one already in the core's JSON (a profile's config as it was
+    /// parsed when added, a built-in's placeholder) as it is, so a connect starts no core; anything
+    /// else (links, a subscription's text) parsed by the core. The engine checks the config at start.
+    pub async fn parsed(&self, content: &str) -> Result<String, String> {
+        if is_core_json(content) {
+            return Ok(content.to_string());
+        }
+        self.parse(content).await
+    }
+
     /// Downloads a URL in the core, directly and with Chrome's TLS handshake: the body and the
     /// headers, names in lower case.
     /// route is a fetch route: "" straight, fragment, warp or mhr (the settings' options).
@@ -347,7 +365,7 @@ impl Core {
     /// the administrator password.
     pub async fn connect(&self, name: &str, content: &str, settings: &Settings, waiting: impl Fn()) -> Result<ServiceClient, String> {
         self.apply(settings).await?;
-        let config = self.parse(content).await?;
+        let config = self.parsed(content).await?;
         let request = AdminBgStartRequest {
             config_content: config,
             config_name: name.into(),
@@ -468,6 +486,16 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn core_json_skips_the_parse() {
+        assert!(is_core_json(r#"{"outbounds":[{"type":"socks","tag":"a"}]}"#));
+        assert!(is_core_json(r#"{"endpoints":[{"type":"wireguard","tag":"w"}]}"#));
+        assert!(is_core_json(&crate::argo::placeholder("WARP")));
+        assert!(!is_core_json("vless://x@1.2.3.4:443#a"));
+        assert!(!is_core_json(r#"{"proxies":[]}"#), "Clash YAML as JSON is the core's to read");
+        assert!(!is_core_json("[1,2]"));
+    }
 
     fn rss_kb(pid: u32) -> u64 {
         let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();

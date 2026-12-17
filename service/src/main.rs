@@ -7,6 +7,7 @@
 mod engine;
 mod install;
 mod killswitch;
+mod wg;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -20,6 +21,10 @@ pub mod proto {
     }
     pub mod adminbgservice {
         tonic::include_proto!("adminbgservice");
+    }
+    #[allow(dead_code)]
+    pub mod hcore {
+        tonic::include_proto!("hcore");
     }
 }
 
@@ -183,6 +188,7 @@ fn run() -> ExitCode {
         // an engine killed with the service (a crash, SIGKILL) left its TUN's routing behind: the host
         // has no network until the next connect, so undo it before waiting for the app
         engine::cleanup_leftovers().await;
+        wg::net::cleanup_leftovers();
         state.kill_switch.restore();
         eprintln!("{SERVICE}: listening on {:?} (from systemd: {on_demand})", listener.local_addr().ok());
 

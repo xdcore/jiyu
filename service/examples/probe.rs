@@ -3,6 +3,8 @@
 //! For tests in a namespace of their own (see service/tests/netns.sh); prints `name: value` lines.
 //! Env: JIYU_SERVICE_LISTEN (127.0.0.1:18030), JIYU_SERVICE_DATA (the secret's folder), SERVICE_PID,
 //! KILL_SWITCH=1 to ask for the kill switch.
+//! Or one step at a time, for the engine tests (service/tests/wg.sh): `probe start` (SETTINGS and
+//! CONFIG as JSON, OWNER_PID), `probe streams` (the API's numbers, connections and log), `probe stop`.
 
 use std::time::{Duration, Instant};
 use tonic::metadata::{Ascii, MetadataValue};
@@ -54,6 +56,41 @@ fn children(parent: u32) -> Vec<u32> {
     out
 }
 
+async fn step(step: &str, admin: &mut HiddifyAdminBgClient<tonic::service::interceptor::InterceptedService<Channel, Secret>>, core: &mut CoreClient<tonic::service::interceptor::InterceptedService<Channel, Secret>>) {
+    match step {
+        "start" => {
+            let env = |k: &str| std::env::var(k).unwrap_or_default();
+            let owner = env("OWNER_PID").parse().unwrap_or(std::process::id() as i32);
+            let start = AdminBgStartRequest { config_content: env("CONFIG"), config_name: "wg".into(), settings_json: env("SETTINGS"), owner_pid: owner, ..Default::default() };
+            let began = Instant::now();
+            match admin.start(start).await {
+                Ok(r) => println!("start: {} in {} ms", r.into_inner().message, began.elapsed().as_millis()),
+                Err(e) => {
+                    println!("start failed: {}", e.message());
+                    std::process::exit(1);
+                }
+            }
+        }
+        "stop" => {
+            let began = Instant::now();
+            let stopped = admin.stop(Empty {}).await.expect("stop").into_inner().message;
+            println!("stop: {stopped} in {} ms", began.elapsed().as_millis());
+        }
+        _ => {
+            let info = core.get_system_info(Empty {}).await.expect("system info").into_inner();
+            println!("total up {} down {}, connections {}, profile {}", info.uplink_total, info.downlink_total, info.connections_out, info.current_profile);
+            let list = tokio::time::timeout(Duration::from_secs(3), async { core.connections_info(Empty {}).await.ok()?.into_inner().message().await.ok()? }).await;
+            for c in list.ok().flatten().map(|l| l.items).unwrap_or_default() {
+                println!("connection: {} pid {} {} {} up {} down {}", c.process, c.pid, c.host, c.kind, c.upload, c.download);
+            }
+            let mut log = core.log_listener(proto::hcore::LogRequest::default()).await.expect("log").into_inner();
+            while let Ok(Ok(Some(line))) = tokio::time::timeout(Duration::from_millis(500), log.message()).await {
+                println!("log: {}", line.message);
+            }
+        }
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let listen = std::env::var("JIYU_SERVICE_LISTEN").unwrap_or_else(|_| "127.0.0.1:18030".into());
@@ -64,6 +101,9 @@ async fn main() {
     let good = Secret(secret.trim().parse().unwrap());
     let mut admin = HiddifyAdminBgClient::with_interceptor(channel.clone(), good.clone());
     let mut core = CoreClient::with_interceptor(channel.clone(), good.clone());
+    if let Some(name) = std::env::args().nth(1) {
+        return step(&name, &mut admin, &mut core).await;
+    }
 
     let status = admin.status(Empty {}).await.expect("status").into_inner().message;
     println!("status before: {status}");

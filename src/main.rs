@@ -683,7 +683,7 @@ fn main() -> Result<(), slint::PlatformError> {
                             }
                             // the core takes a hop's config as it parsed it
                             if let Some(config) = &hop_config {
-                                settings.chain_profile = core.parse(config).await?;
+                                settings.chain_profile = core.parsed(config).await?;
                             }
                             core.connect(&name, &content, &settings, waiting).await
                         }

@@ -1,0 +1,189 @@
+#!/bin/sh
+# The Rust WireGuard engine end to end, in namespaces of its own (no password, the host's network
+# untouched): a kernel WireGuard server with a DNS server, a web server and a TunSafe relay (Proton's
+# WireGuard over TCP) in one network namespace; the service, driven by examples/probe.rs, in another;
+# a veth pair between them. Prints ok/FAIL lines and the numbers.
+# Usage: WG=/path/to/wg service/tests/wg.sh [go]   (go: the same tunnel on the Go engine module)
+# SERVICE_BIN: another build of the service (target/release/jiyu-service, for the numbers)
+set -eu
+if [ "${WG_TEST_INNER:-}" != 1 ]; then
+  cd "$(dirname "$0")/../.."
+  export PATH="$HOME/.cargo/bin:$PATH"
+  cargo build -q -p jiyu-service --example probe
+  export WG="${WG:-wg}" root="$PWD" mode="${1:-rust}" work="$(mktemp -d)"
+  trap 'rm -rf "$work"' EXIT
+  mkdir -p "$work/data" "$work/run" "$work/empty" "$work/www"
+  head -c 48 /dev/urandom | base64 | tr -d '\n=' >"$work/data/control.secret"
+  chmod 600 "$work/data/control.secret"
+  echo hello >"$work/www/hello"
+  truncate -s 300M "$work/www/big"
+  umask 077
+  "$WG" genkey >"$work/server.key"
+  "$WG" genkey >"$work/client.key"
+  WG_TEST_INNER=1 unshare -rnm sh -eu "$0"
+  exit
+fi
+
+# whatever way this ends, the servers in the background end with it
+trap 'kill $bg 2>/dev/null || true' EXIT
+mount --bind "$work/empty" /run/dbus 2>/dev/null || true
+mount --bind "$work/empty" /run/systemd 2>/dev/null || true
+export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent
+ip link set lo up
+
+# the server
+unshare -n sleep 300 &  # holds the server's namespace; ends by itself too
+server=$!
+bg=$server
+sleep 0.2
+S="nsenter -t $server -n"
+ip link add v0 type veth peer name v1 netns "$server"
+ip addr add 10.99.0.2/24 dev v0
+ip link set v0 up
+ip route add default via 10.99.0.1
+$S ip link set lo up
+$S ip addr add 10.99.0.1/24 dev v1
+$S ip link set v1 up
+$S ip addr add 203.0.113.80/32 dev lo
+$S ip addr add 203.0.113.53/32 dev lo
+$S ip link add wg0 type wireguard
+$S "$WG" set wg0 private-key "$work/server.key" listen-port 51820 peer "$("$WG" pubkey <"$work/client.key")" allowed-ips 10.8.0.2/32,10.2.0.2/32
+$S ip addr add 10.8.0.1/24 dev wg0
+$S ip link set wg0 up
+$S ip route add 10.2.0.2/32 dev wg0
+# packets to WireGuard's port that are no WireGuard message: the noise
+$S nft -f - <<'EOF'
+table inet t {
+	chain c {
+		type filter hook input priority 0; policy accept;
+		udp dport 51820 @ih,0,8 > 4 counter
+	}
+}
+EOF
+helpers="$root/service/tests/wg_helpers.py"
+$S python3 -I "$helpers" dns 203.0.113.53 site.test=203.0.113.80 direct.test=192.0.2.66 &
+bg="$bg $!"
+$S python3 -I "$helpers" dns 10.99.0.1 site.test=198.51.100.9 direct.test=192.0.2.7 &
+bg="$bg $!"
+$S python3 -I "$helpers" relay 10.99.0.1 443 51820 &
+bg="$bg $!"
+$S python3 -I -m http.server --bind 203.0.113.80 -d "$work/www" 8080 2>"$work/http.log" >/dev/null &
+bg="$bg $!"
+
+# the service
+export JIYU_SERVICE_DATA="$work/data" HIDDIFY_ADMIN_BG_DATA="$work/data" JIYU_SERVICE_RUN="$work/run"
+export JIYU_SERVICE_LISTEN=127.0.0.1:18030 JIYU_CORE="$root/target/core/JiyuCli" JIYU_ENGINE_NO_RESOLVED=1
+"${SERVICE_BIN:-$root/target/debug/jiyu-service}" run >"$work/service.log" 2>&1 &
+svc=$!
+for i in 1 2 3 4 5 6 7 8 9 10; do sleep 0.3; nc -z 127.0.0.1 18030 2>/dev/null && break; done
+probe="$root/target/debug/examples/probe"
+export OWNER_PID=$$
+
+fails=0
+check() {
+  if sh -c "$2" >/dev/null 2>&1; then echo "ok   $1"; else echo "FAIL $1"; fails=$((fails + 1)); fi
+}
+handshake() { # waits up to $1 s for a handshake with the server
+  i=0
+  while [ $i -lt $(($1 * 4)) ]; do
+    $S "$WG" show wg0 latest-handshakes | awk '{exit !($2 > 0)}' && return 0
+    sleep 0.25; i=$((i + 1))
+  done
+  return 1
+}
+rss() { # the service's memory and its engine module's, kB
+  total=$(awk '/VmRSS/ {print $2}' "/proc/$svc/status")
+  for c in $(cat /proc/$svc/task/*/children 2>/dev/null); do
+    total=$((total + $(awk '/VmRSS/ {print $2}' "/proc/$c/status" 2>/dev/null || echo 0)))
+  done
+  echo "$total"
+}
+ticks() { # CPU time of the service and its engine module, in clock ticks
+  for p in $svc $(cat /proc/$svc/task/*/children 2>/dev/null); do
+    sed 's/.*) //' "/proc/$p/stat" 2>/dev/null | awk '{print $12 + $13}'
+  done | awk '{t += $1} END {print t}'
+}
+speed() { # MB/s of a 300 MB download, and the engine's CPU ms for each 100 MB
+  before=$(ticks)
+  mb=$(curl -s -m 60 -o /dev/null -w '%{speed_download}' "http://203.0.113.80:8080/big" | awk '{printf "%.0f", $1 / 1048576}')
+  echo "$mb, CPU ms per 100 MB: $(( ($(ticks) - before) * 1000 / $(getconf CLK_TCK) / 3 ))"
+}
+
+server_pub=$("$WG" pubkey <"$work/server.key")
+client_key=$(cat "$work/client.key")
+# as many ranges as a country's geoip list: thousands of routes at the connect
+many=$(seq 0 2999 | awk '{printf "%s\"100.%d.%d.0/24\"", (NR > 1 ? "," : ""), 64 + int($1 / 256), $1 % 256}')
+rules='{"rules":[{"enabled":true,"list_order":1,"name":"d","outbound":"direct","domain_suffix":["direct.test"]},{"enabled":true,"list_order":2,"name":"b","outbound":"block","domain":["blocked.test"],"ip_cidr":["198.18.0.0/15"]},{"enabled":true,"list_order":3,"name":"many","outbound":"direct","ip_cidr":['"$many"']}]}'
+extra=""
+[ "$mode" = go ] && extra=',"local-proxy-in-vpn":true' # anything the Rust engine leaves to Go
+export SETTINGS="{\"enable-tun\":true,\"chain-status\":\"off\",\"log-level\":\"warn\",\"log-file\":\"/dev/null\",\"ipv6-mode\":\"ipv4_only\",\"remote-dns-address\":\"udp://203.0.113.53\",\"direct-dns-address\":\"udp://10.99.0.1\",\"wireguard-noise\":{\"level\":\"dht\"},\"route-rule\":$rules$extra}"
+export CONFIG="{\"endpoints\":[{\"type\":\"wireguard\",\"tag\":\"wg\",\"address\":[\"10.8.0.2/32\"],\"private_key\":\"$client_key\",\"peers\":[{\"address\":\"10.99.0.1\",\"port\":51820,\"public_key\":\"$server_pub\",\"allowed_ips\":[\"0.0.0.0/0\"]}]}]}"
+
+echo "--- WireGuard over UDP ($mode engine)"
+echo "service rss idle kB: $(rss)"
+$probe start
+if handshake 5; then echo "ok   handshake"; else echo "FAIL handshake"; fails=$((fails + 1)); fi
+check "web through the tunnel" '[ "$(curl -s -m 5 http://203.0.113.80:8080/hello)" = hello ]'
+check "the server saw the tunnel's address" "grep -q '^10.8.0.2' '$work/http.log'"
+check "noise before the handshake" "$S nft list ruleset | grep -q 'counter packets [1-9]'"
+if [ "$mode" = rust ]; then
+  check "DNS through the tunnel" '[ "$(dig +short +tries=1 +time=3 @172.19.0.53 site.test)" = 203.0.113.80 ]'
+  check "a direct rule's name asks the direct DNS" '[ "$(dig +short +tries=1 +time=3 @172.19.0.53 direct.test)" = 192.0.2.7 ]'
+  check "its address routed direct" 'ip route get 192.0.2.7 | grep -q "dev v0"'
+  check "other addresses through the TUN" 'ip route get 192.0.2.8 | grep -q "dev tun-jiyu"'
+  check "a blocked name refused" 'dig +tries=1 +time=3 @172.19.0.53 blocked.test | grep -q REFUSED'
+  check "a blocked range prohibited" 'ip route show table 19033 | grep -q "prohibit 198.18.0.0/15"'
+  check "no AAAA (IPv4 only)" '[ -z "$(dig +short +tries=1 +time=3 AAAA @172.19.0.53 site.test)" ]'
+  curl -s --limit-rate 30k -o /dev/null http://203.0.113.80:8080/big &
+  dl=$!
+  sleep 2.5
+  $probe streams >"$work/streams.log" || true
+  kill $dl 2>/dev/null || true
+  check "Traffic: the program, its pid and the name" "grep -q 'connection: curl pid $dl site.test proxy' '$work/streams.log'"
+  check "Traffic: a blocked lookup" "grep -q 'blocked.test block' '$work/streams.log'"
+  check "totals" "grep -q 'total up [1-9]' '$work/streams.log'"
+fi
+echo "download MB/s: $(speed)"
+echo "service rss connected kB: $(rss)"
+$probe stop
+sleep 0.3
+check "the TUN gone" '! ip link show tun-jiyu'
+check "the routing undone" '! ip rule | grep -q "lookup 19033"'
+check "the firewall table gone" '! nft list table inet jiyu_engine'
+echo "service rss after kB: $(rss)"
+
+if [ "$mode" = rust ]; then
+  echo "--- Proton over TCP (TunSafe)"
+  export CONFIG='{}'
+  export SETTINGS="{\"enable-tun\":true,\"chain-status\":\"off\",\"ipv6-mode\":\"ipv4_only\",\"remote-dns-address\":\"udp://203.0.113.53\",\"builtin-profile\":\"proton\",\"proton\":{\"private-key\":\"$client_key\",\"protocol\":\"wireguard-tcp\",\"tcp-port\":443,\"servers\":[{\"public-key\":\"$server_pub\",\"udp-ip\":\"10.99.0.1\",\"tcp-ip\":\"10.99.0.1\"}]}}"
+  $probe start
+  check "web through WireGuard over TCP" '[ "$(curl -s -m 5 http://203.0.113.80:8080/hello)" = hello ]'
+  check "the server saw Proton's address" "grep -q '^10.2.0.2' '$work/http.log'"
+  echo "download MB/s over TCP: $(speed)"
+  $probe stop
+
+  echo "--- a rebind after unanswered handshakes"
+  $S nft -f - <<'EOF'
+table inet lost {
+	chain c {
+		type filter hook input priority -10; policy accept;
+		udp dport 51820 drop
+	}
+}
+EOF
+  export SETTINGS='{"enable-tun":true,"remote-dns-address":"udp://203.0.113.53"}' CONFIG="{\"endpoints\":[{\"type\":\"wireguard\",\"tag\":\"wg\",\"address\":[\"10.8.0.2/32\"],\"private_key\":\"$client_key\",\"peers\":[{\"address\":\"10.99.0.1\",\"port\":51820,\"public_key\":\"$server_pub\"}]}]}"
+  $probe start
+  sleep 17
+  check "a new socket after 3 unanswered handshakes" "grep -q 'unanswered: a new socket' '$work/service.log'"
+  $S nft delete table inet lost
+  handshake 10 || true
+  check "connected again" '[ "$(curl -s -m 5 http://203.0.113.80:8080/hello)" = hello ]'
+  $probe stop
+fi
+
+kill $svc 2>/dev/null || true
+wait $svc 2>/dev/null || true
+echo "--- service log"
+tail -n 12 "$work/service.log"
+echo "failed: $fails"
+[ $fails = 0 ]
