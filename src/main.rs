@@ -84,7 +84,24 @@ fn main() -> Result<(), slint::PlatformError> {
     // two workers are plenty for a few gRPC streams and a download, not one per CPU
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio runtime");
     let _rt = rt.enter();
+    // one Jiyu per user: a second start shows the first one's window and quits
+    let socket = dirs::runtime_dir().unwrap_or_else(std::env::temp_dir).join("jiyu.sock");
+    if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(&socket); // left by a Jiyu that crashed
+    let listener = std::os::unix::net::UnixListener::bind(&socket).ok();
     let ui = AppWindow::new()?;
+    if let Some(listener) = listener {
+        let weak = ui.as_weak();
+        std::thread::spawn(move || {
+            for _ in listener.incoming() {
+                let _ = weak.upgrade_in_event_loop(|ui| {
+                    let _ = ui.show();
+                });
+            }
+        });
+    }
     // the desktop entry's name: the dock groups the window under its icon (Wayland app id, X11 class);
     // it needs the platform AppWindow::new made, and is read when the window is shown
     slint::set_xdg_app_id("jiyu")?;
