@@ -1,13 +1,15 @@
-//! Proton VPN through the core, which speaks to Proton as its Windows app (hiddify-core hcore/proton.go), as
+//! Proton VPN, spoken to as its Windows app in Rust (crate::proton_api) or, where that does not run, by the
+//! core (hiddify-core hcore/proton.go), as
 //! the current app does it (hiddify-app-main lib/features/proton/notifier/proton_notifier.dart): SRP login
 //! with Proton's CAPTCHA (crate::captcha) and 2FA, the plan's servers (the last list kept), the device's
 //! certified WireGuard key, tests, and the Proton profile's options. The account is kept in a file of its
 //! own, never with the settings.
 
 use crate::core::Core;
+use crate::proton_api;
 use crate::core::hcore::{
     ProtonCertificateRequest, ProtonLoginRequest, ProtonLoginResponse, ProtonLoginState, ProtonPhysicalServer, ProtonServer,
-    ProtonServersRequest, ProtonServersResponse, ProtonSession, ProtonTestRequest, ProtonTestResult, ProtonTwoFactorRequest,
+    ProtonServersRequest, ProtonServersResponse, ProtonSession, ProtonTestRequest, ProtonTestResponse, ProtonTestResult, ProtonTwoFactorRequest,
 };
 use crate::store::{self, Settings};
 use prost::Message;
@@ -470,7 +472,11 @@ async fn login_once(core: &Core, shared: &Shared, settings: &Settings, captcha_t
             device_frame: String::new(),
         }
     };
-    let response = call(core, settings, |mut c| async move { c.proton_login(request).await }).await;
+    let response = if proton_api::runs(settings, request.session.as_ref()) {
+        Ok(proton_api::login(&request.username, &request.password, request.session.as_ref(), &request.captcha_token).await)
+    } else {
+        call(core, settings, |mut c| async move { c.proton_login(request).await }).await
+    };
     answer(core, shared, settings, response).await
 }
 
@@ -482,7 +488,11 @@ pub async fn two_factor(core: &Core, shared: &Shared, settings: &Settings, code:
         st.error.clear();
         ProtonTwoFactorRequest { session: st.pending.clone(), code: code.trim().into(), tls_fingerprint: settings.tls_fingerprint.clone() }
     };
-    let response = call(core, settings, |mut c| async move { c.proton_two_factor(request).await }).await;
+    let response = if proton_api::runs(settings, request.session.as_ref()) {
+        Ok(proton_api::two_factor(request.session.as_ref(), &request.code).await)
+    } else {
+        call(core, settings, |mut c| async move { c.proton_two_factor(request).await }).await
+    };
     answer(core, shared, settings, response).await;
 }
 
@@ -547,7 +557,11 @@ pub async fn load_servers(core: &Core, shared: &Shared, settings: &Settings) {
         st.error.clear();
         ProtonServersRequest { session: Some(st.account.session()), tls_fingerprint: settings.tls_fingerprint.clone() }
     };
-    let response = call(core, settings, |mut c| async move { c.proton_servers(request).await }).await;
+    let response = if proton_api::runs(settings, request.session.as_ref()) {
+        Ok(proton_api::servers(request.session.as_ref()).await)
+    } else {
+        call(core, settings, |mut c| async move { c.proton_servers(request).await }).await
+    };
     {
         let mut st = shared.lock().unwrap();
         st.busy = false;
@@ -597,7 +611,11 @@ async fn renew_certificate(core: &Core, shared: &Shared, settings: &Settings) {
         }
         ProtonCertificateRequest { session: Some(st.account.session()), tls_fingerprint: settings.tls_fingerprint.clone(), key: st.account.key.clone() }
     };
-    let response = call(core, settings, |mut c| async move { c.proton_certificate(request).await }).await;
+    let response = if proton_api::runs(settings, request.session.as_ref()) {
+        Ok(proton_api::certificate(request.session.as_ref(), &request.key).await)
+    } else {
+        call(core, settings, |mut c| async move { c.proton_certificate(request).await }).await
+    };
     let mut st = shared.lock().unwrap();
     let response = match response {
         Ok(r) => r,
@@ -660,7 +678,8 @@ pub async fn connection_options(core: &Core, shared: &Shared, settings: &Setting
     Ok(st.profile_options(settings, servers))
 }
 
-/// Opens a real tunnel to each server with the settings' protocol and port, as the connect builds it (rpc
+/// Opens a real tunnel to each server with the settings' protocol and port, as the connect builds it: in
+/// Rust (jiyu_net::proton::test), or with a chain or the TLS tricks' TCP fragments the core's (rpc
 /// ProtonTest). only tests those servers and merges their results into the last ones; None tests every
 /// server and replaces them.
 pub async fn test(core: &Core, shared: &Shared, settings: &Settings, only: Option<Vec<String>>) {
@@ -686,8 +705,27 @@ pub async fn test(core: &Core, shared: &Shared, settings: &Settings, only: Optio
         list.into_iter().map(|s| s.1).collect::<Vec<Value>>()
     };
     renew_certificate(core, shared, settings).await;
-    let request = ProtonTestRequest { options: shared.lock().unwrap().profile_options(settings, servers).to_string() };
-    let response = call(core, settings, |mut c| async move { c.proton_test(request).await }).await;
+    let options = shared.lock().unwrap().profile_options(settings, servers);
+    let mut rust_settings: Value = serde_json::from_str(&settings.core_json(false)).unwrap_or_default();
+    rust_settings["proton"] = options.clone();
+    let response = match jiyu_net::proton::test(&rust_settings).await {
+        Ok((tested, error)) => {
+            let ids = options["servers"].as_array().into_iter().flatten().map(|s| s["id"].as_str().unwrap_or("").to_string());
+            let results = ids
+                .zip(tested)
+                .map(|(id, t)| ProtonTestResult {
+                    id,
+                    latency_ms: t.latency_ms.map_or(-1, |ms| ms as i32),
+                    protocols: t.protocols.into_iter().map(String::from).collect(),
+                })
+                .collect();
+            Ok(ProtonTestResponse { results, error: if error.is_empty() { error } else { format!("Proton test: no server worked: {error}") } })
+        }
+        Err(_) => {
+            let request = ProtonTestRequest { options: options.to_string() };
+            call(core, settings, |mut c| async move { c.proton_test(request).await }).await
+        }
+    };
     let mut st = shared.lock().unwrap();
     st.test_running = false;
     st.testing.clear();
@@ -714,7 +752,11 @@ pub async fn logout(core: &Core, shared: &Shared, settings: &Settings) {
     };
     if let Some(session) = session {
         let request = ProtonServersRequest { session: Some(session), tls_fingerprint: settings.tls_fingerprint.clone() };
-        let _ = call(core, settings, |mut c| async move { c.proton_logout(request).await }).await;
+        if proton_api::runs(settings, request.session.as_ref()) {
+            let _ = proton_api::logout(request.session.as_ref()).await;
+        } else {
+            let _ = call(core, settings, |mut c| async move { c.proton_logout(request).await }).await;
+        }
     }
     shared.lock().unwrap().sign_out_here();
 }

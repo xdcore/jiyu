@@ -5,6 +5,7 @@ mod core;
 mod logs;
 mod profile;
 mod proton;
+mod proton_api;
 mod psiphon;
 mod rules;
 mod store;

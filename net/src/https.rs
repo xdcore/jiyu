@@ -1,0 +1,86 @@
+//! An HTTPS request as Chrome makes it: Chrome's TLS (crate::tls) with the certificate checked, then
+//! HTTP/2 or HTTP/1.1, whichever the server took of Chrome's ALPN. One connection a request.
+
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full, Limited};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use std::time::Duration;
+
+/// The largest answer read
+const MAX_BODY: usize = 64 << 20;
+
+/// Sends `method` to `url` (https only) with `headers` and `body`; the status and the body, or why
+/// not, all within `timeout`.
+pub async fn request(method: &str, url: &str, headers: &[(&str, String)], body: Option<Vec<u8>>, timeout: Duration) -> Result<(u16, Vec<u8>), String> {
+    tokio::time::timeout(timeout, send(method, url, headers, body)).await.map_err(|_| format!("{url}: no answer in {} s", timeout.as_secs()))?
+}
+
+/// TCP to the host's addresses, IPv4 first, each given 5 s: an IPv6 route that leads nowhere (a
+/// tunnel with an IPv6 address its server does not carry) only costs its wait.
+async fn dial(host: &str, port: u16) -> Result<tokio::net::TcpStream, String> {
+    let mut addresses: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port)).await.map_err(|e| format!("{host}: {e}"))?.collect();
+    addresses.sort_by_key(std::net::SocketAddr::is_ipv6);
+    let mut why = format!("{host}: no address");
+    for address in addresses {
+        match tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(address)).await {
+            Ok(Ok(tcp)) => {
+                let _ = tcp.set_nodelay(true);
+                return Ok(tcp);
+            }
+            Ok(Err(e)) => why = format!("{host} ({address}): {e}"),
+            Err(_) => why = format!("{host} ({address}): no answer"),
+        }
+    }
+    Err(why)
+}
+
+async fn send(method: &str, url: &str, headers: &[(&str, String)], body: Option<Vec<u8>>) -> Result<(u16, Vec<u8>), String> {
+    let uri: http::Uri = url.parse().map_err(|e| format!("{url}: {e}"))?;
+    if uri.scheme_str() != Some("https") {
+        return Err(format!("{url}: not https"));
+    }
+    let host = uri.host().ok_or_else(|| format!("{url}: no host"))?.to_string();
+    let port = uri.port_u16().unwrap_or(443);
+    let tcp = dial(&host, port).await?;
+    let tls = crate::tls::connect(tcp, &host).await.map_err(|e| format!("{host}: {e}"))?;
+    let h2 = tls.ssl().selected_alpn_protocol() == Some(b"h2");
+
+    let mut request = http::Request::builder().method(method);
+    // HTTP/2 takes the authority from the URI, HTTP/1.1 from Host
+    request = if h2 {
+        request.uri(uri.clone())
+    } else {
+        request.uri(uri.path_and_query().map_or("/", |p| p.as_str())).header(http::header::HOST, uri.authority().map_or(host.as_str(), |a| a.as_str()))
+    };
+    for (name, value) in headers {
+        request = request.header(*name, value);
+    }
+    let request = request.body(Full::new(Bytes::from(body.unwrap_or_default()))).map_err(|e| e.to_string())?;
+    let io = TokioIo::new(tls);
+    let response = if h2 {
+        let (mut sender, conn) = hyper::client::conn::http2::handshake(TokioExecutor::new(), io).await.map_err(|e| format!("{host}: HTTP/2: {e}"))?;
+        tokio::spawn(conn);
+        sender.send_request(request).await
+    } else {
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await.map_err(|e| format!("{host}: HTTP/1.1: {e}"))?;
+        tokio::spawn(conn);
+        sender.send_request(request).await
+    }
+    .map_err(|e| format!("{host}: {e}"))?;
+    let status = response.status().as_u16();
+    let body = Limited::new(response.into_body(), MAX_BODY).collect().await.map_err(|e| format!("{host}: {e}"))?.to_bytes();
+    Ok((status, body.to_vec()))
+}
+
+#[cfg(test)]
+mod tests {
+    /// `cargo test -p jiyu-net -- --ignored`: needs the internet
+    #[tokio::test]
+    #[ignore]
+    async fn a_real_site_over_chromes_tls() {
+        let (status, _) = super::request("GET", "https://www.google.com/generate_204", &[], None, std::time::Duration::from_secs(15)).await.unwrap();
+        assert_eq!(status, 204);
+        let refused = super::request("GET", "https://expired.badssl.com/", &[], None, std::time::Duration::from_secs(15)).await;
+        assert!(refused.is_err(), "an expired certificate refused: {refused:?}");
+    }
+}

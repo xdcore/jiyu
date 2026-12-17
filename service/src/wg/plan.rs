@@ -1,29 +1,16 @@
 //! What a connect runs: the Rust engine when the profile is plain WireGuard (a WireGuard config, or
-//! Proton over UDP or TCP) in VPN mode with rules on names and addresses only; the Go engine module
+//! Proton over UDP, TCP or Stealth with Chrome's TLS) in VPN mode with rules on names and addresses only; the Go engine module
 //! for everything else. The values are the core's (config/builder.go, proton.go, wireguard_chain.go,
 //! wireguard_noise.go), so a profile runs the same tunnel either way.
 
-use super::noise::{self, Noise};
+use jiyu_net::noise::{self, Noise};
 use super::rules::{self, Rule};
 use crate::proto::adminbgservice::AdminBgStartRequest;
 use base64::Engine as _;
 use serde_json::Value;
 use std::net::{IpAddr, SocketAddr};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Transport {
-    Udp,
-    /// WireGuard over TCP, TunSafe's framing (Proton's WireGuard TCP)
-    Tcp,
-}
-
-#[derive(Clone, Debug)]
-pub struct Peer {
-    pub host: String,
-    pub port: u16,
-    pub public_key: [u8; 32],
-    pub transport: Transport,
-}
+pub use jiyu_net::proton::{Peer, Transport};
 
 pub struct Plan {
     pub name: String,
@@ -48,9 +35,8 @@ const WARP_KEY: &str = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=";
 /// the core's wireGuardDefaultMTU and minWireGuardMTU
 const DEFAULT_MTU: u32 = 1408;
 const MIN_MTU: u32 = 1000;
-/// Proton's tunnel addresses (DefaultWireGuardConfigurationsFactory) and UDP ports (the Windows app's, 443 left out)
+/// Proton's tunnel addresses (DefaultWireGuardConfigurationsFactory)
 const PROTON_ADDRESSES: [(&str, u8); 2] = [("10.2.0.2", 32), ("2a07:b944::2:2", 128)];
-const PROTON_UDP_PORTS: [u16; 5] = [88, 1224, 51820, 500, 4500];
 
 fn key(text: &str) -> Result<[u8; 32], String> {
     base64::engine::general_purpose::STANDARD
@@ -130,11 +116,11 @@ pub fn plan(start: &AdminBgStartRequest) -> Result<Plan, String> {
     plan.name = start.config_name.clone();
     plan.mtu = fit_mtu(u32::from(plan.mtu));
     // the noise goes over UDP only; behind a stream it does nothing
-    plan.noise = if plan.peers.iter().all(|p| p.transport == Transport::Tcp) { None } else { noise };
+    plan.noise = if plan.peers.iter().all(|p| p.transport != Transport::Udp) { None } else { noise };
     plan.remote_dns = remote_dns;
     plan.direct_dns = direct_dns;
     plan.rules = rules;
-    if plan.peers.iter().any(|p| p.transport == Transport::Tcp) {
+    if plan.peers.iter().any(|p| p.transport != Transport::Udp) {
         let t = s.get("tls-tricks").cloned().unwrap_or(Value::Null);
         if bool_of(&t, "enable-segment-fragment") || bool_of(&t, "enable-oob") {
             return Err("WireGuard TCP with the TLS tricks' TCP fragments".into());
@@ -217,7 +203,7 @@ fn wireguard_config(content: &str) -> Result<Plan, String> {
     Ok(Plan {
         private_key: key(str_of(e, "private_key"))?,
         addresses,
-        peers: vec![Peer { host, port, public_key: key(public)?, transport: Transport::Udp }],
+        peers: vec![Peer { host, port, public_key: key(public)?, transport: Transport::Udp, server_name: String::new() }],
         preshared: if psk.is_empty() { None } else { Some(key(psk)?) },
         keepalive: p.get("persistent_keepalive_interval").and_then(Value::as_u64).filter(|&k| k > 0).map(|k| k as u16),
         reserved,
@@ -226,59 +212,12 @@ fn wireguard_config(content: &str) -> Result<Plan, String> {
     })
 }
 
-/// Proton's profile (config/proton.go protonEndpoint): its servers' ways over UDP and TCP, in the
-/// order its pick tries them. Stealth (TLS) is uTLS's, the Go engine's.
+/// Proton's profile (config/proton.go protonEndpoint): its ways, in the order its pick tries them.
 fn proton(s: &Value) -> Result<Plan, String> {
-    let p = s.get("proton").cloned().unwrap_or(Value::Null);
-    let private = str_of(&p, "private-key");
-    let servers: Vec<&Value> = p.get("servers").and_then(Value::as_array).map(|a| a.iter().collect()).unwrap_or_default();
-    if private.is_empty() || servers.is_empty() {
+    let private = str_of(s.get("proton").unwrap_or(&Value::Null), "private-key");
+    let peers: Vec<Peer> = jiyu_net::proton::ways(s)?.into_iter().map(|w| w.1).collect();
+    if private.is_empty() {
         return Err("Proton: sign in and pick a server in Settings > Proton".into());
-    }
-    let protocol = str_of(&p, "protocol");
-    let protocols: Vec<(&str, Transport)> = match protocol {
-        "" | "auto" => vec![("wireguard-udp", Transport::Udp), ("wireguard-tcp", Transport::Tcp)],
-        "wireguard-udp" => vec![("wireguard-udp", Transport::Udp)],
-        "wireguard-tcp" => vec![("wireguard-tcp", Transport::Tcp)],
-        other => return Err(format!("Proton over {other}")),
-    };
-    let ports = |key: &str| -> Vec<u16> { p.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_u64().map(|x| x as u16)).collect()).unwrap_or_default() };
-    let picked = |key: &str| p.get(key).and_then(Value::as_u64).unwrap_or(0) as u16;
-    let mut peers = Vec::new();
-    for server in &servers {
-        let public = key(str_of(server, "public-key"))?;
-        for (name, transport) in &protocols {
-            let ip = match transport {
-                Transport::Udp => str_of(server, "udp-ip"),
-                Transport::Tcp => {
-                    let tcp = str_of(server, "tcp-ip");
-                    if tcp.is_empty() { str_of(server, "udp-ip") } else { tcp }
-                }
-            };
-            if ip.is_empty() {
-                continue;
-            }
-            let (chosen, mut list) = match transport {
-                Transport::Udp => (picked("udp-port"), [ports("udp-ports"), PROTON_UDP_PORTS.to_vec()].concat()),
-                Transport::Tcp => (picked("tcp-port"), [ports("tcp-ports"), vec![443]].concat()),
-            };
-            let usable = |port: u16| port != 0 && port != 53 && !(*transport == Transport::Udp && port == 443);
-            if usable(chosen) && protocol == *name {
-                list = vec![chosen];
-            }
-            let mut once: Vec<u16> = Vec::new();
-            for port in list {
-                if usable(port) && !once.contains(&port) {
-                    once.push(port);
-                }
-            }
-            for port in once {
-                peers.push(Peer { host: ip.to_string(), port, public_key: public, transport: *transport });
-            }
-        }
-    }
-    if peers.is_empty() {
-        return Err("Proton: the server has no entry for this protocol".into());
     }
     Ok(Plan {
         private_key: key(private)?,
@@ -289,6 +228,7 @@ fn proton(s: &Value) -> Result<Plan, String> {
         ..empty_plan()
     })
 }
+
 
 #[cfg(test)]
 mod tests {
@@ -356,10 +296,25 @@ mod tests {
         let udp: Vec<u16> = p.peers.iter().filter(|x| x.transport == Transport::Udp).map(|x| x.port).collect();
         assert_eq!(udp, vec![51820, 88, 1224, 500, 4500]);
         assert_eq!(p.peers.last().unwrap().transport, Transport::Tcp);
+        assert!(p.peers.iter().all(|x| x.transport != Transport::Tls), "Auto's Stealth is Firefox's on Linux: Go's");
         s["proton"]["protocol"] = json!("wireguard-tls");
-        assert!(plan(&start(s.clone(), json!({}))).is_err(), "Stealth is uTLS's");
+        assert!(plan(&start(s.clone(), json!({}))).is_err_and(|e| e.contains("Firefox")));
+        s["tls-fingerprint"] = json!("chrome");
+        let p = plan(&start(s.clone(), json!({}))).unwrap();
+        assert_eq!((p.peers.len(), p.peers[0].transport, p.peers[0].port), (1, Transport::Tls, 443));
+        assert_eq!(p.peers[0].server_name, jiyu_net::proton::server_name("198.51.100.1:443"));
+        assert!(p.noise.is_none());
+        s["proton"]["server-name"] = json!("example.com");
+        assert_eq!(plan(&start(s.clone(), json!({}))).unwrap().peers[0].server_name, "example.com");
+        s["proton"]["protocol"] = json!("auto");
+        assert_eq!(plan(&start(s.clone(), json!({}))).unwrap().peers.last().unwrap().transport, Transport::Tls);
+        s["tls-tricks"] = json!({"enable-fragment": true});
+        assert!(plan(&start(s.clone(), json!({}))).unwrap().peers.iter().all(|x| x.transport != Transport::Tls), "Auto leaves Stealth to Go with the fragment");
+        s["proton"]["protocol"] = json!("wireguard-tls");
+        assert!(plan(&start(s.clone(), json!({}))).is_err_and(|e| e.contains("fragment")));
         s["proton"]["protocol"] = json!("wireguard-tcp");
         s["tls-tricks"] = json!({"enable-segment-fragment": true});
         assert!(plan(&start(s, json!({}))).is_err());
     }
+
 }

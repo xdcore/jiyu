@@ -1,9 +1,9 @@
 [workspace]
-members = [".", "service"]
+members = [".", "service", "net"]
 
 [package]
 name = "jiyu"
-version = "0.5.3"
+version = "0.6.0"
 edition = "2024"
 
 [dependencies]
@@ -27,6 +27,13 @@ percent-encoding = "2"
 getrandom = "0.3"
 # dlopen for the CAPTCHA window (src/captcha.rs)
 libc = "0.2"
+# Proton's test and API, in Rust (net/src/proton.rs, src/proton_api.rs)
+jiyu-net = { path = "net" }
+boring-sys = "5.7"
+
+[dev-dependencies]
+# boringtun's x25519-dalek pins this one
+curve25519-dalek = "=4.0.0-rc.3"
 
 [build-dependencies]
 slint-build = "1.19"

@@ -4,8 +4,6 @@
 pub mod api;
 pub mod dns;
 pub mod net;
-pub mod noise;
-pub mod packet;
 pub mod plan;
 pub mod rules;
 pub mod tun;

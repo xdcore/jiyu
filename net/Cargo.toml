@@ -1,0 +1,31 @@
+[package]
+name = "jiyu-net"
+version = "0.6.0"
+edition = "2024"
+
+# The network code both the UI and the VPN service run: Chrome's TLS, WireGuard's UDP noise,
+# TunSafe's framing, IP packets, and Proton's ways to its servers and their test.
+[dependencies]
+tokio = { version = "1", features = ["net", "io-util", "time", "macros", "sync", "rt"] }
+serde_json = "1"
+base64 = "0.22"
+getrandom = "0.3"
+flate2 = "1"
+boringtun = { version = "0.6", default-features = false }
+# Chrome's TLS (src/tls.rs): BoringSSL, Chrome's own library
+boring = "5.7"
+boring-sys = "5.7"
+tokio-boring = "5.7"
+foreign-types = "0.5"
+brotli-decompressor = "5"
+# HTTPS on Chrome's TLS (src/https.rs)
+hyper = { version = "1", features = ["client", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http = "1"
+http-body-util = "0.1"
+bytes = "1"
+# Proton's SRP (src/srp.rs)
+bcrypt = "0.19"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread"] }

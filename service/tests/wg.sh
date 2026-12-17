@@ -67,6 +67,9 @@ $S python3 -I "$helpers" dns 10.99.0.1 site.test=198.51.100.9 direct.test=192.0.
 bg="$bg $!"
 $S python3 -I "$helpers" relay 10.99.0.1 443 51820 2>"$work/relay.log" &
 bg="$bg $!"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=relay -days 1 -keyout "$work/tls.key" -out "$work/tls.crt" 2>/dev/null
+$S python3 -I "$helpers" relay 10.99.0.1 8443 51820 "$work/tls.crt" "$work/tls.key" 2>"$work/tls-relay.log" &
+bg="$bg $!"
 $S python3 -I -m http.server --bind 203.0.113.80 -d "$work/www" 8080 2>"$work/http.log" >/dev/null &
 bg="$bg $!"
 
@@ -162,6 +165,17 @@ if [ "$mode" = rust ]; then
   check "upload as type 2 (no data header)" "grep -q 'type 2' '$work/relay.log'"
   check "IPv6 into the TUN: Proton's tunnel has it" 'ip -6 route get 2001:db8::1 | grep -q "dev tun-jiyu"'
   echo "download MB/s over TCP: $(speed)"
+  $probe stop
+
+  echo "--- Proton's Stealth (TunSafe in Chrome's TLS)"
+  export SETTINGS="{\"enable-tun\":true,\"chain-status\":\"off\",\"remote-dns-address\":\"udp://203.0.113.53\",\"tls-fingerprint\":\"chrome\",\"builtin-profile\":\"proton\",\"proton\":{\"private-key\":\"$client_key\",\"protocol\":\"wireguard-tls\",\"tls-port\":8443,\"servers\":[{\"public-key\":\"$server_pub\",\"udp-ip\":\"10.99.0.1\",\"tls-ip\":\"10.99.0.1\"}]}}"
+  $probe start
+  check "web through Stealth" '[ "$(curl -s -m 5 http://203.0.113.80:8080/hello)" = hello ]'
+  check "on the Rust engine, Chrome's TLS" "grep -q 'over TLS (Chrome)' '$work/service.log'"
+  check "one of Proton's server names" "grep -q '^sni [a-z]' '$work/tls-relay.log'"
+  check "TLS 1.3" "grep -q '^tls TLSv1.3' '$work/tls-relay.log'"
+  check "upload as type 2 in TLS" "grep -q 'type 2' '$work/tls-relay.log'"
+  echo "download MB/s over Stealth: $(speed)"
   $probe stop
 
   echo "--- a rebind after unanswered handshakes"

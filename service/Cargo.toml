@@ -1,6 +1,6 @@
 [package]
 name = "jiyu-service"
-version = "0.5.3"
+version = "0.6.0"
 edition = "2024"
 
 # Jiyu's VPN service (JiyuAdminBG), as root: the engine (the Go core) is a module it starts at a
@@ -24,6 +24,7 @@ boringtun = { version = "0.6", default-features = false }
 flate2 = "1"
 regex = "1"
 sha2 = "0.11"
+jiyu-net = { path = "../net" }
 
 
 [build-dependencies]

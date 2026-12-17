@@ -1,12 +1,13 @@
 //! The running Rust engine: the TUN's packets through boringtun to the server over UDP (or TCP with
-//! TunSafe's framing), the app's noise before every handshake initiation, the reserved bytes of WARP,
+//! TunSafe's framing, bare or in Chrome's TLS: Proton's Stealth), the app's noise before every handshake initiation, the reserved bytes of WARP,
 //! a new socket after handshakes go unanswered (the WireGuard fork's rebind), the DNS of the TUN
 //! answered by the rules, and each connection's bytes for the Traffic page.
 
 use super::dns;
 use super::net::{self, DNS_IP, MARK, Netlink, RouteKind, TABLE, TUN};
-use super::noise::Noise;
-use super::packet::{self, Flow};
+use jiyu_net::noise::Noise;
+use jiyu_net::packet::{self, Flow};
+use jiyu_net::tunsafe;
 use super::plan::{Peer, Plan, Transport};
 use super::rules::{self, Action, Rule};
 use super::tun::Tun;
@@ -18,7 +19,7 @@ use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{broadcast, watch};
 
 /// The handshake rebind (the fork's h_handshake_rebind.go): after this many unanswered initiations
@@ -83,41 +84,10 @@ impl Stats {
 }
 
 /// The connection to the server: a UDP socket, or a TCP stream that is dialed again when it breaks.
-/// TunSafe's sender side, as Proton's client (wgToTunSafe): a data packet whose header the server can
-/// tell (the last data packet's, the counter one higher; the server counts every frame) goes as type 2,
-/// without its 16 bytes; any other packet whole, as type 0. A new stream starts it again.
-#[derive(Default)]
-struct TunSafeSend {
-    prefix: Option<[u8; 8]>,
-    next: u64,
-}
-
-impl TunSafeSend {
-    fn frame(&mut self, packet: &[u8]) -> Vec<u8> {
-        let data = packet.len() >= 16 && packet[..4] == [4, 0, 0, 0];
-        let counter = if data { u64::from_le_bytes(packet[8..16].try_into().unwrap()) } else { 0 };
-        let frame = if data && self.prefix.as_ref() == Some(packet[..8].try_into().unwrap()) && counter == self.next {
-            let body = &packet[16..];
-            let mut frame = vec![0x80 | (body.len() >> 8) as u8, body.len() as u8];
-            frame.extend_from_slice(body);
-            frame
-        } else {
-            if data {
-                self.prefix = Some(packet[..8].try_into().unwrap());
-                self.next = counter;
-            }
-            let mut frame = (packet.len() as u16).to_be_bytes().to_vec();
-            frame.extend_from_slice(packet);
-            frame
-        };
-        self.next = self.next.wrapping_add(1);
-        frame
-    }
-}
-
 enum Link {
     Udp(tokio::net::UdpSocket),
-    Tcp(tokio::sync::Mutex<Option<(tokio::net::tcp::OwnedWriteHalf, TunSafeSend)>>),
+    /// TCP or TLS: a stream dialed at the first packet
+    Stream(tokio::sync::Mutex<Option<(tunsafe::Writer, tunsafe::Send)>>),
 }
 
 struct Shared {
@@ -125,6 +95,7 @@ struct Shared {
     tun: Tun,
     peer: SocketAddr,
     transport: Transport,
+    server_name: String,
     link: tokio::sync::RwLock<Arc<Link>>,
     // the link's generation: a reader of an older one stops
     generation: AtomicU64,
@@ -249,7 +220,8 @@ async fn proton_pick(peers: &[Peer]) -> Peer {
             let Ok(address) = resolve(&peer).await else { return (i, false) };
             let alive = match peer.transport {
                 Transport::Udp => proton_ping(address, &peer.public_key).await,
-                Transport::Tcp => marked_tcp(address).await.is_ok(),
+                // TLS too, as the core's TcpPortScanner: the connect alone
+                Transport::Tcp | Transport::Tls => marked_tcp(address).await.is_ok(),
             };
             (i, alive)
         });
@@ -267,7 +239,7 @@ async fn proton_pick(peers: &[Peer]) -> Peer {
         }
     }
     for server in servers {
-        for transport in [Transport::Udp, Transport::Tcp] {
+        for transport in [Transport::Udp, Transport::Tcp, Transport::Tls] {
             if let Some(&i) = answered_order.iter().find(|&&i| peers[i].public_key == server && peers[i].transport == transport) {
                 return peers[i].clone();
             }
@@ -318,10 +290,10 @@ impl Shared {
         let link = self.link.read().await.clone();
         match &*link {
             Link::Udp(socket) => socket.send(packet).await.map(|_| ()),
-            Link::Tcp(writer) => {
+            Link::Stream(writer) => {
                 let mut writer = writer.lock().await;
                 if writer.is_none() {
-                    *writer = Some((self.dial_tcp().await?, TunSafeSend::default()));
+                    *writer = Some((self.dial_tcp().await?, tunsafe::Send::default()));
                 }
                 if packet.len() > (1 << 14) - 1 {
                     return Err(std::io::Error::other("a packet too long for TunSafe's frame"));
@@ -337,49 +309,24 @@ impl Shared {
         }
     }
 
-    /// The TCP link's stream, with its reader: Proton's servers lose a handshake right after the
-    /// connect, so it waits 100 ms first (bind_std_tcp.go).
-    async fn dial_tcp(self: &Arc<Self>) -> std::io::Result<tokio::net::tcp::OwnedWriteHalf> {
-        let stream = marked_tcp(self.peer).await?;
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let (read, write) = stream.into_split();
-        // two reads a frame (its header, then its bytes): from a buffer, not a syscall each
-        let mut read = tokio::io::BufReader::with_capacity(1 << 16, read);
+    /// The stream link's writer, with its reader: TCP, or Chrome's TLS on it for Stealth.
+    async fn dial_tcp(self: &Arc<Self>) -> std::io::Result<tunsafe::Writer> {
+        let tls_name = (self.transport == Transport::Tls).then_some(self.server_name.as_str());
+        let (mut read, write) = tunsafe::open(marked_tcp(self.peer).await?, tls_name).await?;
         let shared = self.clone();
         let generation = self.generation.load(Ordering::SeqCst);
         let mut stop = self.stop.clone();
         tokio::spawn(async move {
-            // TunSafe's frames: 2 bits of type, 14 of length; type 2 leaves out the data header
-            let (mut prefix, mut count) = ([0u8; 8], 0u64);
-            let mut header = [0u8; 2];
+            let mut frames = tunsafe::Receive::default();
             loop {
-                let got = tokio::select! {
+                let packet = tokio::select! {
                     _ = stop.changed() => return,
-                    r = read.read_exact(&mut header) => r,
+                    r = frames.packet(&mut read) => r,
                 };
-                if got.is_err() || shared.generation.load(Ordering::SeqCst) != generation {
+                let Ok(packet) = packet else { return };
+                if shared.generation.load(Ordering::SeqCst) != generation {
                     return;
                 }
-                let (kind, size) = (header[0] >> 6, usize::from(header[0] & 0x3f) << 8 | usize::from(header[1]));
-                let mut packet = match kind {
-                    0 => vec![0u8; size],
-                    2 => vec![0u8; 16 + size],
-                    _ => return,
-                };
-                let body = if kind == 2 { &mut packet[16..] } else { &mut packet[..] };
-                if read.read_exact(body).await.is_err() {
-                    return;
-                }
-                if kind == 0 {
-                    if size >= 16 && packet[..4] == [4, 0, 0, 0] {
-                        prefix.copy_from_slice(&packet[..8]);
-                        count = u64::from_le_bytes(packet[8..16].try_into().unwrap());
-                    }
-                } else {
-                    packet[..8].copy_from_slice(&prefix);
-                    packet[8..16].copy_from_slice(&count.to_le_bytes());
-                }
-                count += 1;
                 if shared.incoming.send(packet).is_err() {
                     return;
                 }
@@ -417,7 +364,7 @@ impl Shared {
                     return false;
                 }
             },
-            Transport::Tcp => Link::Tcp(tokio::sync::Mutex::new(None)),
+            Transport::Tcp | Transport::Tls => Link::Stream(tokio::sync::Mutex::new(None)),
         };
         self.generation.fetch_add(1, Ordering::SeqCst);
         *self.link.write().await = Arc::new(link);
@@ -654,7 +601,7 @@ impl Running {
                 net::down();
                 format!("WireGuard's socket: {e}")
             })?),
-            Transport::Tcp => Link::Tcp(tokio::sync::Mutex::new(None)),
+            Transport::Tcp | Transport::Tls => Link::Stream(tokio::sync::Mutex::new(None)),
         };
         let (stop, stop_rx) = watch::channel(false);
         let (ended_tx, ended) = watch::channel(false);
@@ -665,6 +612,7 @@ impl Running {
             tun,
             peer: address,
             transport: peer.transport,
+            server_name: peer.server_name.clone(),
             link: tokio::sync::RwLock::new(Arc::new(link)),
             generation: AtomicU64::new(0),
             noise: plan.noise.clone(),
@@ -689,6 +637,7 @@ impl Running {
         let transport = match peer.transport {
             Transport::Udp => "UDP",
             Transport::Tcp => "TCP",
+            Transport::Tls => "TLS (Chrome)",
         };
         shared.say(2, format!("Rust engine: WireGuard to {address} over {transport}, MTU {}, {} rules", plan.mtu, shared.rules.len()));
         if peer.transport == Transport::Udp {
@@ -793,31 +742,4 @@ fn expire_flows(stats: &Stats) {
         idle < limit
     });
     stats.blocked.lock().unwrap().retain(|(_, t)| now - *t < Duration::from_secs(30));
-}
-
-#[cfg(test)]
-mod tests {
-    use super::TunSafeSend;
-
-    fn data(index: u8, counter: u64) -> Vec<u8> {
-        let mut p = vec![4, 0, 0, 0, index, 0, 0, 0];
-        p.extend(counter.to_le_bytes());
-        p.extend([0xaa; 5]);
-        p
-    }
-
-    #[test]
-    fn tunsafe_send_leaves_out_the_header_the_server_can_tell() {
-        let mut f = TunSafeSend::default();
-        let init = [1u8; 148];
-        assert_eq!(f.frame(&init)[..2], [0, 148]); // a handshake: whole
-        assert_eq!(f.frame(&data(7, 0))[..2], [0, 21]); // the first data packet: whole
-        assert_eq!(f.frame(&data(7, 1)), [0x80, 5, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa]);
-        assert_eq!(f.frame(&data(7, 3))[0], 0); // a counter skipped: whole again
-        assert_eq!(f.frame(&data(7, 4))[0], 0x80);
-        f.frame(&init); // the server counts this frame too
-        assert_eq!(f.frame(&data(7, 5))[0], 0); // so 5 is not the one it expects
-        assert_eq!(f.frame(&data(9, 6))[0], 0); // a new session's index: whole
-        assert_eq!(f.frame(&data(9, 7))[0], 0x80);
-    }
 }

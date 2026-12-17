@@ -1,11 +1,25 @@
 """The server side of service/tests/wg.sh, in the server's namespace:
   dns ADDRESS name=ip ...       a DNS server on ADDRESS:53 that knows these names (A only)
-  relay ADDRESS PORT WG_PORT    TunSafe's WireGuard over TCP on ADDRESS:PORT, to WireGuard's UDP port
+  relay ADDRESS PORT WG_PORT [CERT KEY]
+                                TunSafe's WireGuard over TCP on ADDRESS:PORT, to WireGuard's UDP port;
+                                with CERT and KEY in TLS (Proton's Stealth), the client's SNI logged
 """
 import socket
+import ssl
 import struct
 import sys
 import threading
+
+
+def read(conn, size):
+    """size bytes, fewer at the end (TLS sockets take no MSG_WAITALL)"""
+    data = b""
+    while len(data) < size:
+        chunk = conn.recv(size - len(data))
+        if not chunk:
+            break
+        data += chunk
+    return data
 
 
 def dns(address, entries):
@@ -61,11 +75,11 @@ def tunsafe(conn, wg_port):
     prefix, count, said = None, 0, False
     try:
         while True:
-            header = conn.recv(2, socket.MSG_WAITALL)
+            header = read(conn, 2)
             if len(header) < 2:
                 return
             kind, size = header[0] >> 6, (header[0] & 0x3F) << 8 | header[1]
-            body = conn.recv(size, socket.MSG_WAITALL) if size else b""
+            body = read(conn, size) if size else b""
             if kind not in (0, 2) or len(body) < size or (kind == 2 and prefix is None):
                 return
             if kind == 2:
@@ -81,10 +95,22 @@ def tunsafe(conn, wg_port):
         conn.close()
 
 
-def relay(address, port, wg_port):
+def relay(address, port, wg_port, cert=None, key=None):
     server = socket.create_server((address, int(port)))
+    tls = None
+    if cert:
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(cert, key)
+        tls.sni_callback = lambda conn, name, _: print("sni", name, file=sys.stderr, flush=True)
     while True:
         conn, _ = server.accept()
+        if tls:
+            try:
+                conn = tls.wrap_socket(conn, server_side=True)
+                print("tls", conn.version(), file=sys.stderr, flush=True)
+            except (ssl.SSLError, OSError) as e:
+                print("TLS refused:", e, file=sys.stderr, flush=True)
+                continue
         threading.Thread(target=tunsafe, args=(conn, int(wg_port)), daemon=True).start()
 
 
