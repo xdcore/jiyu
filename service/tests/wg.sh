@@ -9,7 +9,7 @@ set -eu
 if [ "${WG_TEST_INNER:-}" != 1 ]; then
   cd "$(dirname "$0")/../.."
   export PATH="$HOME/.cargo/bin:$PATH"
-  cargo build -q -p jiyu-service --example probe
+  cargo build -q -p jiyu-service --bins --example probe
   export WG="${WG:-wg}" root="$PWD" mode="${1:-rust}" work="$(mktemp -d)"
   trap 'rm -rf "$work"' EXIT
   mkdir -p "$work/data" "$work/run" "$work/empty" "$work/www"
@@ -65,7 +65,7 @@ $S python3 -I "$helpers" dns 203.0.113.53 site.test=203.0.113.80 direct.test=192
 bg="$bg $!"
 $S python3 -I "$helpers" dns 10.99.0.1 site.test=198.51.100.9 direct.test=192.0.2.7 &
 bg="$bg $!"
-$S python3 -I "$helpers" relay 10.99.0.1 443 51820 &
+$S python3 -I "$helpers" relay 10.99.0.1 443 51820 2>"$work/relay.log" &
 bg="$bg $!"
 $S python3 -I -m http.server --bind 203.0.113.80 -d "$work/www" 8080 2>"$work/http.log" >/dev/null &
 bg="$bg $!"
@@ -159,6 +159,7 @@ if [ "$mode" = rust ]; then
   $probe start
   check "web through WireGuard over TCP" '[ "$(curl -s -m 5 http://203.0.113.80:8080/hello)" = hello ]'
   check "the server saw Proton's address" "grep -q '^10.2.0.2' '$work/http.log'"
+  check "upload as type 2 (no data header)" "grep -q 'type 2' '$work/relay.log'"
   check "IPv6 into the TUN: Proton's tunnel has it" 'ip -6 route get 2001:db8::1 | grep -q "dev tun-jiyu"'
   echo "download MB/s over TCP: $(speed)"
   $probe stop

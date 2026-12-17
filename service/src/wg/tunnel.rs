@@ -83,9 +83,41 @@ impl Stats {
 }
 
 /// The connection to the server: a UDP socket, or a TCP stream that is dialed again when it breaks.
+/// TunSafe's sender side, as Proton's client (wgToTunSafe): a data packet whose header the server can
+/// tell (the last data packet's, the counter one higher; the server counts every frame) goes as type 2,
+/// without its 16 bytes; any other packet whole, as type 0. A new stream starts it again.
+#[derive(Default)]
+struct TunSafeSend {
+    prefix: Option<[u8; 8]>,
+    next: u64,
+}
+
+impl TunSafeSend {
+    fn frame(&mut self, packet: &[u8]) -> Vec<u8> {
+        let data = packet.len() >= 16 && packet[..4] == [4, 0, 0, 0];
+        let counter = if data { u64::from_le_bytes(packet[8..16].try_into().unwrap()) } else { 0 };
+        let frame = if data && self.prefix.as_ref() == Some(packet[..8].try_into().unwrap()) && counter == self.next {
+            let body = &packet[16..];
+            let mut frame = vec![0x80 | (body.len() >> 8) as u8, body.len() as u8];
+            frame.extend_from_slice(body);
+            frame
+        } else {
+            if data {
+                self.prefix = Some(packet[..8].try_into().unwrap());
+                self.next = counter;
+            }
+            let mut frame = (packet.len() as u16).to_be_bytes().to_vec();
+            frame.extend_from_slice(packet);
+            frame
+        };
+        self.next = self.next.wrapping_add(1);
+        frame
+    }
+}
+
 enum Link {
     Udp(tokio::net::UdpSocket),
-    Tcp(tokio::sync::Mutex<Option<tokio::net::tcp::OwnedWriteHalf>>),
+    Tcp(tokio::sync::Mutex<Option<(tokio::net::tcp::OwnedWriteHalf, TunSafeSend)>>),
 }
 
 struct Shared {
@@ -289,16 +321,14 @@ impl Shared {
             Link::Tcp(writer) => {
                 let mut writer = writer.lock().await;
                 if writer.is_none() {
-                    *writer = Some(self.dial_tcp().await?);
+                    *writer = Some((self.dial_tcp().await?, TunSafeSend::default()));
                 }
                 if packet.len() > (1 << 14) - 1 {
                     return Err(std::io::Error::other("a packet too long for TunSafe's frame"));
                 }
-                // TunSafe's normal frame: type 0 and the length in 2 bytes, then the packet whole
-                let mut frame = Vec::with_capacity(2 + packet.len());
-                frame.extend((packet.len() as u16).to_be_bytes());
-                frame.extend_from_slice(packet);
-                let result = writer.as_mut().unwrap().write_all(&frame).await;
+                let (stream, framer) = writer.as_mut().unwrap();
+                let frame = framer.frame(packet);
+                let result = stream.write_all(&frame).await;
                 if result.is_err() {
                     *writer = None; // dialed again at the next packet
                 }
@@ -763,4 +793,31 @@ fn expire_flows(stats: &Stats) {
         idle < limit
     });
     stats.blocked.lock().unwrap().retain(|(_, t)| now - *t < Duration::from_secs(30));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TunSafeSend;
+
+    fn data(index: u8, counter: u64) -> Vec<u8> {
+        let mut p = vec![4, 0, 0, 0, index, 0, 0, 0];
+        p.extend(counter.to_le_bytes());
+        p.extend([0xaa; 5]);
+        p
+    }
+
+    #[test]
+    fn tunsafe_send_leaves_out_the_header_the_server_can_tell() {
+        let mut f = TunSafeSend::default();
+        let init = [1u8; 148];
+        assert_eq!(f.frame(&init)[..2], [0, 148]); // a handshake: whole
+        assert_eq!(f.frame(&data(7, 0))[..2], [0, 21]); // the first data packet: whole
+        assert_eq!(f.frame(&data(7, 1)), [0x80, 5, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa]);
+        assert_eq!(f.frame(&data(7, 3))[0], 0); // a counter skipped: whole again
+        assert_eq!(f.frame(&data(7, 4))[0], 0x80);
+        f.frame(&init); // the server counts this frame too
+        assert_eq!(f.frame(&data(7, 5))[0], 0); // so 5 is not the one it expects
+        assert_eq!(f.frame(&data(9, 6))[0], 0); // a new session's index: whole
+        assert_eq!(f.frame(&data(9, 7))[0], 0x80);
+    }
 }

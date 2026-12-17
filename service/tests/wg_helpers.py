@@ -58,6 +58,7 @@ def tunsafe(conn, wg_port):
                 return  # the client hung up
 
     threading.Thread(target=down, daemon=True).start()
+    prefix, count, said = None, 0, False
     try:
         while True:
             header = conn.recv(2, socket.MSG_WAITALL)
@@ -65,8 +66,16 @@ def tunsafe(conn, wg_port):
                 return
             kind, size = header[0] >> 6, (header[0] & 0x3F) << 8 | header[1]
             body = conn.recv(size, socket.MSG_WAITALL) if size else b""
-            if kind != 0 or len(body) < size:
-                return  # the client sends whole packets only
+            if kind not in (0, 2) or len(body) < size or (kind == 2 and prefix is None):
+                return
+            if kind == 2:
+                body = prefix + count.to_bytes(8, "little") + body
+                if not said:
+                    print("type 2 from the client", file=sys.stderr, flush=True)
+                    said = True
+            elif len(body) >= 16 and body[:4] == DATA:
+                prefix, count = body[:8], int.from_bytes(body[8:16], "little")
+            count += 1  # every frame, as Proton's server
             udp.send(body)
     finally:
         conn.close()
