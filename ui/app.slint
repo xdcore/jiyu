@@ -94,6 +94,17 @@ export struct RuleSetRow {
 }
 
 // A connection on the Traffic page.
+// a line of a core's log (Logs page, page 4), newest first
+export struct LogRow {
+    // 14:03:22
+    time: string,
+    // TRACE, DEBUG, INFO, WARN, ERROR or FATAL
+    level: string,
+    // core: Jiyu's own core; tunnel: the VPN service's engine
+    source: string,
+    message: string,
+}
+
 export struct TrafficRow {
     process: string,
     // its process id, 0 when not found
@@ -137,6 +148,7 @@ export global Icons {
     out property <string> inbound: "M 21 3 L 3 3 C 1.92 3 0.98 3.89 0.98 5.02 L 0.98 8.02 C 0.98 8.53 1.45 9 2.02 9 C 2.53 9 3 8.53 3 8.02 L 3 6 C 3 5.44 3.47 4.97 3.98 4.97 L 20.02 4.97 C 20.53 4.97 21 5.44 21 6 L 21 18 C 21 18.56 20.53 19.03 20.02 19.03 L 3.98 19.03 C 3.47 19.03 3 18.56 3 18 L 3 15.98 C 3 15.47 2.53 15 2.02 15 C 1.45 15 0.98 15.47 0.98 15.98 L 0.98 19.03 C 0.98 20.11 1.88 21 3 21 L 21 21 C 22.08 21 23.02 20.11 23.02 18.98 L 23.02 5.02 C 23.02 3.89 22.08 3 21 3 Z M 11.86 15.14 L 14.62 12.38 C 14.86 12.14 14.86 11.86 14.62 11.67 L 11.86 8.86 C 11.53 8.53 11.02 8.77 11.02 9.19 L 11.02 11.02 L 2.02 11.02 C 1.45 11.02 0.98 11.44 0.98 12 C 0.98 12.56 1.45 12.98 2.02 12.98 L 11.02 12.98 L 11.02 14.81 C 11.02 15.23 11.53 15.47 11.86 15.14 Z M 24 24";
     out property <string> home: "M 12 3 C 11.44 3 11.02 3.47 11.02 3.98 L 11.02 12 C 11.02 12.56 11.44 12.98 12 12.98 C 12.56 12.98 12.98 12.56 12.98 12 L 12.98 3.98 C 12.98 3.47 12.56 3 12 3 Z M 17.16 5.86 C 16.73 6.23 16.78 6.84 17.11 7.27 C 18.28 8.44 18.94 10.03 18.98 11.81 C 19.08 15.66 15.94 18.94 12.09 18.98 C 8.2 19.03 5.02 15.89 5.02 12 C 5.02 10.17 5.72 8.48 6.89 7.22 C 7.22 6.84 7.22 6.23 6.84 5.86 C 6.47 5.44 5.81 5.48 5.44 5.86 C 3.98 7.41 3.05 9.47 3 11.72 C 2.86 16.64 6.84 20.86 11.72 21 C 16.83 21.14 21 17.06 21 12 C 21 9.61 20.06 7.5 18.56 5.86 C 18.19 5.48 17.53 5.44 17.16 5.86 Z M 24 24";
     out property <string> settings: "M 19.5 12 C 19.5 11.77 19.5 11.53 19.45 11.3 L 21.33 9.89 C 21.75 9.61 21.84 9.05 21.61 8.62 L 19.73 5.39 C 19.45 4.92 18.94 4.78 18.47 4.97 L 16.31 5.86 C 15.94 5.62 15.56 5.39 15.14 5.2 L 14.86 2.86 C 14.81 2.39 14.39 2.02 13.88 2.02 L 10.12 2.02 C 9.61 2.02 9.19 2.39 9.14 2.86 L 8.86 5.2 C 8.44 5.39 8.06 5.62 7.69 5.86 L 5.53 4.97 C 5.06 4.78 4.55 4.92 4.27 5.39 L 2.39 8.62 C 2.16 9.05 2.25 9.61 2.67 9.94 L 4.55 11.34 C 4.5 11.53 4.5 11.77 4.5 12 C 4.5 12.23 4.5 12.47 4.55 12.7 L 2.67 14.11 C 2.25 14.39 2.16 14.95 2.39 15.38 L 4.27 18.61 C 4.55 19.08 5.06 19.22 5.53 19.03 L 7.69 18.14 C 8.06 18.38 8.44 18.61 8.86 18.8 L 9.14 21.14 C 9.19 21.61 9.61 21.98 10.12 21.98 L 13.88 21.98 C 14.34 21.98 14.81 21.61 14.86 21.14 L 15.14 18.8 C 15.56 18.61 15.94 18.38 16.31 18.14 L 18.47 19.03 C 18.94 19.22 19.45 19.08 19.69 18.61 L 21.56 15.38 C 21.84 14.95 21.7 14.39 21.33 14.11 L 19.45 12.7 C 19.5 12.47 19.5 12.23 19.5 12 Z M 12.05 15.52 C 10.12 15.52 8.53 13.92 8.53 12 C 8.53 10.08 10.12 8.48 12.05 8.48 C 13.97 8.48 15.56 10.08 15.56 12 C 15.56 13.92 13.97 15.52 12.05 15.52 Z M 24 24";
+    out property <string> logs: "M 4 5 L 20 5 L 20 7 L 4 7 Z M 4 11 L 20 11 L 20 13 L 4 13 Z M 4 17 L 14 17 L 14 19 L 4 19 Z M 24 24";
     out property <string> traffic: "M 15.98 17.02 L 15.98 11.02 C 15.98 10.45 15.56 9.98 15 9.98 C 14.44 9.98 14.02 10.45 14.02 11.02 L 14.02 17.02 L 12.19 17.02 C 11.77 17.02 11.53 17.53 11.86 17.86 L 14.67 20.62 C 14.86 20.81 15.14 20.81 15.38 20.62 L 18.14 17.86 C 18.47 17.53 18.23 17.02 17.81 17.02 Z M 8.67 3.33 L 5.86 6.14 C 5.53 6.47 5.77 6.98 6.19 6.98 L 8.02 6.98 L 8.02 12.98 C 8.02 13.55 8.44 14.02 9 14.02 C 9.56 14.02 9.98 13.55 9.98 12.98 L 9.98 6.98 L 11.81 6.98 C 12.23 6.98 12.47 6.47 12.14 6.14 L 9.33 3.33 C 9.14 3.14 8.86 3.14 8.67 3.33 Z M 24 24";
     out property <string> fragment: "M 9.66 7.64 C 9.94 7.03 10.08 6.33 9.98 5.53 C 9.8 3.8 8.44 2.34 6.7 2.06 C 3.94 1.59 1.59 3.94 2.06 6.7 C 2.34 8.44 3.8 9.8 5.53 9.98 C 6.33 10.03 7.03 9.94 7.64 9.61 L 9.98 12 L 7.64 14.34 C 7.03 14.06 6.33 13.92 5.53 14.02 C 3.8 14.2 2.34 15.56 2.06 17.3 C 1.59 20.06 3.94 22.41 6.7 21.94 C 8.44 21.61 9.8 20.16 9.98 18.42 C 10.03 17.67 9.94 16.97 9.61 16.36 L 12 14.02 L 19.59 21.61 C 20.48 22.5 21.98 21.84 21.98 20.58 C 21.98 20.2 21.84 19.83 21.61 19.59 Z M 6 8.02 C 4.92 8.02 3.98 7.12 3.98 6 C 3.98 4.88 4.92 3.98 6 3.98 C 7.08 3.98 8.02 4.88 8.02 6 C 8.02 7.12 7.08 8.02 6 8.02 Z M 6 20.02 C 4.92 20.02 3.98 19.12 3.98 18 C 3.98 16.88 4.92 15.98 6 15.98 C 7.08 15.98 8.02 16.88 8.02 18 C 8.02 19.12 7.08 20.02 6 20.02 Z M 12 12.52 C 11.72 12.52 11.48 12.28 11.48 12 C 11.48 11.72 11.72 11.48 12 11.48 C 12.28 11.48 12.52 11.72 12.52 12 C 12.52 12.28 12.28 12.52 12 12.52 Z M 19.59 2.39 L 12.98 9 L 15 11.02 L 21.61 4.41 C 21.84 4.17 21.98 3.8 21.98 3.42 C 21.98 2.16 20.48 1.5 19.59 2.39 Z M 24 24";
     out property <string> utls: "M 17.81 4.45 C 17.72 4.45 17.67 4.45 17.58 4.41 C 15.66 3.42 14.02 3 12 3 C 10.03 3 8.16 3.47 6.42 4.41 C 6.19 4.55 5.91 4.45 5.77 4.22 C 5.62 3.98 5.72 3.66 5.95 3.52 C 7.83 2.53 9.84 2.02 12 2.02 C 14.16 2.02 15.98 2.48 18.05 3.52 C 18.28 3.66 18.38 3.94 18.23 4.17 C 18.14 4.36 18 4.45 17.81 4.45 Z M 3.52 9.7 C 3.42 9.7 3.28 9.7 3.19 9.61 C 3 9.47 2.95 9.14 3.09 8.95 C 4.08 7.55 5.34 6.42 6.84 5.67 C 9.98 4.03 14.02 4.03 17.16 5.67 C 18.66 6.42 19.92 7.5 20.91 8.91 C 21.05 9.14 21 9.42 20.77 9.61 C 20.53 9.75 20.25 9.7 20.06 9.47 C 19.17 8.2 18.05 7.22 16.69 6.56 C 13.83 5.06 10.17 5.06 7.31 6.56 C 5.95 7.27 4.78 8.25 3.89 9.52 C 3.8 9.66 3.66 9.7 3.52 9.7 Z M 9.75 21.8 C 9.61 21.8 9.47 21.75 9.42 21.66 C 8.53 20.77 8.06 20.2 7.41 18.98 C 6.7 17.77 6.33 16.27 6.33 14.67 C 6.33 11.67 8.86 9.28 12 9.28 C 15.14 9.28 17.67 11.67 17.67 14.67 C 17.67 14.95 17.44 15.14 17.16 15.14 C 16.88 15.14 16.64 14.95 16.64 14.67 C 16.64 12.23 14.58 10.27 12 10.27 C 9.42 10.27 7.36 12.23 7.36 14.67 C 7.36 16.08 7.64 17.44 8.25 18.52 C 8.91 19.64 9.33 20.16 10.12 20.95 C 10.31 21.14 10.31 21.42 10.12 21.66 C 10.03 21.75 9.89 21.8 9.75 21.8 Z M 16.92 19.92 C 15.75 19.92 14.67 19.64 13.83 19.03 C 12.33 18.05 11.44 16.41 11.44 14.67 C 11.44 14.39 11.67 14.16 11.95 14.16 C 12.23 14.16 12.42 14.39 12.42 14.67 C 12.42 16.08 13.17 17.39 14.39 18.23 C 15.09 18.7 15.94 18.94 16.92 18.94 C 17.16 18.94 17.58 18.89 17.95 18.84 C 18.23 18.8 18.47 18.94 18.56 19.22 C 18.61 19.5 18.42 19.78 18.14 19.83 C 17.58 19.92 17.06 19.92 16.92 19.92 Z M 14.91 21.98 C 14.86 21.98 14.81 21.98 14.77 21.98 C 13.17 21.56 12.14 20.95 11.06 19.88 C 9.66 18.47 8.91 16.64 8.91 14.67 C 8.91 13.03 10.27 11.72 11.95 11.72 C 13.69 11.72 15.05 13.03 15.05 14.67 C 15.05 15.75 15.98 16.59 17.11 16.59 C 18.28 16.59 19.22 15.75 19.22 14.67 C 19.22 10.88 15.94 7.83 11.95 7.83 C 9.14 7.83 6.52 9.42 5.34 11.86 C 4.97 12.66 4.78 13.64 4.78 14.67 C 4.78 15.42 4.83 16.69 5.44 18.28 C 5.53 18.52 5.39 18.8 5.16 18.89 C 4.88 19.03 4.59 18.89 4.5 18.61 C 4.03 17.3 3.75 16.03 3.75 14.67 C 3.75 13.45 3.98 12.38 4.45 11.44 C 5.77 8.62 8.72 6.8 11.95 6.8 C 16.5 6.8 20.2 10.31 20.2 14.67 C 20.2 16.27 18.84 17.58 17.11 17.58 C 15.42 17.58 14.06 16.27 14.06 14.67 C 14.06 13.59 13.12 12.7 11.95 12.7 C 10.83 12.7 9.89 13.59 9.89 14.67 C 9.89 16.36 10.55 17.95 11.77 19.17 C 12.7 20.11 13.64 20.62 15.05 21 C 15.28 21.09 15.47 21.38 15.38 21.61 C 15.33 21.84 15.14 21.98 14.91 21.98 Z M 24 24";
@@ -1358,6 +1370,13 @@ export component AppWindow inherits Window {
     in-out property <string> noise-size;
     in-out property <string> noise-delay;
     callback settings-changed();
+    // the Logs page: the cores' level and Write to disk are settings (settings-changed); the file's path
+    in property <[string]> log-levels;
+    in-out property <int> log-level-index;
+    in-out property <bool> log-to-disk;
+    in property <string> log-path;
+    in property <[LogRow]> logs;
+    callback logs-clear();
     // inbound: the modes and the stacks as Rust lists them, then the values
     in property <[string]> inbound-modes;
     in-out property <int> inbound-mode-index;
@@ -1468,7 +1487,7 @@ export component AppWindow inherits Window {
                 }
             }
             Text {
-                text: root.page == 0 ? "JIYU" : root.page == 2 ? "CONFIG" : root.page == 3 ? "TRAFFIC" : root.in-section ? root.section-titles[root.section] : "SETTINGS";
+                text: root.page == 0 ? "JIYU" : root.page == 2 ? "CONFIG" : root.page == 3 ? "TRAFFIC" : root.page == 4 ? "LOGS" : root.in-section ? root.section-titles[root.section] : "SETTINGS";
                 color: Theme.text;
                 font-size: 18px;
                 font-weight: 700;
@@ -1914,6 +1933,94 @@ export component AppWindow inherits Window {
                     }
                     Rectangle {
                         y: parent.height - 1px;
+                        height: 1px;
+                        background: Theme.border;
+                    }
+                }
+            }
+        }
+
+        // the core's and the tunnel's log lines, newest first
+        if root.page == 4: VerticalLayout {
+            vertical-stretch: 1;
+            padding: 8px;
+            spacing: 8px;
+            HorizontalLayout {
+                spacing: 12px;
+                Field {
+                    label: "Level";
+                    horizontal-stretch: 1;
+                    ComboBox {
+                        model: root.log-levels;
+                        current-index <=> root.log-level-index;
+                        selected => { root.settings-changed(); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: end;
+                    Button {
+                        text: "Clear";
+                        clicked => { root.logs-clear(); }
+                    }
+                }
+            }
+            SwitchRow {
+                text: "Write to disk";
+                checked <=> root.log-to-disk;
+                toggled => { root.settings-changed(); }
+            }
+            Note { text: "Level: Jiyu's own core at once, the VPN service from the next connect."; }
+            if root.log-to-disk: Note { text: "Written to " + root.log-path; }
+            if root.logs.length == 0: Text {
+                vertical-stretch: 1;
+                text: "No log lines yet.";
+                color: Theme.muted;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            if root.logs.length > 0: ListView {
+                vertical-stretch: 1;
+                for l in root.logs: VerticalLayout {
+                    padding-top: 6px;
+                    padding-bottom: 6px;
+                    spacing: 3px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        Text {
+                            text: l.time;
+                            color: Theme.muted;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                        }
+                        Rectangle {
+                            width: lv.preferred-width + 14px;
+                            height: 18px;
+                            border-radius: 9px;
+                            background: (l.level == "ERROR" || l.level == "FATAL" ? Theme.danger : l.level == "WARN" ? Theme.accent : Theme.muted).with-alpha(0.15);
+                            lv := Text {
+                                text: l.level;
+                                color: l.level == "ERROR" || l.level == "FATAL" ? Theme.danger : l.level == "WARN" ? Theme.accent : Theme.muted;
+                                font-size: 10px;
+                                font-weight: 700;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                        Text {
+                            text: l.source;
+                            color: Theme.muted;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                        }
+                    }
+                    Text {
+                        text: l.message;
+                        color: Theme.text;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                    Rectangle {
                         height: 1px;
                         background: Theme.border;
                     }
@@ -3758,6 +3865,17 @@ export component AppWindow inherits Window {
                 active: root.page == 3;
                 clicked => {
                     root.page = 3;
+                    root.section = -1;
+                    root.argo-back-home = false;
+                    root.menu-open = false;
+                }
+            }
+            MenuItem {
+                text: "Logs";
+                icon: Icons.logs;
+                active: root.page == 4;
+                clicked => {
+                    root.page = 4;
                     root.section = -1;
                     root.argo-back-home = false;
                     root.menu-open = false;

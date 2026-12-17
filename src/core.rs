@@ -20,12 +20,13 @@ use crate::store::Settings;
 use adminbgservice::AdminBgStartRequest;
 use adminbgservice::hiddify_admin_bg_client::HiddifyAdminBgClient;
 use hcore::core_client::CoreClient;
-use hcore::{ChangeHiddifySettingsRequest, EnsureAdminBgServiceProgress as Progress, EnsureAdminBgServiceRequest, FetchUrlRequest, ParseRequest, SetSystemProxyEnabledRequest};
+use hcore::{ChangeHiddifySettingsRequest, FetchUrlRequest, ParseRequest, SetSystemProxyEnabledRequest};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tonic::metadata::{Ascii, MetadataValue};
@@ -35,10 +36,11 @@ use tonic::transport::Channel;
 
 // beside the current app's 17078, so both can run
 const PORT: u16 = 17178;
-// Jiyu's own VPN service (hcore/adminbgservice), beside the current app's: its core is built with
-// SERVICE_TITLE=Jiyu SERVICE_PORT=18030 (packaging/build-deb.sh), which names these
+// Jiyu's own VPN service (jiyu/service, the Rust JiyuAdminBG), beside the current app's
 const SERVICE_PORT: u16 = 18030;
 const SERVICE_SECRET: &str = "/var/lib/jiyu-admin-bgservice/control.secret";
+/// The user's core is a module: it runs while something needs it, and stops this long after.
+const IDLE_AFTER: Duration = if cfg!(test) { Duration::from_secs(3) } else { Duration::from_secs(90) };
 
 /// The VPN service wants its secret with every call.
 #[derive(Clone)]
@@ -54,13 +56,38 @@ impl Interceptor for Secret {
 /// The core running the tunnel, in the VPN service: status and traffic come from it.
 pub type ServiceClient = CoreClient<InterceptedService<Channel, Secret>>;
 
-pub struct Core {
-    // its stdin stays open while Jiyu runs: the core stops when it closes, even if Jiyu crashes
-    _process: Child,
-    fg: CoreClient<Channel>,
+/// `JiyuCli core`, the user's Go core, as a module: profiles, fetches, Proton, the tests. Started at
+/// the first call that needs it, it stops once idle, so no Go runs as the user while nothing needs it.
+pub struct Core(Arc<Inner>);
+
+struct Inner {
     cli: PathBuf,
-    // this core pointed the user's system proxy at the service's engine, and puts it back on disconnect
+    module: tokio::sync::Mutex<Option<Module>>,
+    // calls under way, and when the last one ended
+    busy: AtomicUsize,
+    last: Mutex<Instant>,
+    // the settings it was given last, given again to each new module
+    settings: Mutex<Option<String>>,
+    // what runs with each new module: the Logs page follows its log
+    on_start: Mutex<Option<Box<dyn Fn(CoreClient<Channel>) + Send + Sync>>>,
+    // this core pointed the user's system proxy at the service's engine, and puts it back on
+    // disconnect: it stays up meanwhile, as its own stop would put it back too
     system_proxy: AtomicBool,
+}
+
+struct Module {
+    process: Child,
+    client: CoreClient<Channel>,
+}
+
+/// A call under way: the module does not stop while one is.
+pub struct Busy(Arc<Inner>);
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        *self.0.last.lock().unwrap() = Instant::now();
+        self.0.busy.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// The VPN service's API and its secret.
@@ -83,86 +110,178 @@ fn cli_path() -> PathBuf {
     std::env::var_os("JIYU_CORE").map(PathBuf::from).unwrap_or_else(|| "/opt/jiyu/JiyuCli".into())
 }
 
+/// Root's and nobody else's to change: pkexec runs it as root.
+fn root_owned(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let only_root = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0);
+    only_root(path) && path.parent().is_some_and(only_root)
+}
+
+/// Installs the VPN service, asking for the administrator's password: the package does it, and
+/// this is for a service that is gone (removed by hand, a system without systemd at install).
+async fn install_service(cli: &Path) -> Result<(), String> {
+    let installer = cli.with_file_name("jiyu-service");
+    if !root_owned(&installer) {
+        return Err(format!("The VPN service is not installed, and {} is not root's to run: install Jiyu's .deb.", installer.display()));
+    }
+    // SAFETY: getuid cannot fail
+    let uid = unsafe { libc::getuid() }.to_string();
+    let output = Command::new("pkexec").arg(&installer).args(["install", &uid]).output().await.map_err(|e| format!("pkexec: {e}"))?;
+    match output.status.code() {
+        Some(0) => Ok(()),
+        // pkexec: the dialog was dismissed, or the password refused
+        Some(126 | 127) => Err("Permission denied.".into()),
+        _ => Err(format!("Could not install the VPN service: {}", String::from_utf8_lossy(&output.stderr).trim())),
+    }
+}
+
+/// Starts `JiyuCli core` and waits until its gRPC server answers.
+async fn start_module(cli: &Path) -> Result<Module, String> {
+    let base = crate::store::data_dir();
+    let (work, temp) = (base.join("working"), base.join("tmp"));
+    for d in [&base, &work, &temp] {
+        std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+    }
+    let mut process = Command::new(cli)
+        .arg("core")
+        .arg("--base-dir").arg(&base)
+        .arg("--working-dir").arg(&work)
+        .arg("--temp-dir").arg(&temp)
+        .args(["--listen", &format!("127.0.0.1:{PORT}")])
+        // shortcut: plain gRPC on localhost (GRPC_NORMAL_INSECURE); move to mTLS (mode 1) as the current app does
+        .args(["--mode", "3"])
+        .args(["--owner-pid", &std::process::id().to_string()])
+        // JiyuCli finds its library as ./lib/jiyu-core.so
+        .current_dir(cli.parent().unwrap_or(Path::new("/")))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("Could not start the core: {e}"))?;
+
+    let mut stdout = BufReader::new(process.stdout.take().unwrap()).lines();
+    let stderr = process.stderr.take().unwrap();
+    // both pipes are read to the end: a full pipe would block the core
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            eprintln!("core: {line}");
+        }
+    });
+    let ready = tokio::time::timeout(Duration::from_secs(60), async {
+        while let Ok(Some(line)) = stdout.next_line().await {
+            if line.starts_with("HIDDIFY_CORE_READY") {
+                return Ok(());
+            }
+            if let Some(err) = line.strip_prefix("HIDDIFY_CORE_ERROR ") {
+                return Err(err.to_string());
+            }
+        }
+        Err("the core exited before it was ready".to_string())
+    })
+    .await
+    .map_err(|_| "The core did not start in 60 s.".to_string())?;
+    ready?;
+    tokio::spawn(async move { while let Ok(Some(_)) = stdout.next_line().await {} });
+    let channel = Channel::from_shared(format!("http://127.0.0.1:{PORT}"))
+        .unwrap()
+        .connect()
+        .await
+        .map_err(|e| format!("Could not reach the core: {e}"))?;
+    Ok(Module { process, client: CoreClient::new(channel) })
+}
+
+/// Ends a module: its stdin's end stops it (the core restores what it changed), then the process.
+async fn stop_module(mut module: Module) {
+    drop(module.process.stdin.take());
+    if tokio::time::timeout(Duration::from_secs(8), module.process.wait()).await.is_err() {
+        let _ = module.process.kill().await;
+    }
+}
+
 impl Core {
-    /// Starts `JiyuCli core` and waits until its gRPC server answers.
+    /// The core, not started yet: its module starts at the first call that needs it.
     pub async fn start() -> Result<Self, String> {
         let cli = cli_path();
         if !cli.exists() {
             return Err(format!("Jiyu's core is not installed ({}): install Jiyu's .deb.", cli.display()));
         }
-        let base = crate::store::data_dir();
-        let (work, temp) = (base.join("working"), base.join("tmp"));
-        for d in [&base, &work, &temp] {
-            std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
-        }
-        let mut process = Command::new(&cli)
-            .arg("core")
-            .arg("--base-dir").arg(&base)
-            .arg("--working-dir").arg(&work)
-            .arg("--temp-dir").arg(&temp)
-            .args(["--listen", &format!("127.0.0.1:{PORT}")])
-            // shortcut: plain gRPC on localhost (GRPC_NORMAL_INSECURE); move to mTLS (mode 1) as the current app does
-            .args(["--mode", "3"])
-            .args(["--owner-pid", &std::process::id().to_string()])
-            // JiyuCli finds its library as ./lib/jiyu-core.so
-            .current_dir(cli.parent().unwrap_or(std::path::Path::new("/")))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| format!("Could not start the core: {e}"))?;
-
-        let mut stdout = BufReader::new(process.stdout.take().unwrap()).lines();
-        let stderr = process.stderr.take().unwrap();
-        // both pipes are read to the end: a full pipe would block the core
+        let inner = Arc::new(Inner {
+            cli,
+            module: tokio::sync::Mutex::new(None),
+            busy: AtomicUsize::new(0),
+            last: Mutex::new(Instant::now()),
+            settings: Mutex::new(None),
+            on_start: Mutex::new(None),
+            system_proxy: AtomicBool::new(false),
+        });
+        let weak = Arc::downgrade(&inner);
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                eprintln!("core: {line}");
+            let mut tick = tokio::time::interval(IDLE_AFTER / 6);
+            loop {
+                tick.tick().await;
+                let Some(inner) = weak.upgrade() else { return };
+                let mut module = inner.module.lock().await;
+                let idle = inner.busy.load(Ordering::SeqCst) == 0
+                    && inner.last.lock().unwrap().elapsed() >= IDLE_AFTER
+                    && !inner.system_proxy.load(Ordering::SeqCst);
+                if idle && let Some(running) = module.take() {
+                    stop_module(running).await;
+                }
             }
         });
-        let ready = tokio::time::timeout(Duration::from_secs(60), async {
-            while let Ok(Some(line)) = stdout.next_line().await {
-                if line.starts_with("HIDDIFY_CORE_READY") {
-                    return Ok(());
-                }
-                if let Some(err) = line.strip_prefix("HIDDIFY_CORE_ERROR ") {
-                    return Err(err.to_string());
-                }
-            }
-            Err("the core exited before it was ready".to_string())
-        })
-        .await
-        .map_err(|_| "The core did not start in 60 s.".to_string())?;
-        ready?;
-        tokio::spawn(async move { while let Ok(Some(_)) = stdout.next_line().await {} });
+        Ok(Self(inner))
+    }
 
-        let channel = Channel::from_shared(format!("http://127.0.0.1:{PORT}"))
-            .unwrap()
-            .connect()
-            .await
-            .map_err(|e| format!("Could not reach the core: {e}"))?;
-        Ok(Self { _process: process, fg: CoreClient::new(channel), cli, system_proxy: AtomicBool::new(false) })
+    /// Runs f with each module that starts from now on (and the one running).
+    pub async fn on_start(&self, f: impl Fn(CoreClient<Channel>) + Send + Sync + 'static) {
+        if let Some(module) = self.0.module.lock().await.as_ref() {
+            f(module.client.clone());
+        }
+        *self.0.on_start.lock().unwrap() = Some(Box::new(f));
+    }
+
+    /// The core's API, its module started if it is not running; it keeps running while Busy lives.
+    pub async fn client(&self) -> Result<(CoreClient<Channel>, Busy), String> {
+        self.0.busy.fetch_add(1, Ordering::SeqCst);
+        let busy = Busy(self.0.clone());
+        let mut module = self.0.module.lock().await;
+        if let Some(running) = module.as_mut()
+            && running.process.try_wait().ok().flatten().is_none()
+        {
+            return Ok((running.client.clone(), busy));
+        }
+        let started = start_module(&self.0.cli).await?;
+        let mut client = started.client.clone();
+        let settings = self.0.settings.lock().unwrap().clone();
+        if let Some(json) = settings {
+            client.change_hiddify_settings(ChangeHiddifySettingsRequest { hiddify_settings_json: json }).await.map_err(|e| e.message().to_string())?;
+        }
+        if let Some(f) = self.0.on_start.lock().unwrap().as_ref() {
+            f(client.clone());
+        }
+        *module = Some(started);
+        Ok((client, busy))
     }
 
     /// Gives this core the settings, without the TUN, which the VPN service owns: it builds profiles
-    /// and downloads through the fetch routes with them.
-    /// The core's own API, for calls of a module of their own (crate::proton).
-    pub fn client(&self) -> CoreClient<Channel> {
-        self.fg.clone()
-    }
-
+    /// and downloads through the fetch routes with them. Kept for the next module while none runs:
+    /// a changed setting starts no core.
     pub async fn apply(&self, settings: &Settings) -> Result<(), String> {
-        let request = ChangeHiddifySettingsRequest { hiddify_settings_json: settings.core_json(false) };
-        self.fg.clone().change_hiddify_settings(request).await.map(|_| ()).map_err(|e| e.message().to_string())
+        let json = settings.core_json(false);
+        *self.0.settings.lock().unwrap() = Some(json.clone());
+        // busy before the lock: the idle stop either ran already, or waits for this call
+        self.0.busy.fetch_add(1, Ordering::SeqCst);
+        let _busy = Busy(self.0.clone());
+        let Some(mut client) = self.0.module.lock().await.as_ref().map(|m| m.client.clone()) else { return Ok(()) };
+        client.change_hiddify_settings(ChangeHiddifySettingsRequest { hiddify_settings_json: json }).await.map(|_| ()).map_err(|e| e.message().to_string())
     }
 
     /// Checks a profile with the core's parser: Ok if it can run it.
     pub async fn parse(&self, content: &str) -> Result<String, String> {
-        let res = self
-            .fg
-            .clone()
+        let (mut client, _busy) = self.client().await?;
+        let res = client
             .parse(ParseRequest { content: content.into(), ..Default::default() })
             .await
             .map_err(|e| e.message().to_string())?
@@ -184,13 +303,8 @@ impl Core {
     /// fetch, the body as it came, within timeout_ms.
     pub async fn fetch_bytes(&self, url: &str, user_agent: &str, route: &str, timeout_ms: i32) -> Result<(Vec<u8>, HashMap<String, String>), String> {
         let request = FetchUrlRequest { url: url.into(), user_agent: user_agent.into(), timeout_ms, route: route.into() };
-        let res = self
-            .fg
-            .clone()
-            .fetch_url(request)
-            .await
-            .map_err(|e| e.message().to_string())?
-            .into_inner();
+        let (mut client, _busy) = self.client().await?;
+        let res = client.fetch_url(request).await.map_err(|e| e.message().to_string())?.into_inner();
         if res.error != hcore::FetchUrlError::None as i32 {
             return Err(if res.error_detail.is_empty() { "the download failed".into() } else { res.error_detail });
         }
@@ -206,14 +320,19 @@ impl Core {
     /// with the settings this core was given last. Also the error the core reports.
     pub async fn argo_servers(&self, config: &str, region: &str, test: Vec<String>) -> Result<(Vec<(String, i32)>, String), String> {
         let request = hcore::ArgoServersRequest { config: config.into(), region: region.into(), test };
-        let res = self.fg.clone().argo_servers(request).await.map_err(|e| e.message().to_string())?.into_inner();
+        let (mut client, _busy) = self.client().await?;
+        let res = client.argo_servers(request).await.map_err(|e| e.message().to_string())?.into_inner();
         Ok((res.results.into_iter().map(|r| (r.id, r.latency_ms)).collect(), res.error))
     }
 
     /// One server of Psiphon's lists, by IP: its delay in ms through a Psiphon pinned to it, built in
     /// the core from the settings it was given last (-1 when it did not work), and why it failed.
     pub async fn test_psiphon_server(&self, ip: &str) -> (i32, String) {
-        match self.fg.clone().test_psiphon_server(hcore::UrlTestRequest { tag: ip.into(), ..Default::default() }).await {
+        let (mut client, _busy) = match self.client().await {
+            Ok(c) => c,
+            Err(e) => return (-1, e),
+        };
+        match client.test_psiphon_server(hcore::UrlTestRequest { tag: ip.into(), ..Default::default() }).await {
             Ok(res) => {
                 let info = res.into_inner();
                 if info.error.is_empty() && info.url_test_delay > 0 { (info.url_test_delay, String::new()) } else { (-1, info.error) }
@@ -223,46 +342,64 @@ impl Core {
     }
 
     /// Connects a profile through the installed VPN service, as the current app does on Linux in
-    /// every mode: the proxy modes run its engine without the TUN. waiting is told when the service
-    /// has to be installed first, and the system asks for the administrator password.
+    /// every mode: the proxy modes run its engine without the TUN. The service is Jiyu's Rust one,
+    /// reached directly; waiting is told when it has to be installed first, and the system asks for
+    /// the administrator password.
     pub async fn connect(&self, name: &str, content: &str, settings: &Settings, waiting: impl Fn()) -> Result<ServiceClient, String> {
-        let mut fg = self.fg.clone();
         self.apply(settings).await?;
         let config = self.parse(content).await?;
-
-        let mut events = fg
-            .ensure_admin_bg_service(EnsureAdminBgServiceRequest {
-                config_content: config,
-                config_name: name.into(),
-                settings_json: settings.core_json(true),
-                // the downloaded rule-sets: the service cannot read Jiyu's files
-                resources: crate::rules::resources(&settings.rule_sets()),
-                owner_pid: std::process::id() as i32,
-                cli_path: self.cli.to_string_lossy().into(),
-                owner_user: std::env::var("USER").unwrap_or_default(),
-                proxy_only: !settings.inbound.vpn(),
-                ..Default::default()
-            })
-            .await
-            .map_err(|e| e.message().to_string())?
-            .into_inner();
-        let mut last = None;
-        while let Some(event) = events.message().await.map_err(|e| e.message().to_string())? {
-            match Progress::try_from(event.progress) {
-                Ok(Progress::EnsureAdminBgWaitingForElevation) => waiting(),
-                Ok(Progress::EnsureAdminBgFailedPermissionDenied) => return Err("Permission denied.".into()),
-                Ok(Progress::EnsureAdminBgFailedOther) => {
-                    return Err(if event.message.is_empty() { "Could not start the VPN service.".into() } else { event.message });
+        let request = AdminBgStartRequest {
+            config_content: config,
+            config_name: name.into(),
+            settings_json: settings.core_json(true),
+            // the downloaded rule-sets: the service cannot read Jiyu's files
+            resources: crate::rules::resources(&settings.rule_sets()),
+            owner_pid: std::process::id() as i32,
+            proxy_only: !settings.inbound.vpn(),
+            ..Default::default()
+        };
+        let (channel, secret) = match service().await {
+            Ok(service) => service,
+            Err(_) => {
+                waiting();
+                install_service(&self.0.cli).await?;
+                // systemd listens at once; the first connection starts the service
+                let mut last = String::new();
+                let mut reached = None;
+                for _ in 0..25 {
+                    match service().await {
+                        Ok(service) => {
+                            reached = Some(service);
+                            break;
+                        }
+                        Err(e) => last = e,
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
                 }
-                p => last = p.ok(),
+                reached.ok_or(last)?
             }
+        };
+        let mut admin = HiddifyAdminBgClient::with_interceptor(channel.clone(), secret.clone());
+        // only what runs is stopped first: a stop of nothing is not free
+        let before = admin.status(hcommon::Empty {}).await.map(|r| r.into_inner().message).unwrap_or_default();
+        if before == "started" {
+            let _ = tokio::time::timeout(Duration::from_secs(15), admin.stop(hcommon::Empty {})).await;
         }
-        if last != Some(Progress::EnsureAdminBgServiceConnected) {
-            return Err("The VPN service did not become ready.".into());
+        // the service kills a start still running after a minute
+        let started = tokio::time::timeout(Duration::from_secs(70), admin.start(request))
+            .await
+            .map_err(|_| "The VPN service did not answer in 70 s.".to_string())?
+            // the user reads it: the reason, without gRPC's words around it
+            .map_err(|e| e.message().trim_start_matches("start background core: ").to_string())?
+            .into_inner();
+        if started.message != "OK" {
+            return Err(if started.message.is_empty() { "Could not start the VPN service.".into() } else { started.message });
         }
-
-        let (channel, secret) = service().await?;
-        let handed = self.hand_system_proxy(channel.clone(), secret.clone()).await;
+        let now = admin.status(hcommon::Empty {}).await.map_err(|e| e.message().to_string())?.into_inner();
+        if now.message != "started" {
+            return Err(format!("The VPN service started, but its engine is {}.", now.message));
+        }
+        let handed = self.hand_system_proxy(&now).await;
         // the system proxy mode is pointless without it; beside the TUN it is only a convenience
         if let Err(e) = handed {
             if settings.inbound.mode == "system-proxy" {
@@ -276,21 +413,17 @@ impl Core {
     /// The service runs as root and cannot reach the user's desktop session: it says where its
     /// engine wants the system proxy (the system proxy mode, or a profile's own proxy inbound), and
     /// this core, which runs as the user, points it there (current app's _applyServiceSystemProxy).
-    async fn hand_system_proxy(&self, channel: Channel, secret: Secret) -> Result<(), String> {
-        let status = HiddifyAdminBgClient::with_interceptor(channel, secret)
-            .status(hcommon::Empty {})
-            .await
-            .map_err(|e| e.message().to_string())?
-            .into_inner();
+    async fn hand_system_proxy(&self, status: &adminbgservice::AdminBgResponse) -> Result<(), String> {
         if status.system_proxy.is_empty() {
             return Ok(());
         }
-        let request = SetSystemProxyEnabledRequest { is_enabled: true, address: status.system_proxy, support_socks: status.system_proxy_socks };
-        let res = self.fg.clone().set_system_proxy_enabled(request).await.map_err(|e| e.message().to_string())?.into_inner();
+        let request = SetSystemProxyEnabledRequest { is_enabled: true, address: status.system_proxy.clone(), support_socks: status.system_proxy_socks };
+        let (mut client, _busy) = self.client().await?;
+        let res = client.set_system_proxy_enabled(request).await.map_err(|e| e.message().to_string())?.into_inner();
         if res.code != hcommon::ResponseCode::Ok as i32 {
             return Err(res.message);
         }
-        self.system_proxy.store(true, Ordering::SeqCst);
+        self.0.system_proxy.store(true, Ordering::SeqCst);
         Ok(())
     }
 
@@ -305,24 +438,68 @@ impl Core {
         let _ = tokio::time::timeout(Duration::from_secs(5), client.reload(request)).await;
     }
 
-    /// Ends the tunnel in the VPN service, then anything this core still runs.
+    /// Ends the tunnel in the VPN service, which unloads its engine, and puts the system proxy back.
     pub async fn disconnect(&self) {
-        if self.system_proxy.swap(false, Ordering::SeqCst) {
-            let mut fg = self.fg.clone();
-            let off = fg.set_system_proxy_enabled(SetSystemProxyEnabledRequest { is_enabled: false, ..Default::default() });
-            if let Err(e) = tokio::time::timeout(Duration::from_secs(5), off).await {
-                eprintln!("system proxy: {e}");
+        if self.0.system_proxy.load(Ordering::SeqCst) {
+            if let Ok((mut client, _busy)) = self.client().await {
+                let off = client.set_system_proxy_enabled(SetSystemProxyEnabledRequest { is_enabled: false, ..Default::default() });
+                if let Err(e) = tokio::time::timeout(Duration::from_secs(5), off).await {
+                    eprintln!("system proxy: {e}");
+                }
+            }
+            self.0.system_proxy.store(false, Ordering::SeqCst);
+        }
+        if let Ok((channel, secret)) = service().await {
+            let mut admin = HiddifyAdminBgClient::with_interceptor(channel, secret);
+            if let Err(e) = tokio::time::timeout(Duration::from_secs(20), admin.stop(hcommon::Empty {})).await {
+                eprintln!("disconnect: {e}");
             }
         }
-        let cli = Command::new(&self.cli)
-            .args(["admin_bgservice", "disconnect"])
-            .current_dir(self.cli.parent().unwrap_or(std::path::Path::new("/")))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        if let Err(e) = tokio::time::timeout(Duration::from_secs(15), cli).await {
-            eprintln!("disconnect: {e}");
+    }
+
+    /// Ends the user's core with the app.
+    pub async fn close(&self) {
+        if let Some(module) = self.0.module.lock().await.take() {
+            stop_module(module).await;
         }
-        let _ = tokio::time::timeout(Duration::from_secs(5), self.fg.clone().stop(hcommon::Empty {})).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rss_kb(pid: u32) -> u64 {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+        status.lines().find_map(|l| l.strip_prefix("VmRSS:")).and_then(|v| v.split_whitespace().next()?.parse().ok()).unwrap_or(0)
+    }
+
+    /// The core starts at the first call that needs it, and stops once idle. It needs JiyuCli
+    /// (JIYU_CORE) and port 17178: run it in a namespace of its own, with a data folder of its own:
+    /// XDG_DATA_HOME=$(mktemp -d) JIYU_CORE=$PWD/target/core/JiyuCli unshare -rn sh -c 'ip link set lo up; <test binary> --ignored --nocapture'
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore]
+    async fn module_on_demand() {
+        let core = Core::start().await.expect("JiyuCli");
+        assert!(core.0.module.lock().await.is_none(), "no core before a call");
+        core.apply(&Settings::default()).await.unwrap();
+        assert!(core.0.module.lock().await.is_none(), "settings start no core");
+
+        let began = Instant::now();
+        let parsed = core.parse("vless://00000000-0000-0000-0000-000000000000@10.0.0.1:443?security=tls&sni=example.com&type=tcp#probe").await;
+        println!("first call, core started, ms: {}", began.elapsed().as_millis());
+        assert!(parsed.expect("parse").contains("10.0.0.1"));
+        let pid = core.0.module.lock().await.as_ref().and_then(|m| m.process.id()).unwrap();
+        println!("core rss after a parse kb: {}", rss_kb(pid));
+        let began = Instant::now();
+        core.parse("vless://00000000-0000-0000-0000-000000000000@10.0.0.2:443?security=tls&sni=example.com&type=tcp#b").await.unwrap();
+        println!("next call, core running, ms: {}", began.elapsed().as_millis());
+
+        tokio::time::sleep(IDLE_AFTER * 2 + Duration::from_secs(1)).await;
+        assert!(core.0.module.lock().await.is_none(), "the idle core stopped");
+        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists(), "its process is gone");
+        // and starts again, with the settings it was given
+        core.parse("vless://00000000-0000-0000-0000-000000000000@10.0.0.3:443?security=tls&sni=example.com&type=tcp#c").await.unwrap();
+        core.close().await;
     }
 }

@@ -425,7 +425,8 @@ where
     Fut: std::future::Future<Output = Result<tonic::Response<T>, tonic::Status>>,
 {
     core.apply(settings).await?;
-    f(core.client()).await.map(|r| r.into_inner()).map_err(|e| e.message().to_string())
+    let (client, _busy) = core.client().await?;
+    f(client).await.map(|r| r.into_inner()).map_err(|e| e.message().to_string())
 }
 
 /// Starts a login; its password stays in memory until the login is done.

@@ -41,6 +41,10 @@ pub struct Settings {
     pub proton: Proton,
     /// The chain's hop around the profile that connects: Home's quick settings.
     pub chain: Chain,
+    /// The cores' log level (crate::logs::LEVELS); their lines reach the Logs page, a file only
+    /// while log_to_disk.
+    pub log_level: String,
+    pub log_to_disk: bool,
     /// What a connect adds for its profile, never saved: the built-in profile it is (the core's mode:
     /// "argo", "warp", "warp_masque", "psiphon"), for Argo the server list the app got and the servers
     /// its test found working, the fastest first, and Psiphon's server list the app got (base64).
@@ -461,6 +465,8 @@ impl Default for Settings {
             proton_options: None,
             chain: Chain::default(),
             chain_profile: String::new(),
+            log_level: "warn".into(),
+            log_to_disk: false,
         }
     }
 }
@@ -561,6 +567,9 @@ impl Settings {
         v["proton"] = json!(self.proton_options);
         // both hops' modes, as the current app sends them; the status says which one runs
         v["chain-status"] = json!(self.chain.status);
+        // the cores' lines reach Jiyu over LogListener, which writes them only while asked (crate::logs)
+        v["log-level"] = json!(self.log_level);
+        v["log-file"] = json!("/dev/null");
         v["extra-security"]["mode"] = json!(self.fetch_mode(&self.chain.extra_security));
         v["unblocker"]["mode"] = json!(self.fetch_mode(&self.chain.unblocker));
         let hop = match self.chain.status.as_str() {

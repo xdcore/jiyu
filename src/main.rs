@@ -2,6 +2,7 @@ mod argo;
 mod captcha;
 mod configs;
 mod core;
+mod logs;
 mod profile;
 mod proton;
 mod psiphon;
@@ -11,7 +12,7 @@ mod tricks;
 mod utls;
 
 use crate::core::hcommon::Empty;
-use crate::core::hcore::{ConnectionInfo, CoreStates};
+use crate::core::hcore::{ConnectionInfo, CoreStates, LogRequest};
 use crate::core::{Core, ServiceClient};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
 use std::collections::HashMap;
@@ -129,6 +130,11 @@ fn main() -> Result<(), slint::PlatformError> {
     let settings = Arc::new(Mutex::new(store::load_settings()));
     let profiles = Arc::new(Mutex::new(store::load_profiles()));
     let core_cell: CoreCell = Arc::new(OnceCell::new());
+    let logs: logs::Shared = Arc::default();
+    if let Err(e) = logs.lock().unwrap().set_disk(settings.lock().unwrap().log_to_disk) {
+        ui.set_message(format!("Could not write the log: {e}").into());
+    }
+    logs_callbacks(&ui, &logs);
     // the status streams of the running connection, ended at disconnect
     let watchers: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::default();
 
@@ -150,15 +156,21 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_route_labels(ModelRc::new(VecModel::from(profile::ROUTES.iter().map(|r| SharedString::from(r.1)).collect::<Vec<_>>())));
     show_profiles(&ui, &profiles.lock().unwrap());
 
-    // the core starts with the window, so the first connect does not wait for it
+    // the core's module starts when something needs it: the Logs page follows it each time
     {
         let (cell, weak) = (core_cell.clone(), ui.as_weak());
-        let profiles = profiles.clone();
+        let (profiles, logs) = (profiles.clone(), logs.clone());
         tokio::spawn(async move {
             let core = match core(&cell).await {
                 Ok(core) => core,
                 Err(e) => return set_message(&weak, e),
             };
+            // each time the core's module starts, the Logs page follows its log
+            core.on_start(move |mut client| {
+                let logs = logs.clone();
+                tokio::spawn(async move { logs::follow(client.log_listener(LogRequest::default()).await, "core", logs).await });
+            })
+            .await;
             // profiles saved before they kept their configs: parsed once now
             let old: Vec<(usize, String)> = {
                 let p = profiles.lock().unwrap();
@@ -229,8 +241,8 @@ fn main() -> Result<(), slint::PlatformError> {
     refresh_proton(&ui, &proton_state, &settings);
 
     ui.on_settings_changed({
-        let (weak, settings, cell, argo_state, psiphon_state, proton_state) =
-            (ui.as_weak(), settings.clone(), core_cell.clone(), argo_state.clone(), psiphon_state.clone(), proton_state.clone());
+        let (weak, settings, cell, argo_state, psiphon_state, proton_state, logs) =
+            (ui.as_weak(), settings.clone(), core_cell.clone(), argo_state.clone(), psiphon_state.clone(), proton_state.clone(), logs.clone());
         move || {
             let ui = weak.unwrap();
             let mut s = settings.lock().unwrap();
@@ -240,7 +252,22 @@ fn main() -> Result<(), slint::PlatformError> {
             let was_region = s.region.clone();
             let was_on_login = s.start_on_login;
             let was_kill_switch = s.inbound.kill_switch;
+            let was_log = (s.log_level.clone(), s.log_to_disk);
             read_settings(&ui, &mut s);
+            if s.log_to_disk != was_log.1 {
+                if let Err(e) = logs.lock().unwrap().set_disk(s.log_to_disk) {
+                    ui.set_message(format!("Could not write the log: {e}").into());
+                }
+            }
+            // Jiyu's own core takes a level at once; the service's engine from the next connect
+            if s.log_level != was_log.0 {
+                let (cell, s) = (cell.clone(), s.clone());
+                tokio::spawn(async move {
+                    if let Ok(core) = core(&cell).await {
+                        let _ = core.apply(&s).await;
+                    }
+                });
+            }
             // turned off, the block it holds is lifted at once
             if was_kill_switch && !s.inbound.kill_switch {
                 let (cell, s) = (cell.clone(), s.clone());
@@ -579,7 +606,7 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     ui.on_toggle_connection({
-        let (weak, profiles, settings, cell, watchers, argo_state, traffic, proton_state) = (
+        let (weak, profiles, settings, cell, watchers, argo_state, traffic, proton_state, logs) = (
             ui.as_weak(),
             profiles.clone(),
             settings.clone(),
@@ -588,6 +615,7 @@ fn main() -> Result<(), slint::PlatformError> {
             argo_state.clone(),
             traffic.clone(),
             proton_state.clone(),
+            logs.clone(),
         );
         move || {
             let ui = weak.unwrap();
@@ -639,7 +667,8 @@ fn main() -> Result<(), slint::PlatformError> {
             // any Psiphon it runs starts from the list the app got
             let settings = psiphon::with_list(settings);
             set_state(&ui, "connecting", "Connecting…");
-            let (weak, cell, watchers, traffic, proton_state) = (weak.clone(), cell.clone(), watchers.clone(), traffic.clone(), proton_state.clone());
+            let (weak, cell, watchers, traffic, proton_state, logs) =
+                (weak.clone(), cell.clone(), watchers.clone(), traffic.clone(), proton_state.clone(), logs.clone());
             tokio::spawn(async move {
                 let mut settings = settings;
                 let result = match core(&cell).await {
@@ -670,7 +699,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 match result {
                     Ok(client) => {
                         let _ = weak.upgrade_in_event_loop(|ui| set_state(&ui, "on", "Connected"));
-                        *watchers.lock().unwrap() = watch(client, weak, traffic);
+                        *watchers.lock().unwrap() = watch(client, weak, traffic, logs);
                     }
                     Err(e) => {
                         let _ = weak.upgrade_in_event_loop(move |ui| {
@@ -688,7 +717,10 @@ fn main() -> Result<(), slint::PlatformError> {
     // the tunnel does not outlive the app
     stop_watching(&watchers);
     if let Some(Ok(core)) = core_cell.get() {
-        rt.block_on(core.disconnect());
+        rt.block_on(async {
+            core.disconnect().await;
+            core.close().await;
+        });
     }
     Ok(())
 }
@@ -717,7 +749,7 @@ fn stop_watching(watchers: &Mutex<Vec<JoinHandle<()>>>) {
 }
 
 /// Follows the running tunnel: its state, and its traffic each second.
-fn watch(client: ServiceClient, weak: Weak<AppWindow>, traffic: Arc<Mutex<Traffic>>) -> Vec<JoinHandle<()>> {
+fn watch(client: ServiceClient, weak: Weak<AppWindow>, traffic: Arc<Mutex<Traffic>>, logs: logs::Shared) -> Vec<JoinHandle<()>> {
     // a new connection's programs start from nothing
     *traffic.lock().unwrap() = Traffic::default();
     let status = {
@@ -756,6 +788,10 @@ fn watch(client: ServiceClient, weak: Weak<AppWindow>, traffic: Arc<Mutex<Traffi
             }
         })
     };
+    let log = {
+        let mut client = client.clone();
+        tokio::spawn(async move { logs::follow(client.log_listener(LogRequest::default()).await, "tunnel", logs).await })
+    };
     let traffic = {
         let mut client = client;
         tokio::spawn(async move {
@@ -773,7 +809,7 @@ fn watch(client: ServiceClient, weak: Weak<AppWindow>, traffic: Arc<Mutex<Traffi
             }
         })
     };
-    vec![status, connections, traffic]
+    vec![status, connections, log, traffic]
 }
 
 /// The Traffic page's data while connected: the connections the core listed last, and each
@@ -1008,6 +1044,10 @@ fn index_of(items: &[(&str, &str, &str)], value: &str) -> i32 {
 }
 
 fn show_settings(ui: &AppWindow, s: &store::Settings) {
+    ui.set_log_levels(labels(&logs::LEVELS, 1));
+    ui.set_log_level_index(index_of(&logs::LEVELS, &s.log_level));
+    ui.set_log_to_disk(s.log_to_disk);
+    ui.set_log_path(logs::path().to_string_lossy().as_ref().into());
     show_warp_psiphon(ui, s);
     show_chain(ui, s);
     ui.set_proton_protocol_labels(ModelRc::new(VecModel::from(proton::PROTOCOLS.iter().map(|p| SharedString::from(p.1)).collect::<Vec<_>>())));
@@ -1126,6 +1166,8 @@ fn open_utls_family(ui: &AppWindow, i: usize) {
 }
 
 fn read_settings(ui: &AppWindow, s: &mut store::Settings) {
+    s.log_level = logs::LEVELS.get(ui.get_log_level_index() as usize).map_or("warn", |l| l.0).into();
+    s.log_to_disk = ui.get_log_to_disk();
     read_warp_psiphon(ui, s);
     read_proton(ui, s);
     read_chain(ui, s);
@@ -1997,6 +2039,45 @@ fn new_key() -> Result<String, String> {
 fn open_at(v: &str) -> (Option<i32>, Option<i32>) {
     let mut n = v.split(':').map(|n| n.trim().parse::<i32>().ok());
     (n.next().flatten(), n.next().flatten())
+}
+
+/// The Logs page (app.slint's page 4): its rows refreshed a few times a second, only while it shows,
+/// so a core at the trace level costs nothing off the page.
+fn logs_callbacks(ui: &AppWindow, logs: &logs::Shared) {
+    ui.on_logs_clear({
+        let (weak, logs) = (ui.as_weak(), logs.clone());
+        move || {
+            logs.lock().unwrap().clear();
+            show_logs(&weak.unwrap(), &logs);
+        }
+    });
+    let (weak, logs) = (ui.as_weak(), logs.clone());
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(400));
+        loop {
+            tick.tick().await;
+            let logs = logs.clone();
+            let shown = weak.upgrade_in_event_loop(move |ui| {
+                if ui.get_page() == 4 && logs.lock().unwrap().changed {
+                    show_logs(&ui, &logs);
+                }
+            });
+            if shown.is_err() {
+                break;
+            }
+        }
+    });
+}
+
+fn show_logs(ui: &AppWindow, logs: &logs::Shared) {
+    let mut logs = logs.lock().unwrap();
+    logs.changed = false;
+    let rows = logs.rows();
+    // the same model refilled: a new one would scroll the list back to the top
+    match ui.get_logs().as_any().downcast_ref::<VecModel<LogRow>>() {
+        Some(model) => model.set_vec(rows),
+        None => ui.set_logs(ModelRc::new(VecModel::from(rows))),
+    }
 }
 
 /// Home's quick settings: the chain's hop, its modes, and what it does.
