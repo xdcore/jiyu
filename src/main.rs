@@ -1,13 +1,16 @@
+mod argo;
 mod configs;
 mod core;
 mod profile;
 mod rules;
 mod store;
+mod tricks;
+mod utls;
 
 use crate::core::hcommon::Empty;
-use crate::core::hcore::CoreStates;
+use crate::core::hcore::{ConnectionInfo, CoreStates};
 use crate::core::{Core, ServiceClient};
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel, Weak};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::OnceCell;
@@ -43,10 +46,25 @@ const IPV6_MODES: [(&str, &str, &str); 3] = [
     ("prefer_ipv6", "On, IPv6 first", "IPv6 first, only through a proxy verified to carry it."),
 ];
 
+/// (core value, label)
+const INBOUND_MODES: [(&str, &str); 4] = [
+    ("proxy", "Proxy service only"),
+    ("system-proxy", "Set system proxy"),
+    ("vpn", "VPN"),
+    ("router", "Router (whole network)"),
+];
+const TUN_STACKS: [(&str, &str); 4] = [("sing15", "Sing 15"), ("mixed", "Mixed"), ("system", "System"), ("gvisor", "gVisor")];
+const MUX_PROTOCOLS: [&str; 3] = ["h2mux", "smux", "yamux"];
+/// Argo's networks, in the page's order
+const ARGO_NETWORKS: [&str; 3] = ["public", "bridge", "falcon"];
+/// The core's regions Jiyu offers: Argo's public servers are Iran's for ir, the global ones otherwise.
+const REGIONS: [(&str, &str); 2] = [("ir", "Iran"), ("other", "Elsewhere")];
+
 /// Why the last download of each rule-set failed, by URL, until the next download.
 type Failures = Arc<Mutex<HashMap<String, String>>>;
 
 type CoreCell = Arc<OnceCell<Result<Core, String>>>;
+type ArgoState = Arc<Mutex<argo::State>>;
 
 async fn core(cell: &CoreCell) -> Result<&Core, String> {
     cell.get_or_init(Core::start).await.as_ref().map_err(Clone::clone)
@@ -57,6 +75,29 @@ fn main() -> Result<(), slint::PlatformError> {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio runtime");
     let _rt = rt.enter();
     let ui = AppWindow::new()?;
+    // the desktop entry's name: the dock groups the window under its icon (Wayland app id, X11 class);
+    // it needs the platform AppWindow::new made, and is read when the window is shown
+    slint::set_xdg_app_id("jiyu")?;
+    // closing the window only hides it: the tray keeps the event loop, and the tunnel, running until Quit
+    let tray = std::rc::Rc::new(Tray::new()?);
+    tray.show()?;
+    ui.on_state_changed({
+        let tray = tray.clone();
+        move |state| tray.set_state(state)
+    });
+    tray.on_dashboard({
+        let weak = ui.as_weak();
+        move || {
+            let _ = weak.unwrap().show();
+        }
+    });
+    tray.on_toggle({
+        let weak = ui.as_weak();
+        move || weak.unwrap().invoke_toggle_connection()
+    });
+    tray.on_quit(|| {
+        let _ = slint::quit_event_loop();
+    });
 
     let settings = Arc::new(Mutex::new(store::load_settings()));
     let profiles = Arc::new(Mutex::new(store::load_profiles()));
@@ -65,9 +106,18 @@ fn main() -> Result<(), slint::PlatformError> {
     let watchers: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::default();
 
     let failures: Failures = Arc::default();
+    // Argo's public servers on its page: the list, and what is being done with it
+    let argo_state: ArgoState = Arc::default();
     // the rule the rule page shows, by its place in the list
     let current: Arc<Mutex<usize>> = Arc::default();
     show_settings(&ui, &settings.lock().unwrap());
+    // debug builds: JIYU_OPEN=page[:section] (as app.slint numbers them) opens there, to screenshot a
+    // page without clicking to it
+    if cfg!(debug_assertions) {
+        let (page, section) = open_at(&std::env::var("JIYU_OPEN").unwrap_or_default());
+        page.map(|p| ui.set_page(p));
+        section.map(|s| ui.set_section(s));
+    }
     ui.set_route_labels(ModelRc::new(VecModel::from(profile::ROUTES.iter().map(|r| SharedString::from(r.1)).collect::<Vec<_>>())));
     show_profiles(&ui, &profiles.lock().unwrap());
 
@@ -144,14 +194,26 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     rule_callbacks(&ui, &settings, &current, &failures);
+    argo_callbacks(&ui, &settings, &argo_state, &core_cell);
 
     ui.on_settings_changed({
-        let (weak, settings) = (ui.as_weak(), settings.clone());
+        let (weak, settings, cell, argo_state) = (ui.as_weak(), settings.clone(), core_cell.clone(), argo_state.clone());
         move || {
             let ui = weak.unwrap();
             let mut s = settings.lock().unwrap();
+            let was_region = s.region.clone();
             let was_on_login = s.start_on_login;
+            let was_kill_switch = s.inbound.kill_switch;
             read_settings(&ui, &mut s);
+            // turned off, the block it holds is lifted at once
+            if was_kill_switch && !s.inbound.kill_switch {
+                let (cell, s) = (cell.clone(), s.clone());
+                tokio::spawn(async move {
+                    if let Ok(core) = core(&cell).await {
+                        core.apply_kill_switch(&s).await;
+                    }
+                });
+            }
             let mut err = store::save_settings(&s).err().map(|e| format!("Could not save settings: {e}"));
             if s.start_on_login != was_on_login {
                 if let Err(e) = store::set_start_on_login(s.start_on_login) {
@@ -161,14 +223,86 @@ fn main() -> Result<(), slint::PlatformError> {
             if let Some(e) = err {
                 ui.set_message(e.into());
             }
+            // each region has its Argo servers
+            let region_changed = s.region != was_region;
+            drop(s);
+            if region_changed {
+                {
+                    // a test under way is of the old region's servers: it ends
+                    let mut st = argo_state.lock().unwrap();
+                    let run = st.run + 1;
+                    *st = argo::State { run, ..Default::default() };
+                }
+                argo_load(&weak, &settings, &argo_state, &cell, false);
+            }
         }
+    });
+
+    ui.on_generate_secret({
+        let weak = ui.as_weak();
+        move || {
+            let ui = weak.unwrap();
+            ui.set_inbound_secret(store::new_secret().into());
+            ui.invoke_settings_changed();
+        }
+    });
+
+    ui.on_trick_ok(|text, kind| tricks::check(&text, &kind).is_some());
+
+    ui.on_tricks_preset({
+        let (weak, settings) = (ui.as_weak(), settings.clone());
+        move |i| {
+            let ui = weak.unwrap();
+            let mut s = settings.lock().unwrap();
+            // what is typed first, so it is not lost
+            read_settings(&ui, &mut s);
+            tricks::preset(&mut s.tls_tricks, i.max(0) as usize);
+            if let Err(e) = store::save_settings(&s) {
+                ui.set_message(format!("Could not save settings: {e}").into());
+            }
+            show_settings(&ui, &s);
+        }
+    });
+
+    ui.on_utls_select({
+        let (weak, settings) = (ui.as_weak(), settings.clone());
+        move |value| {
+            let ui = weak.unwrap();
+            let mut s = settings.lock().unwrap();
+            s.tls_fingerprint = value.to_string();
+            if let Err(e) = store::save_settings(&s) {
+                ui.set_message(format!("Could not save settings: {e}").into());
+            }
+            show_utls(&ui, &s.tls_fingerprint);
+        }
+    });
+
+    ui.on_utls_open_family({
+        let weak = ui.as_weak();
+        move |i| open_utls_family(&weak.unwrap(), i.max(0) as usize)
     });
 
     ui.on_select_profile({
         let (weak, profiles) = (ui.as_weak(), profiles.clone());
         move |i| {
             let mut p = profiles.lock().unwrap();
-            p.selected = i.max(0) as usize;
+            // the list is the built-in profiles while that tab is open
+            if p.builtin.is_empty() {
+                p.selected = i.max(0) as usize;
+            } else if let Some(b) = argo::BUILTINS.get(i.max(0) as usize) {
+                p.builtin = b.0.into();
+            }
+            let _ = store::save_profiles(&p);
+            show_profiles(&weak.unwrap(), &p);
+        }
+    });
+
+    // the profile tabs: the user's own, or the built-in ones, whose first then connects
+    ui.on_profile_tab({
+        let (weak, profiles) = (ui.as_weak(), profiles.clone());
+        move |builtin| {
+            let mut p = profiles.lock().unwrap();
+            p.builtin = if builtin { argo::BUILTINS[0].0.into() } else { String::new() };
             let _ = store::save_profiles(&p);
             show_profiles(&weak.unwrap(), &p);
         }
@@ -210,6 +344,8 @@ fn main() -> Result<(), slint::PlatformError> {
                                 p.selected = p.items.len() - 1;
                             }
                         }
+                        // the profile added or edited is the one that connects
+                        p.builtin.clear();
                         if let Err(e) = store::save_profiles(&p) {
                             return ui.set_add_error(format!("Could not save: {e}").into());
                         }
@@ -227,6 +363,10 @@ fn main() -> Result<(), slint::PlatformError> {
         move || {
             let ui = weak.unwrap();
             let p = profiles.lock().unwrap();
+            // a built-in profile is edited on its settings page
+            if !p.builtin.is_empty() {
+                return;
+            }
             let Some(item) = p.items.get(p.selected) else { return };
             ui.set_editing(p.selected as i32);
             ui.set_dialog_name(item.name.as_str().into());
@@ -245,7 +385,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let (i, item) = {
                 let p = profiles.lock().unwrap();
                 match p.items.get(p.selected) {
-                    Some(item) if !item.url.is_empty() => (p.selected, item.clone()),
+                    Some(item) if !item.url.is_empty() && p.builtin.is_empty() => (p.selected, item.clone()),
                     _ => return,
                 }
             };
@@ -285,7 +425,8 @@ fn main() -> Result<(), slint::PlatformError> {
             let ui = weak.unwrap();
             let mut p = profiles.lock().unwrap();
             let i = p.selected;
-            if i < p.items.len() {
+            // the built-in profiles are locked: shown, the user's own is not the one deleted
+            if i < p.items.len() && p.builtin.is_empty() {
                 p.items.remove(i);
                 p.selected = p.selected.min(p.items.len().saturating_sub(1));
                 let _ = store::save_profiles(&p);
@@ -374,9 +515,17 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
+    ui.on_traffic_sort_changed({
+        let weak = ui.as_weak();
+        move || {
+            let ui = weak.unwrap();
+            show_traffic(&ui, ui.get_traffic().iter().collect());
+        }
+    });
+
     ui.on_toggle_connection({
-        let (weak, profiles, settings, cell, watchers) =
-            (ui.as_weak(), profiles.clone(), settings.clone(), core_cell.clone(), watchers.clone());
+        let (weak, profiles, settings, cell, watchers, argo_state) =
+            (ui.as_weak(), profiles.clone(), settings.clone(), core_cell.clone(), watchers.clone(), argo_state.clone());
         move || {
             let ui = weak.unwrap();
             let state = ui.get_state();
@@ -396,22 +545,28 @@ fn main() -> Result<(), slint::PlatformError> {
             if state != "off" {
                 return;
             }
-            let profile = {
-                let p = profiles.lock().unwrap();
-                p.items.get(p.selected).cloned()
+            // the name, the config and the settings it connects with
+            let target = {
+                let (p, settings) = (profiles.lock().unwrap(), settings.lock().unwrap().clone());
+                if p.builtin.is_empty() {
+                    // only the picked config runs, with what it goes through, as v2rayNG connects
+                    p.items.get(p.selected).map(|x| (x.name.clone(), picked_content(x), settings))
+                } else {
+                    argo::connection(&p.builtin, settings, &argo_state.lock().unwrap().tests)
+                }
             };
-            let Some(profile) = profile else {
+            let Some((name, content, settings)) = target else {
                 return ui.set_message("Add a profile first.".into());
             };
-            let settings = settings.lock().unwrap().clone();
             set_state(&ui, "connecting", "Connecting…");
             let (weak, cell, watchers) = (weak.clone(), cell.clone(), watchers.clone());
             tokio::spawn(async move {
                 let result = match core(&cell).await {
                     Ok(core) => {
-                        // only the picked config runs, with what it goes through, as v2rayNG connects
-                        let content = picked_content(&profile);
-                        let r = core.connect(&profile.name, &content, &settings).await;
+                        let waiting = || {
+                            let _ = weak.upgrade_in_event_loop(|ui| ui.set_status_text("Installing the VPN service: enter your password".into()));
+                        };
+                        let r = core.connect(&name, &content, &settings, waiting).await;
                         if r.is_err() {
                             // a half-made start must not stay up in the service
                             core.disconnect().await;
@@ -449,6 +604,14 @@ fn main() -> Result<(), slint::PlatformError> {
 fn set_state(ui: &AppWindow, state: &str, text: &str) {
     ui.set_state(state.into());
     ui.set_status_text(text.into());
+    if state == "off" {
+        ui.set_traffic(ModelRc::default());
+        // the next connection does not open with this one's numbers
+        ui.set_up("0 B/s".into());
+        ui.set_down("0 B/s".into());
+        ui.set_up_total("0 B".into());
+        ui.set_down_total("0 B".into());
+    }
 }
 
 fn set_message(weak: &Weak<AppWindow>, message: String) {
@@ -481,6 +644,21 @@ fn watch(client: ServiceClient, weak: Weak<AppWindow>) -> Vec<JoinHandle<()>> {
             });
         })
     };
+    let connections = {
+        let (mut client, weak) = (client.clone(), weak.clone());
+        tokio::spawn(async move {
+            let res = match client.connections_info(Empty {}).await {
+                Ok(res) => res,
+                // an older core has no ConnectionsInfo: said, not an empty page
+                Err(e) => return set_message(&weak, format!("Traffic: {}", e.message())),
+            };
+            let mut stream = res.into_inner();
+            while let Ok(Some(list)) = stream.message().await {
+                let rows: Vec<TrafficRow> = list.items.into_iter().map(traffic_row).collect();
+                let _ = weak.upgrade_in_event_loop(move |ui| show_traffic(&ui, rows));
+            }
+        })
+    };
     let traffic = {
         let mut client = client;
         tokio::spawn(async move {
@@ -488,26 +666,81 @@ fn watch(client: ServiceClient, weak: Weak<AppWindow>) -> Vec<JoinHandle<()>> {
             let mut stream = res.into_inner();
             while let Ok(Some(info)) = stream.message().await {
                 let (up, down) = (speed(info.uplink), speed(info.downlink));
+                let (up_total, down_total) = (size(info.uplink_total), size(info.downlink_total));
                 let _ = weak.upgrade_in_event_loop(move |ui| {
                     ui.set_up(up.into());
                     ui.set_down(down.into());
+                    ui.set_up_total(up_total.into());
+                    ui.set_down_total(down_total.into());
                 });
             }
         })
     };
-    vec![status, traffic]
+    vec![status, connections, traffic]
+}
+
+fn traffic_row(c: ConnectionInfo) -> TrafficRow {
+    TrafficRow {
+        process: if c.process.is_empty() { "—".into() } else { c.process.into() },
+        host: c.host.into(),
+        kind: c.kind.into(),
+        up: speed(c.upload_speed).into(),
+        down: speed(c.download_speed).into(),
+        up_total: size(c.upload).into(),
+        down_total: size(c.download).into(),
+        speed: (c.upload_speed + c.download_speed) as f32,
+        total: (c.upload + c.download) as f32,
+    }
+}
+
+/// Shows the Traffic page's rows as its chips sort them; ties by host, so rows do not jump each second.
+fn show_traffic(ui: &AppWindow, mut rows: Vec<TrafficRow>) {
+    let desc = ui.get_traffic_desc();
+    let sort = ui.get_traffic_sort();
+    rows.sort_by(|a, b| {
+        let order = match sort {
+            0 => a.speed.total_cmp(&b.speed),
+            1 => a.total.total_cmp(&b.total),
+            2 => a.process.cmp(&b.process),
+            3 => a.host.cmp(&b.host),
+            _ => a.kind.cmp(&b.kind),
+        };
+        let order = if desc { order.reverse() } else { order };
+        order.then_with(|| a.host.cmp(&b.host)).then_with(|| a.process.cmp(&b.process))
+    });
+    // the same model refilled: a new one each second would scroll the list back to the top
+    match ui.get_traffic().as_any().downcast_ref::<VecModel<TrafficRow>>() {
+        Some(model) => model.set_vec(rows),
+        None => ui.set_traffic(ModelRc::new(VecModel::from(rows))),
+    }
 }
 
 fn speed(bytes: i64) -> String {
+    format!("{}/s", size(bytes))
+}
+
+fn size(bytes: i64) -> String {
     let b = bytes.max(0) as f64;
     match b {
-        b if b >= 1e6 => format!("{:.1} MB/s", b / 1e6),
-        b if b >= 1e3 => format!("{:.0} KB/s", b / 1e3),
-        b => format!("{b:.0} B/s"),
+        b if b >= 1e9 => format!("{:.2} GB", b / 1e9),
+        b if b >= 1e6 => format!("{:.1} MB", b / 1e6),
+        b if b >= 1e3 => format!("{:.0} KB", b / 1e3),
+        b => format!("{b:.0} B"),
     }
 }
 
 fn show_profiles(ui: &AppWindow, p: &store::Profiles) {
+    let builtin = argo::BUILTINS.iter().position(|b| b.0 == p.builtin);
+    ui.set_profile_builtin(builtin.is_some());
+    if let Some(i) = builtin {
+        let names: Vec<SharedString> = argo::BUILTINS.iter().map(|b| b.1.into()).collect();
+        ui.set_profiles(ModelRc::new(VecModel::from(names)));
+        ui.set_profile_index(i as i32);
+        ui.set_profile_remote(false);
+        ui.set_profile_usage("".into());
+        // one config the core builds: nothing to pick
+        return show_configs(ui, None);
+    }
     ui.set_profile_remote(p.items.get(p.selected).is_some_and(|x| !x.url.is_empty()));
     let names: Vec<SharedString> = p.items.iter().map(|x| x.name.as_str().into()).collect();
     ui.set_profiles(ModelRc::new(VecModel::from(names)));
@@ -614,6 +847,13 @@ fn index_of(items: &[(&str, &str, &str)], value: &str) -> i32 {
 }
 
 fn show_settings(ui: &AppWindow, s: &store::Settings) {
+    ui.set_argo_network(ARGO_NETWORKS.iter().position(|&n| n == s.argo.network).unwrap_or(0) as i32);
+    ui.set_argo_protocol(if s.argo.protocol == "B" { 1 } else { 0 });
+    ui.set_argo_bridge(s.argo.bridge.as_str().into());
+    ui.set_argo_domain(s.argo.domain.as_str().into());
+    ui.set_argo_route(profile::ROUTES.iter().position(|r| r.0 == s.argo.fetch_route).unwrap_or(0) as i32);
+    ui.set_region_labels(ModelRc::new(VecModel::from(REGIONS.iter().map(|r| SharedString::from(r.1)).collect::<Vec<_>>())));
+    ui.set_argo_region(REGIONS.iter().position(|r| r.0 == s.region).unwrap_or(0) as i32);
     ui.set_dark(s.dark);
     ui.set_start_on_login(s.start_on_login);
     ui.set_url_test(s.url_test.as_str().into());
@@ -644,9 +884,87 @@ fn show_settings(ui: &AppWindow, s: &store::Settings) {
     ui.set_noise_count(s.noise_count.as_str().into());
     ui.set_noise_size(s.noise_size.as_str().into());
     ui.set_noise_delay(s.noise_delay.as_str().into());
+
+    let i = &s.inbound;
+    ui.set_inbound_modes(labels(&INBOUND_MODES));
+    ui.set_inbound_mode_index(INBOUND_MODES.iter().position(|m| m.0 == i.mode).unwrap_or(2) as i32);
+    ui.set_inbound_strict(i.strict_route);
+    ui.set_inbound_terminate(i.terminate_tcp);
+    ui.set_inbound_kill(i.kill_switch);
+    ui.set_inbound_stacks(labels(&TUN_STACKS));
+    ui.set_inbound_stack_index(TUN_STACKS.iter().position(|m| m.0 == i.tun_stack).unwrap_or(0) as i32);
+    ui.set_inbound_mtu(if i.wireguard_mtu == 0 { "".into() } else { i.wireguard_mtu.to_string().into() });
+    ui.set_inbound_mixed_port(i.mixed_port.to_string().into());
+    ui.set_inbound_mixed_on(i.mixed_on);
+    ui.set_inbound_local_in_vpn(i.local_proxy_in_vpn);
+    ui.set_inbound_local_auth(i.local_proxy_auth);
+    ui.set_inbound_secret(i.secret.as_str().into());
+    ui.set_inbound_lan(i.lan_sharing);
+    ui.set_inbound_lan_port(i.lan_port.to_string().into());
+    ui.set_inbound_tproxy_port(i.tproxy_port.to_string().into());
+    ui.set_inbound_tproxy_on(i.tproxy_on);
+    ui.set_inbound_redirect_port(i.redirect_port.to_string().into());
+    ui.set_inbound_redirect_on(i.redirect_on);
+    ui.set_inbound_direct_port(i.direct_port.to_string().into());
+    ui.set_inbound_direct_on(i.direct_on);
+    ui.set_inbound_mux(i.mux);
+    let protocols: Vec<SharedString> = MUX_PROTOCOLS.iter().map(|&p| p.into()).collect();
+    ui.set_inbound_mux_protocols(ModelRc::new(VecModel::from(protocols)));
+    ui.set_inbound_mux_protocol_index(MUX_PROTOCOLS.iter().position(|&p| p == i.mux_protocol).unwrap_or(0) as i32);
+    ui.set_inbound_mux_streams(i.mux_streams.to_string().into());
+    ui.set_inbound_mux_padding(i.mux_padding);
+
+    let t = &s.tls_tricks;
+    let presets: Vec<SharedString> = tricks::PRESETS.iter().map(|&p| p.into()).collect();
+    ui.set_tricks_presets(ModelRc::new(VecModel::from(presets)));
+    ui.set_trick_hello(t.hello);
+    ui.set_trick_method_index((t.method == "sni") as i32);
+    ui.set_trick_size(t.size.as_str().into());
+    ui.set_trick_sleep(t.sleep.as_str().into());
+    ui.set_trick_max_split(t.max_split.as_str().into());
+    ui.set_trick_segments(t.segments);
+    ui.set_trick_segment_packets(t.segment_packets.as_str().into());
+    ui.set_trick_segment_size(t.segment_size.as_str().into());
+    ui.set_trick_segment_sleep(t.segment_sleep.as_str().into());
+    ui.set_trick_segment_max_split(t.segment_max_split.as_str().into());
+    ui.set_trick_oob(t.oob);
+    ui.set_trick_oob_bytes(t.oob_bytes.as_str().into());
+
+    let names: Vec<SharedString> = utls::FAMILIES.iter().map(|f| f.0.into()).collect();
+    ui.set_utls_families(ModelRc::new(VecModel::from(names)));
+    show_utls(ui, &s.tls_fingerprint);
+    open_utls_family(ui, utls::family_of(&s.tls_fingerprint));
+}
+
+/// The family that lists a fingerprint, -1 for Auto or one that is not listed.
+fn used_family(value: &str) -> i32 {
+    let f = utls::family_of(value);
+    if utls::FAMILIES[f].1.iter().any(|(v, _)| *v == value) { f as i32 } else { -1 }
+}
+
+/// The uTLS page's fingerprint in use: the settings list's line, the selection and the family's dot.
+fn show_utls(ui: &AppWindow, value: &str) {
+    ui.set_utls_current(format!("Every TLS handshake looks like: {}", utls::label_of(value)).into());
+    ui.set_utls_value(value.into());
+    ui.set_utls_used_family(used_family(value));
+}
+
+/// Opens a browser family's list on the uTLS page.
+fn open_utls_family(ui: &AppWindow, i: usize) {
+    let (name, list) = utls::FAMILIES[i.min(utls::FAMILIES.len() - 1)];
+    let rows: Vec<UtlsChoice> = list.iter().map(|&(value, label)| UtlsChoice { value: value.into(), label: label.into() }).collect();
+    ui.set_utls_family(i.min(utls::FAMILIES.len() - 1) as i32);
+    ui.set_utls_family_title(format!("{} FINGERPRINTS", name.to_uppercase()).into());
+    ui.set_utls_choices(ModelRc::new(VecModel::from(rows)));
 }
 
 fn read_settings(ui: &AppWindow, s: &mut store::Settings) {
+    s.argo.network = ARGO_NETWORKS.get(ui.get_argo_network() as usize).unwrap_or(&"public").to_string();
+    s.argo.protocol = if ui.get_argo_protocol() == 1 { "B" } else { "A" }.into();
+    s.argo.bridge = ui.get_argo_bridge().to_string();
+    s.argo.domain = ui.get_argo_domain().trim().to_string();
+    s.argo.fetch_route = profile::ROUTES.get(ui.get_argo_route() as usize).map_or("", |r| r.0).into();
+    s.region = REGIONS.get(ui.get_argo_region() as usize).map_or("ir", |r| r.0).into();
     let lines = |t: SharedString| t.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect::<Vec<_>>();
     s.mhr.deployment_ids = lines(ui.get_mhr_ids());
     s.mhr.auth_key = ui.get_mhr_key().trim().to_string();
@@ -669,6 +987,275 @@ fn read_settings(ui: &AppWindow, s: &mut store::Settings) {
     s.noise_count = ui.get_noise_count().trim().to_string();
     s.noise_size = ui.get_noise_size().trim().to_string();
     s.noise_delay = ui.get_noise_delay().trim().to_string();
+
+    // what the page's notes call invalid is not taken: the old value stays
+    let i = &mut s.inbound;
+    if let Some(m) = INBOUND_MODES.get(ui.get_inbound_mode_index() as usize) {
+        i.mode = m.0.into();
+    }
+    i.strict_route = ui.get_inbound_strict();
+    i.terminate_tcp = ui.get_inbound_terminate();
+    i.kill_switch = ui.get_inbound_kill();
+    if let Some(t) = TUN_STACKS.get(ui.get_inbound_stack_index() as usize) {
+        i.tun_stack = t.0.into();
+    }
+    let mtu = ui.get_inbound_mtu();
+    match mtu.trim().parse::<u32>() {
+        _ if mtu.trim().is_empty() => i.wireguard_mtu = 0,
+        Ok(m) if (1000..=1500).contains(&m) => i.wireguard_mtu = m,
+        _ => {}
+    }
+    let port = |t: SharedString, old: u16| t.trim().parse::<u16>().ok().filter(|&p| p != 0).unwrap_or(old);
+    let (mixed, lan) = (port(ui.get_inbound_mixed_port(), i.mixed_port), port(ui.get_inbound_lan_port(), i.lan_port));
+    if mixed != lan {
+        (i.mixed_port, i.lan_port) = (mixed, lan);
+    }
+    i.mixed_on = ui.get_inbound_mixed_on();
+    i.local_proxy_in_vpn = ui.get_inbound_local_in_vpn();
+    i.local_proxy_auth = ui.get_inbound_local_auth();
+    let secret = ui.get_inbound_secret();
+    if secret.trim().is_empty() || secret.trim().chars().count() >= 4 {
+        i.secret = secret.trim().to_string();
+    }
+    i.lan_sharing = ui.get_inbound_lan();
+    i.tproxy_port = port(ui.get_inbound_tproxy_port(), i.tproxy_port);
+    i.tproxy_on = ui.get_inbound_tproxy_on();
+    i.redirect_port = port(ui.get_inbound_redirect_port(), i.redirect_port);
+    i.redirect_on = ui.get_inbound_redirect_on();
+    i.direct_port = port(ui.get_inbound_direct_port(), i.direct_port);
+    i.direct_on = ui.get_inbound_direct_on();
+    i.mux = ui.get_inbound_mux();
+    if let Some(&p) = MUX_PROTOCOLS.get(ui.get_inbound_mux_protocol_index() as usize) {
+        i.mux_protocol = p.into();
+    }
+    i.mux_streams = ui.get_inbound_mux_streams().trim().parse::<u32>().ok().filter(|&n| n > 0).unwrap_or(i.mux_streams);
+    i.mux_padding = ui.get_inbound_mux_padding();
+
+    // an invalid field keeps its old value; the SNI cut sets its own sleep, which the page then shows
+    let t = &mut s.tls_tricks;
+    t.hello = ui.get_trick_hello();
+    let sleep = t.sleep.clone();
+    tricks::set_method(t, if ui.get_trick_method_index() == 1 { "sni" } else { "" });
+    if t.sleep != sleep {
+        ui.set_trick_sleep(t.sleep.as_str().into());
+    } else {
+        tricks::take(&mut t.sleep, &ui.get_trick_sleep(), "range");
+    }
+    tricks::take(&mut t.size, &ui.get_trick_size(), "range");
+    tricks::take(&mut t.max_split, &ui.get_trick_max_split(), "split");
+    t.segments = ui.get_trick_segments();
+    tricks::take(&mut t.segment_packets, &ui.get_trick_segment_packets(), "packets");
+    tricks::take(&mut t.segment_size, &ui.get_trick_segment_size(), "range");
+    tricks::take(&mut t.segment_sleep, &ui.get_trick_segment_sleep(), "range");
+    tricks::take(&mut t.segment_max_split, &ui.get_trick_segment_max_split(), "split");
+    t.oob = ui.get_trick_oob();
+    tricks::take(&mut t.oob_bytes, &ui.get_trick_oob_bytes(), "oob");
+}
+
+/// The Argo page's servers: got, tested and picked through the core (argo.rs).
+fn argo_callbacks(ui: &AppWindow, settings: &Arc<Mutex<store::Settings>>, state: &ArgoState, cell: &CoreCell) {
+    let all = || (ui.as_weak(), settings.clone(), state.clone(), cell.clone());
+    ui.on_argo_open({
+        let (weak, settings, state, cell) = all();
+        move || {
+            // the list there is, or a new one when there is none
+            let idle = { let s = state.lock().unwrap(); s.servers.is_empty() && !s.busy() };
+            if idle {
+                argo_load(&weak, &settings, &state, &cell, false);
+            }
+        }
+    });
+    ui.on_argo_get_list({
+        let (weak, settings, state, cell) = all();
+        move || {
+            if !state.lock().unwrap().busy() {
+                argo_load(&weak, &settings, &state, &cell, true);
+            }
+        }
+    });
+    ui.on_argo_test_all({
+        let (weak, settings, state, cell) = all();
+        move || argo_test(&weak, &settings, &state, &cell, None)
+    });
+    ui.on_argo_test({
+        let (weak, settings, state, cell) = all();
+        move |name| argo_test(&weak, &settings, &state, &cell, Some(vec![name.to_string()]))
+    });
+    ui.on_argo_stop({
+        let (weak, settings, state, _) = all();
+        move || {
+            state.lock().unwrap().stop();
+            refresh_argo(&weak.unwrap(), &state, &settings);
+        }
+    });
+    ui.on_argo_pick({
+        let (weak, settings, state, _) = all();
+        move |name| {
+            let ui = weak.unwrap();
+            {
+                let mut s = settings.lock().unwrap();
+                s.argo.server = name.to_string();
+                if let Err(e) = store::save_settings(&s) {
+                    ui.set_message(format!("Could not save settings: {e}").into());
+                }
+            }
+            refresh_argo(&ui, &state, &settings);
+        }
+    });
+    ui.on_argo_filter({
+        let (weak, settings, state, _) = all();
+        move || refresh_argo(&weak.unwrap(), &state, &settings)
+    });
+    ui.on_open_url(|url| open_url(&url));
+}
+
+/// Shows the Argo page's servers as they are now.
+fn refresh_argo(ui: &AppWindow, state: &ArgoState, settings: &Arc<Mutex<store::Settings>>) {
+    let picked = settings.lock().unwrap().argo.server.clone();
+    let st = state.lock().unwrap();
+    let rows: Vec<ArgoServerRow> = st
+        .rows(&ui.get_argo_query(), ui.get_argo_hide_failed(), &picked)
+        .into_iter()
+        .map(|name| {
+            let state = match st.tests.get(&name) {
+                _ if st.testing.contains(&name) => "testing",
+                Some(&ms) if ms >= 0 => "ok",
+                Some(_) => "fail",
+                None => "",
+            };
+            ArgoServerRow { name: name.into(), state: state.into() }
+        })
+        .collect();
+    ui.set_argo_servers(ModelRc::new(VecModel::from(rows)));
+    ui.set_argo_picked(picked.as_str().into());
+    // a server no longer in the list connects as Auto, as the core does
+    ui.set_argo_auto(picked.is_empty() || !st.servers.contains(&picked));
+    ui.set_argo_list_status(
+        match st.got_at {
+            _ if st.loading => "Getting the list…".to_string(),
+            Some(t) => argo::got_text(t, std::time::SystemTime::now()),
+            None => "Jiyu gets it at the first connect. If that does not work, get it here.".to_string(),
+        }
+        .into(),
+    );
+    ui.set_argo_error(st.error.as_str().into());
+    ui.set_argo_busy(st.busy());
+    ui.set_argo_testing(!st.testing.is_empty());
+    let done = st.total - st.testing.len().min(st.total);
+    ui.set_argo_progress(if st.testing.is_empty() { "".into() } else { format!("{done}/{}", st.total).into() });
+    ui.set_argo_total(st.servers.len() as i32);
+}
+
+fn refresh_argo_later(weak: &Weak<AppWindow>, state: &ArgoState, settings: &Arc<Mutex<store::Settings>>) {
+    let (state, settings) = (state.clone(), settings.clone());
+    let _ = weak.upgrade_in_event_loop(move |ui| refresh_argo(&ui, &state, &settings));
+}
+
+/// Lists the servers of the list file for the region; with download, or with no file, gets the list
+/// from Argo first.
+fn argo_load(weak: &Weak<AppWindow>, settings: &Arc<Mutex<store::Settings>>, state: &ArgoState, cell: &CoreCell, download: bool) {
+    {
+        let mut s = state.lock().unwrap();
+        s.loading = true;
+        s.error.clear();
+    }
+    refresh_argo_later(weak, state, settings);
+    let now = settings.lock().unwrap().clone();
+    let (weak, settings, state, cell) = (weak.clone(), settings.clone(), state.clone(), cell.clone());
+    tokio::spawn(async move {
+        let result = async {
+            let core = core(&cell).await?;
+            if download || !argo::list_file().exists() {
+                argo::get_list(core, &now).await?;
+            }
+            argo::read_list(core, &now.region).await
+        }
+        .await;
+        {
+            let mut s = state.lock().unwrap();
+            s.loading = false;
+            match result {
+                Ok(Some((servers, got_at))) => (s.servers, s.got_at) = (servers, Some(got_at)),
+                Ok(None) => {}
+                Err(e) => s.error = e,
+            }
+        }
+        refresh_argo_later(&weak, &state, &settings);
+    });
+}
+
+/// Tests only those servers, or all of them anew: each signs in and sends requests through a tunnel of
+/// its own in the core; results show as they come, six at a time.
+fn argo_test(weak: &Weak<AppWindow>, settings: &Arc<Mutex<store::Settings>>, state: &ArgoState, cell: &CoreCell, only: Option<Vec<String>>) {
+    let (run, servers) = {
+        let mut s = state.lock().unwrap();
+        if s.busy() || s.servers.is_empty() {
+            return;
+        }
+        s.start_test(only)
+    };
+    refresh_argo_later(weak, state, settings);
+    let now = settings.lock().unwrap().clone();
+    let queue = Arc::new(Mutex::new(std::collections::VecDeque::from(servers)));
+    let (weak, settings, state, cell) = (weak.clone(), settings.clone(), state.clone(), cell.clone());
+    tokio::spawn(async move {
+        let prepared = async {
+            let core = core(&cell).await?;
+            // the test runs with the settings this core was given last: the protocol, the fetch route
+            core.apply(&now).await?;
+            std::fs::read_to_string(argo::list_file()).map_err(|e| format!("Argo's server list: {e}"))
+        }
+        .await;
+        let config = match prepared {
+            Ok(config) => Arc::new(config),
+            Err(e) => {
+                let mut s = state.lock().unwrap();
+                if s.run == run {
+                    s.stop();
+                    s.error = e;
+                }
+                drop(s);
+                return refresh_argo_later(&weak, &state, &settings);
+            }
+        };
+        // with more at once a filtered network fails servers that work
+        let workers: Vec<_> = (0..6)
+            .map(|_| {
+                let (weak, settings, state, cell, queue, config, region) =
+                    (weak.clone(), settings.clone(), state.clone(), cell.clone(), queue.clone(), config.clone(), now.region.clone());
+                tokio::spawn(async move {
+                    let Ok(core) = core(&cell).await else { return };
+                    loop {
+                        if state.lock().unwrap().run != run {
+                            return;
+                        }
+                        let Some(server) = queue.lock().unwrap().pop_front() else { return };
+                        let (results, error) = match core.argo_servers(&config, &region, vec![server.clone()]).await {
+                            Ok(r) => r,
+                            Err(e) => (vec![(server.clone(), -1)], e),
+                        };
+                        state.lock().unwrap().result(run, &server, &results, &error);
+                        refresh_argo_later(&weak, &state, &settings);
+                    }
+                })
+            })
+            .collect();
+        for w in workers {
+            let _ = w.await;
+        }
+    });
+}
+
+/// Opens a page in the user's browser: the app's own links only.
+// shortcut: xdg-open, Linux only; Windows needs its start command when Jiyu builds there
+fn open_url(url: &str) {
+    if !url.starts_with("https://") {
+        return;
+    }
+    if let Ok(mut child) = std::process::Command::new("xdg-open").arg(url).spawn() {
+        // waited for, so it does not linger as a zombie
+        std::thread::spawn(move || child.wait());
+    }
 }
 
 fn rule_set_urls(rules: &[rules::Rule], i: usize) -> Vec<String> {
@@ -905,4 +1492,31 @@ fn new_key() -> Result<String, String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|e| e.to_string())?;
     Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
+}
+
+fn open_at(v: &str) -> (Option<i32>, Option<i32>) {
+    let mut n = v.split(':').map(|n| n.trim().parse::<i32>().ok());
+    (n.next().flatten(), n.next().flatten())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_at_page_and_section() {
+        assert_eq!(open_at("1:8"), (Some(1), Some(8)));
+        assert_eq!(open_at("3"), (Some(3), None));
+        assert_eq!(open_at(""), (None, None));
+        assert_eq!(open_at("x:2"), (None, Some(2)));
+    }
+
+    #[test]
+    fn used_family_of_a_fingerprint() {
+        assert_eq!(used_family(""), -1);
+        assert_eq!(used_family("hellochrome_999"), -1);
+        assert_eq!(used_family("hellochrome_120"), 0);
+        assert_eq!(used_family("hellofirefox_120"), 1);
+        assert_eq!(used_family("hellogolang"), 8);
+    }
 }

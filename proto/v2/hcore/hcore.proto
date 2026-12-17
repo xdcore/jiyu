@@ -168,6 +168,21 @@ message OutboundGroup {
   repeated OutboundInfo items = 6;
   bool keep_top_picking = 7; // keep top still goes through the proxies: which of them stay in use is not settled
 }
+// A connection of the running tunnel (rpc ConnectionsInfo).
+message ConnectionInfo {
+  string process = 1; // its program's file name (Android: package), empty when not found
+  string host = 2; // the domain it asked for, else its address
+  string kind = 3; // direct, proxy or block
+  int64 upload = 4; // bytes so far
+  int64 download = 5;
+  int64 upload_speed = 6; // bytes a second, over the last second
+  int64 download_speed = 7;
+}
+
+message ConnectionList {
+  repeated ConnectionInfo items = 1;
+}
+
 message OutboundGroupList{
   repeated OutboundGroup items = 1;
   optional OutboundInfo chain_hop = 2; // main list only: the extra security / unblocker hop the traffic goes through now

@@ -88,6 +88,8 @@ service Core {
   // Argo's public servers: their names, or a test of some as ProtonTest does it (a sign-in and requests
   // through a tunnel of its own to each).
   rpc ArgoServers (ArgoServersRequest) returns (ProtonTestResponse);
+  // The running tunnel's connections each second, and the ones its rules blocked.
+  rpc ConnectionsInfo (hcommon.Empty) returns (stream ConnectionList);
 }
 
 

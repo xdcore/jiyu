@@ -1,0 +1,275 @@
+//! The built-in profiles, Argo the only one so far: locked profiles the core builds from the settings
+//! (the current app's BuiltinProfile), and Argo's public servers, got and tested through the core
+//! (its argo_servers_notifier.dart).
+
+use crate::core::Core;
+use crate::store::{self, Settings};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::time::SystemTime;
+
+/// The built-in profiles: the core's key (config BuiltinProfile) and the name the list shows.
+pub const BUILTINS: [(&str, &str); 1] = [("argo", "Argo")];
+
+/// A built-in profile's config: one proxy that goes nowhere, so it reads as a single config, and should
+/// the core ever run it in place of what the settings build, nothing leaves unprotected.
+pub fn placeholder(name: &str) -> String {
+    serde_json::json!({ "outbounds": [{ "type": "socks", "tag": name, "server": "127.0.0.1", "server_port": 9 }] }).to_string()
+}
+
+/// What a connect of the built-in profile key runs: its name, its placeholder, and the settings with
+/// what the core builds it from.
+pub fn connection(key: &str, mut settings: Settings, tests: &Tests) -> Option<(String, String, Settings)> {
+    let (key, name) = BUILTINS.iter().find(|b| b.0 == key)?;
+    settings.builtin_profile = key.to_string();
+    if *key == "argo" {
+        // the list the app got goes to the core that connects (the VPN service keeps its own); none, it
+        // gets one itself
+        settings.argo_list = std::fs::read_to_string(list_file()).unwrap_or_default();
+        settings.argo_preferred = preferred(tests);
+    }
+    Some((name.to_string(), placeholder(name), settings))
+}
+
+/// Argo's server list, as Argo signed it: the core takes this address for "from any of its mirrors"
+/// (hiddify-core argo.ConfigMirrors[0]) and checks the signature.
+pub const LIST_URL: &str = "https://raw.githubusercontent.com/legend-wizard/browse/refs/heads/main/data6.br";
+
+pub fn list_file() -> PathBuf {
+    store::data_dir().join("argo_server_list")
+}
+
+/// A test's results: each server's delay in ms, -1 for one that did not work.
+pub type Tests = HashMap<String, i32>;
+
+/// The servers that worked, the fastest first: Auto tries them before the others.
+pub fn preferred(tests: &Tests) -> Vec<String> {
+    let mut worked: Vec<(&String, &i32)> = tests.iter().filter(|t| *t.1 >= 0).collect();
+    worked.sort_by(|a, b| a.1.cmp(b.1).then(a.0.cmp(b.0)));
+    worked.into_iter().map(|t| t.0.clone()).collect()
+}
+
+/// The servers as the page lists them: those that worked, then those not tested, then the failed,
+/// each by name.
+pub fn sorted(servers: &[String], tests: &Tests) -> Vec<String> {
+    let rank = |s: &String| match tests.get(s) {
+        Some(&ms) if ms >= 0 => 0,
+        None => 1,
+        Some(_) => 2,
+    };
+    let mut v = servers.to_vec();
+    v.sort_by(|a, b| rank(a).cmp(&rank(b)).then(a.cmp(b)));
+    v
+}
+
+/// Those of the list the search finds; with hide_failed, without the failed, but never without the
+/// picked one.
+pub fn filtered(list: &[String], tests: &Tests, query: &str, hide_failed: bool, picked: &str) -> Vec<String> {
+    let q = query.trim().to_lowercase();
+    list.iter()
+        .filter(|s| !hide_failed || tests.get(*s).is_none_or(|&ms| ms >= 0) || *s == picked)
+        .filter(|s| s.to_lowercase().contains(&q))
+        .cloned()
+        .collect()
+}
+
+/// Argo's public servers on the page: the list, what is being done, and the last test.
+#[derive(Default)]
+pub struct State {
+    pub servers: Vec<String>,
+    pub got_at: Option<SystemTime>,
+    pub loading: bool,
+    pub error: String,
+    pub tests: Tests,
+    pub testing: HashSet<String>,
+    /// how many the test under way has, for its progress
+    pub total: usize,
+    /// the order the list had when the test began: rows do not jump under the pointer as results come
+    pub frozen: Option<Vec<String>>,
+    /// numbers the tests: one stopped, or a newer one, ends
+    pub run: u64,
+}
+
+impl State {
+    pub fn busy(&self) -> bool {
+        self.loading || !self.testing.is_empty()
+    }
+
+    /// The rows the page shows, in their order.
+    pub fn rows(&self, query: &str, hide_failed: bool, picked: &str) -> Vec<String> {
+        let order = self.frozen.clone().unwrap_or_else(|| sorted(&self.servers, &self.tests));
+        filtered(&order, &self.tests, query, hide_failed, picked)
+    }
+
+    /// Starts a test of only those, or of all anew: returns its number and the servers to test.
+    pub fn start_test(&mut self, only: Option<Vec<String>>) -> (u64, Vec<String>) {
+        if only.is_none() {
+            self.tests.clear();
+        }
+        let servers = only.unwrap_or_else(|| self.servers.clone());
+        self.frozen = Some(sorted(&self.servers, &self.tests));
+        self.total = servers.len();
+        self.testing = servers.iter().cloned().collect();
+        self.error.clear();
+        self.run += 1;
+        (self.run, servers)
+    }
+
+    /// One server's result, if its test is still the one under way.
+    pub fn result(&mut self, run: u64, server: &str, results: &[(String, i32)], error: &str) {
+        if run != self.run {
+            return;
+        }
+        for (id, ms) in results {
+            self.tests.insert(id.clone(), *ms);
+        }
+        self.testing.remove(server);
+        if !error.is_empty() {
+            self.error = error.to_string();
+        }
+        if self.testing.is_empty() {
+            self.done();
+        }
+    }
+
+    /// Ends the test; the results it has stay. The last error shows only when none worked.
+    pub fn stop(&mut self) {
+        self.run += 1;
+        self.done();
+    }
+
+    fn done(&mut self) {
+        self.testing.clear();
+        self.frozen = None;
+        if self.tests.values().any(|&ms| ms >= 0) {
+            self.error.clear();
+        }
+    }
+}
+
+/// When the list was got, as the page says it.
+pub fn got_text(got: SystemTime, now: SystemTime) -> String {
+    let secs = now.duration_since(got).map_or(0, |d| d.as_secs());
+    let n = |n: u64, unit: &str| format!("Got {n} {unit}{} ago", if n == 1 { "" } else { "s" });
+    match secs {
+        s if s < 60 => "Got just now".into(),
+        s if s < 3600 => n(s / 60, "minute"),
+        s if s < 86_400 => n(s / 3600, "hour"),
+        s => n(s / 86_400, "day"),
+    }
+}
+
+/// Lists the public servers of the list file for the region; none when there is no file.
+pub async fn read_list(core: &Core, region: &str) -> Result<Option<(Vec<String>, SystemTime)>, String> {
+    let path = list_file();
+    let Ok(config) = std::fs::read_to_string(&path) else { return Ok(None) };
+    let got_at = std::fs::metadata(&path).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
+    let (results, error) = core.argo_servers(&config, region, vec![]).await?;
+    if !error.is_empty() {
+        return Err(error);
+    }
+    Ok(Some((results.into_iter().map(|r| r.0).collect(), got_at)))
+}
+
+/// Gets the list from Argo again, over the settings' fetch route, into the list file.
+pub async fn get_list(core: &Core, settings: &Settings) -> Result<(), String> {
+    // the fetch routes are those of the settings the core was given last
+    core.apply(settings).await?;
+    // a WARP tunnel needs up to 40 s to come up first
+    let (body, _) = core.fetch_bytes(LIST_URL, "", &settings.argo.fetch_route, 100_000).await?;
+    let text = String::from_utf8(body).map_err(|_| "Argo's server list is not text".to_string())?;
+    std::fs::create_dir_all(store::data_dir()).map_err(|e| e.to_string())?;
+    // written aside and renamed: a half-written list would fail its signature at every connect
+    let tmp = list_file().with_extension("tmp");
+    std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, list_file())).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tests(v: &[(&str, i32)]) -> Tests {
+        v.iter().map(|(s, ms)| (s.to_string(), *ms)).collect()
+    }
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn got_when() {
+        let t = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        let after = |s: u64| t + std::time::Duration::from_secs(s);
+        assert_eq!(got_text(t, after(5)), "Got just now");
+        assert_eq!(got_text(t, after(60)), "Got 1 minute ago");
+        assert_eq!(got_text(t, after(7200)), "Got 2 hours ago");
+        assert_eq!(got_text(t, after(86_400 * 3)), "Got 3 days ago");
+        // a clock set back: not in the future
+        assert_eq!(got_text(after(100), t), "Got just now");
+    }
+
+    #[test]
+    fn preferred_fastest_first() {
+        assert_eq!(preferred(&tests(&[("a", 300), ("b", -1), ("c", 120), ("d", 300)])), names(&["c", "a", "d"]));
+        assert!(preferred(&Tests::new()).is_empty());
+    }
+
+    #[test]
+    fn worked_then_untested_then_failed() {
+        let t = tests(&[("d", -1), ("c", 50), ("a", 900)]);
+        assert_eq!(sorted(&names(&["a", "b", "c", "d", "e"]), &t), names(&["a", "c", "b", "e", "d"]));
+    }
+
+    #[test]
+    fn search_and_hide_failed_keep_the_picked() {
+        let t = tests(&[("ir-1", -1), ("ir-2", 40), ("de-1", -1)]);
+        let all = names(&["ir-1", "ir-2", "de-1", "ir-3"]);
+        assert_eq!(filtered(&all, &t, " IR ", false, ""), names(&["ir-1", "ir-2", "ir-3"]));
+        assert_eq!(filtered(&all, &t, "", true, ""), names(&["ir-2", "ir-3"]));
+        assert_eq!(filtered(&all, &t, "", true, "de-1"), names(&["ir-2", "de-1", "ir-3"]));
+    }
+
+    #[test]
+    fn a_test_keeps_its_order_and_ends() {
+        let mut s = State { servers: names(&["b", "a", "c"]), ..Default::default() };
+        let (run, servers) = s.start_test(None);
+        assert_eq!(servers.len(), 3);
+        assert!(s.busy());
+        s.result(run, "c", &[("c".into(), 30)], "");
+        // c worked, yet the rows stay where they were while the test runs
+        assert_eq!(s.rows("", false, ""), names(&["a", "b", "c"]));
+        // a result of a stopped test is dropped
+        s.result(run - 1, "a", &[("a".into(), 10)], "");
+        assert!(!s.tests.contains_key("a"));
+        s.result(run, "a", &[("a".into(), -1)], "no answer");
+        s.result(run, "b", &[("b".into(), -1)], "");
+        assert!(!s.busy());
+        assert_eq!(s.rows("", false, ""), names(&["c", "a", "b"]));
+        // c worked: no error shows
+        assert_eq!(s.error, "");
+        // a test of one keeps the others' results
+        let (run, only) = s.start_test(Some(names(&["a"])));
+        assert_eq!((only, s.tests.len()), (names(&["a"]), 3));
+        s.stop();
+        s.result(run, "a", &[("a".into(), 5)], "");
+        assert_eq!(s.tests["a"], -1);
+        assert!(!s.busy());
+    }
+
+    #[test]
+    fn the_error_shows_when_none_worked() {
+        let mut s = State { servers: names(&["a"]), ..Default::default() };
+        let (run, _) = s.start_test(None);
+        s.result(run, "a", &[("a".into(), -1)], "Argo: refused");
+        assert_eq!(s.error, "Argo: refused");
+    }
+
+    #[test]
+    fn argo_connects_as_the_core_builds_it() {
+        let (name, content, s) = connection("argo", Settings::default(), &tests(&[("x", 10)])).unwrap();
+        assert_eq!(name, "Argo");
+        let v: serde_json::Value = serde_json::from_str(&content).unwrap();
+        assert_eq!((v["outbounds"][0]["tag"].as_str(), v["outbounds"][0]["server_port"].as_u64()), (Some("Argo"), Some(9)));
+        assert_eq!((s.builtin_profile.as_str(), s.argo_preferred.clone()), ("argo", names(&["x"])));
+        assert!(connection("warp", Settings::default(), &Tests::new()).is_none());
+    }
+}

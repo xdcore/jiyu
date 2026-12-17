@@ -26,6 +26,195 @@ pub struct Settings {
     pub rules: Vec<crate::rules::Rule>,
     /// MHR, the way through the user's Google Apps Script (hiddify-core config/mhr.go MHROptions).
     pub mhr: Mhr,
+    pub inbound: Inbound,
+    /// The fragment page: the current app's TLS tricks, without its padding and mixed SNI case.
+    pub tls_tricks: TlsTricks,
+    /// The uTLS fingerprint every TLS handshake imitates (crate::utls); "" Auto, the core's pick.
+    pub tls_fingerprint: String,
+    /// The core's region: ir, or other for elsewhere; Argo's public servers are the region's.
+    pub region: String,
+    pub argo: Argo,
+    /// What a connect adds for its profile, never saved: the built-in profile it is ("argo"), and for
+    /// Argo the server list the app got and the servers its test found working, the fastest first.
+    #[serde(skip)]
+    pub builtin_profile: String,
+    #[serde(skip)]
+    pub argo_list: String,
+    #[serde(skip)]
+    pub argo_preferred: Vec<String>,
+}
+
+/// The Argo profile's settings (hiddify-core config/argo.go ArgoOptions): ArgoVPN's network, its
+/// protocol, and how its server list is reached while no VPN runs.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct Argo {
+    /// public, bridge or falcon
+    pub network: String,
+    /// "A" VMess over WebSocket, "B" over gRPC
+    pub protocol: String,
+    /// the bridge text, for the bridge network
+    pub bridge: String,
+    /// the user's own domain, for falcon
+    pub domain: String,
+    /// the public server picked; "" Auto, the first that answers
+    pub server: String,
+    /// a fetch route (crate::profile::ROUTES): "" direct
+    pub fetch_route: String,
+}
+
+impl Default for Argo {
+    fn default() -> Self {
+        Self {
+            network: "public".into(),
+            protocol: "A".into(),
+            bridge: String::new(),
+            domain: String::new(),
+            server: String::new(),
+            fetch_route: String::new(),
+        }
+    }
+}
+
+/// The ClientHello's and the TCP segments' fragment and the OOB byte (hiddify-core config
+/// hiddify_option.go TLSTricks); ranges "a" or "a-b" as crate::tricks checks them.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct TlsTricks {
+    pub hello: bool,
+    /// "" tiny TLS records, "sni" one cut inside the server name
+    pub method: String,
+    pub size: String,
+    pub sleep: String,
+    /// at most this many pieces, "" no limit
+    pub max_split: String,
+    pub segments: bool,
+    pub segment_packets: String,
+    pub segment_size: String,
+    pub segment_sleep: String,
+    pub segment_max_split: String,
+    pub oob: bool,
+    /// "0, 65, 0x41": one byte with each of the first pieces
+    pub oob_bytes: String,
+}
+
+impl Default for TlsTricks {
+    // the current app's defaults (config_option_repository.dart TlsTricksPrefs)
+    fn default() -> Self {
+        Self {
+            hello: false,
+            method: String::new(),
+            size: "10-30".into(),
+            sleep: "2-8".into(),
+            max_split: String::new(),
+            segments: false,
+            segment_packets: "1-3".into(),
+            segment_size: "10-100".into(),
+            segment_sleep: "10-20".into(),
+            segment_max_split: String::new(),
+            oob: false,
+            oob_bytes: "0".into(),
+        }
+    }
+}
+
+/// How apps reach the tunnel: the mode, the TUN and the local ports (hiddify-core config
+/// hiddify_option.go InboundOptions, MuxOptions); the current app's Settings > Inbound.
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(default)]
+pub struct Inbound {
+    /// proxy, system-proxy, vpn or router (Linux: the whole network this device routes)
+    pub mode: String,
+    pub strict_route: bool,
+    pub terminate_tcp: bool,
+    pub kill_switch: bool,
+    /// The TUN's stack: sing15, mixed, system or gvisor.
+    pub tun_stack: String,
+    /// The most a WireGuard tunnel's MTU is; 0 automatic.
+    pub wireguard_mtu: u32,
+    pub mixed_port: u16,
+    pub mixed_on: bool,
+    pub local_proxy_in_vpn: bool,
+    pub local_proxy_auth: bool,
+    /// The password (user "hiddify") of the sharing port, and of the local port with local_proxy_auth;
+    /// empty, at the user's own risk, the ports ask for none.
+    pub secret: String,
+    pub lan_sharing: bool,
+    pub lan_port: u16,
+    pub tproxy_port: u16,
+    pub tproxy_on: bool,
+    pub redirect_port: u16,
+    pub redirect_on: bool,
+    pub direct_port: u16,
+    pub direct_on: bool,
+    pub mux: bool,
+    /// h2mux, smux or yamux
+    pub mux_protocol: String,
+    pub mux_streams: u32,
+    pub mux_padding: bool,
+}
+
+impl Default for Inbound {
+    // the current app's defaults; every install gets a secret (its PreferencesVersion4Migration), and
+    // one removed stays removed: only a missing field makes a new one
+    fn default() -> Self {
+        Self {
+            mode: "vpn".into(),
+            strict_route: true,
+            terminate_tcp: false,
+            kill_switch: false,
+            tun_stack: "sing15".into(),
+            wireguard_mtu: 0,
+            mixed_port: 12334,
+            mixed_on: true,
+            local_proxy_in_vpn: false,
+            local_proxy_auth: false,
+            secret: new_secret(),
+            lan_sharing: false,
+            lan_port: 12338,
+            tproxy_port: 12335,
+            tproxy_on: false,
+            redirect_port: 12336,
+            redirect_on: false,
+            direct_port: 12337,
+            direct_on: false,
+            mux: false,
+            mux_protocol: "h2mux".into(),
+            mux_streams: 8,
+            mux_padding: false,
+        }
+    }
+}
+
+impl Inbound {
+    /// The modes with the TUN, which the VPN service runs.
+    pub fn vpn(&self) -> bool {
+        self.mode == "vpn" || self.mode == "router"
+    }
+}
+
+/// A new proxy secret as the current app makes it (proxy_secret.dart): 8 characters without the
+/// ones read alike (0/O, 1/l/I), a dash after the fourth.
+pub fn new_secret() -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+    let mut out = String::new();
+    while out.len() < 9 {
+        let mut b = [0u8; 16];
+        // shortcut: no secret if the system has no randomness, which a running desktop always has
+        if getrandom::fill(&mut b).is_err() {
+            return String::new();
+        }
+        // bytes past the last whole round of the alphabet are dropped, so every character is as likely
+        for &x in b.iter().filter(|&&x| (x as usize) < 256 / ALPHABET.len() * ALPHABET.len()) {
+            if out.len() == 4 {
+                out.push('-');
+            }
+            if out.len() < 9 {
+                out.push(ALPHABET[x as usize % ALPHABET.len()] as char);
+            }
+        }
+    }
+    out
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -58,14 +247,25 @@ impl Default for Settings {
             ipv6_mode: "ipv4_only".into(),
             rules: crate::rules::default_rules(),
             mhr: Mhr::default(),
+            inbound: Inbound::default(),
+            tls_tricks: TlsTricks::default(),
+            tls_fingerprint: String::new(),
+            // Jiyu's rules start with Iran's, so its users are Iran's
+            region: "ir".into(),
+            argo: Argo::default(),
+            builtin_profile: String::new(),
+            argo_list: String::new(),
+            argo_preferred: Vec::new(),
         }
     }
 }
 
 impl Settings {
     /// The core's settings (hiddify-core v2/config/hiddify_option.go); what is left out keeps the
-    /// core's default.
-    pub fn core_json(&self, tun: bool) -> String {
+    /// core's default. service: for the VPN service's engine, which runs the connection; Jiyu's own
+    /// core only builds profiles and downloads, and must never take the TUN or the system proxy.
+    pub fn core_json(&self, service: bool) -> String {
+        let (i, t) = (&self.inbound, &self.tls_tricks);
         let mut noise = json!({ "level": self.noise_level });
         if self.noise_level == "custom" {
             noise["count"] = json!(self.noise_count);
@@ -73,7 +273,60 @@ impl Settings {
             noise["delay"] = json!(self.noise_delay);
         }
         let mut v = json!({
-            "enable-tun": tun,
+            "enable-tun": service && i.vpn(),
+            "router-mode": service && i.mode == "router",
+            "set-system-proxy": service && i.mode == "system-proxy",
+            "strict-route": i.strict_route,
+            "terminate-tcp": i.terminate_tcp,
+            "kill-switch": i.kill_switch,
+            "tun-implementation": i.tun_stack,
+            "wireguard-mtu": i.wireguard_mtu,
+            "mixed-port": i.mixed_port,
+            "enable-mixed-port": i.mixed_on,
+            "local-proxy-in-vpn": i.local_proxy_in_vpn,
+            "local-proxy-auth": i.local_proxy_auth,
+            "lan-sharing-password": i.secret,
+            "allow-connection-from-lan": i.lan_sharing,
+            "lan-sharing-port": i.lan_port,
+            "tproxy-port": i.tproxy_port,
+            "enable-tproxy-port": i.tproxy_on,
+            "redirect-port": i.redirect_port,
+            "enable-redirect-port": i.redirect_on,
+            "direct-port": i.direct_port,
+            "enable-direct-port": i.direct_on,
+            // padding and mixed SNI case are left out: the core's default, off
+            "tls-tricks": {
+                "enable-fragment": t.hello,
+                "fragment-method": t.method,
+                "fragment-size": t.size,
+                "fragment-sleep": t.sleep,
+                "fragment-max-split": t.max_split,
+                "enable-segment-fragment": t.segments,
+                "segment-packets": t.segment_packets,
+                "segment-size": t.segment_size,
+                "segment-sleep": t.segment_sleep,
+                "segment-max-split": t.segment_max_split,
+                "enable-oob": t.oob,
+                "oob-bytes": t.oob_bytes,
+            },
+            "tls-fingerprint": self.tls_fingerprint,
+            "region": self.region,
+            "argo": {
+                "network": self.argo.network,
+                "protocol": self.argo.protocol,
+                "bridge": self.argo.bridge.trim(),
+                "domain": self.argo.domain.trim(),
+                "server": self.argo.server,
+                "fetch": { "mode": self.argo.fetch_route },
+                "config": self.argo_list,
+                "preferred": self.argo_preferred,
+            },
+            "mux": {
+                "enable": i.mux,
+                "protocol": i.mux_protocol,
+                "max-streams": i.mux_streams,
+                "padding": i.mux_padding,
+            },
             "enable-fake-dns": self.fake_dns,
             "wireguard-noise": noise,
             "default-proxy": self.default_proxy,
@@ -89,6 +342,10 @@ impl Settings {
                 "server-names": self.mhr.server_names,
             },
         });
+        // the profile the core builds from the settings, its saved config a placeholder
+        if !self.builtin_profile.is_empty() {
+            v["builtin-profile"] = json!(self.builtin_profile);
+        }
         // an emptied field keeps the core's default instead of an empty address
         for (key, value) in [
             ("connection-test-url", &self.url_test),
@@ -142,6 +399,8 @@ pub struct Usage {
 pub struct Profiles {
     pub items: Vec<Profile>,
     pub selected: usize,
+    /// The built-in profile that connects instead of items[selected] ("argo", crate::argo); "" none.
+    pub builtin: String,
 }
 
 pub fn config_dir() -> PathBuf {
@@ -215,5 +474,71 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&s.core_json(false)).unwrap();
         assert_eq!(v["wireguard-noise"]["size"], "48-190");
         assert_eq!(v["enable-tun"], false);
+    }
+
+    #[test]
+    fn modes_reach_only_the_service() {
+        let mut s = Settings::default();
+        s.inbound.mode = "router".into();
+        let v: serde_json::Value = serde_json::from_str(&s.core_json(true)).unwrap();
+        assert_eq!((v["enable-tun"].clone(), v["router-mode"].clone()), (json!(true), json!(true)));
+        let v: serde_json::Value = serde_json::from_str(&s.core_json(false)).unwrap();
+        assert_eq!((v["enable-tun"].clone(), v["router-mode"].clone()), (json!(false), json!(false)));
+        s.inbound.mode = "system-proxy".into();
+        let v: serde_json::Value = serde_json::from_str(&s.core_json(true)).unwrap();
+        assert_eq!((v["enable-tun"].clone(), v["set-system-proxy"].clone()), (json!(false), json!(true)));
+        assert_eq!(v["mux"]["max-streams"], 8);
+    }
+
+    #[test]
+    fn tricks_and_fingerprint_reach_the_core() {
+        let mut s = Settings::default();
+        s.tls_tricks.hello = true;
+        s.tls_fingerprint = "hellofirefox_120".into();
+        let v: serde_json::Value = serde_json::from_str(&s.core_json(true)).unwrap();
+        assert_eq!(v["tls-tricks"]["enable-fragment"], true);
+        assert_eq!(v["tls-tricks"]["fragment-size"], "10-30");
+        assert_eq!(v["tls-tricks"]["segment-max-split"], "");
+        assert!(v["tls-tricks"].get("enable-padding").is_none() && v["tls-tricks"].get("mixed-sni-case").is_none());
+        assert_eq!(v["tls-fingerprint"], "hellofirefox_120");
+        // an older settings file has neither: the defaults, Auto
+        let s: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!((s.tls_tricks, s.tls_fingerprint.as_str()), (TlsTricks::default(), ""));
+    }
+
+    #[test]
+    fn argo_reaches_the_core() {
+        let mut s = Settings::default();
+        s.argo.bridge = "  -----BEGIN ARGO VPN BRIDGE BLOCK-----\n ".into();
+        s.argo.fetch_route = "fragment".into();
+        let v: serde_json::Value = serde_json::from_str(&s.core_json(true)).unwrap();
+        assert!(v.get("builtin-profile").is_none());
+        assert_eq!(v["argo"]["network"], "public");
+        assert_eq!(v["argo"]["protocol"], "A");
+        assert_eq!(v["argo"]["bridge"], "-----BEGIN ARGO VPN BRIDGE BLOCK-----");
+        assert_eq!(v["argo"]["fetch"]["mode"], "fragment");
+        assert_eq!(v["region"], "ir");
+        s.builtin_profile = "argo".into();
+        s.argo_preferred = vec!["ir-2".into()];
+        let v: serde_json::Value = serde_json::from_str(&s.core_json(true)).unwrap();
+        assert_eq!(v["builtin-profile"], "argo");
+        assert_eq!(v["argo"]["preferred"], json!(["ir-2"]));
+        // what a connect adds is never saved
+        let saved = serde_json::to_value(&s).unwrap();
+        assert!(saved.get("builtin_profile").is_none() && saved.get("argo_list").is_none());
+        assert_eq!(saved["argo"]["network"], "public");
+    }
+
+    #[test]
+    fn secret_like_the_current_app() {
+        let a = new_secret();
+        assert_eq!(a.len(), 9);
+        assert_eq!(&a[4..5], "-");
+        assert!(a.chars().all(|c| c == '-' || (c.is_ascii_alphanumeric() && !"0O1lI".contains(c))));
+        assert_ne!(a, new_secret());
+        // a secret the user removed stays removed
+        let s: Settings = serde_json::from_str(r#"{"inbound":{"secret":""}}"#).unwrap();
+        assert_eq!(s.inbound.secret, "");
+        assert_eq!(s.inbound.mixed_port, 12334);
     }
 }

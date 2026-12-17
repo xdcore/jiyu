@@ -1,5 +1,5 @@
 //! The Go core (hiddify-core) as the current app runs it on Linux: `HiddifyCli core` in a process of
-//! its own for profiles and settings, and the installed VPN service for the tunnel itself, all over
+//! its own for profiles and settings, and Jiyu's own VPN service for the tunnel itself, all over
 //! the core's gRPC API (hcore_service.proto). Mirrors hiddify-app-main's
 //! core_interface_desktop.dart and core_interface_desktop_tun.dart.
 
@@ -11,13 +11,20 @@ pub mod hcommon {
 pub mod hcore {
     tonic::include_proto!("hcore");
 }
+#[allow(dead_code)]
+pub mod adminbgservice {
+    tonic::include_proto!("adminbgservice");
+}
 
 use crate::store::Settings;
+use adminbgservice::AdminBgStartRequest;
+use adminbgservice::hiddify_admin_bg_client::HiddifyAdminBgClient;
 use hcore::core_client::CoreClient;
-use hcore::{ChangeHiddifySettingsRequest, EnsureAdminBgServiceProgress as Progress, EnsureAdminBgServiceRequest, FetchUrlRequest, ParseRequest};
+use hcore::{ChangeHiddifySettingsRequest, EnsureAdminBgServiceProgress as Progress, EnsureAdminBgServiceRequest, FetchUrlRequest, ParseRequest, SetSystemProxyEnabledRequest};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
@@ -28,9 +35,10 @@ use tonic::transport::Channel;
 
 // beside the current app's 17078, so both can run
 const PORT: u16 = 17178;
-// the VPN service (hcore/adminbgservice), shared with the current app
-const SERVICE_PORT: u16 = 18020;
-const SERVICE_SECRET: &str = "/var/lib/hiddify-admin-bgservice/control.secret";
+// Jiyu's own VPN service (hcore/adminbgservice), beside the current app's: its core is built with
+// SERVICE_TITLE=Jiyu SERVICE_PORT=18030 (packaging/build-deb.sh), which names these
+const SERVICE_PORT: u16 = 18030;
+const SERVICE_SECRET: &str = "/var/lib/jiyu-admin-bgservice/control.secret";
 
 /// The VPN service wants its secret with every call.
 #[derive(Clone)]
@@ -51,11 +59,28 @@ pub struct Core {
     _process: Child,
     fg: CoreClient<Channel>,
     cli: PathBuf,
+    // this core pointed the user's system proxy at the service's engine, and puts it back on disconnect
+    system_proxy: AtomicBool,
+}
+
+/// The VPN service's API and its secret.
+async fn service() -> Result<(Channel, Secret), String> {
+    let secret = std::fs::read_to_string(SERVICE_SECRET).map_err(|e| format!("VPN service secret: {e}"))?;
+    let secret = secret.trim();
+    if secret.len() < 32 {
+        return Err("The VPN service secret is missing. Reinstall the VPN service.".into());
+    }
+    let channel = Channel::from_shared(format!("http://127.0.0.1:{SERVICE_PORT}"))
+        .unwrap()
+        .connect()
+        .await
+        .map_err(|e| format!("Could not reach the VPN service: {e}"))?;
+    Ok((channel, Secret(secret.parse().map_err(|_| "bad VPN service secret".to_string())?)))
 }
 
 fn cli_path() -> PathBuf {
-    // shortcut: the installed Hiddify's launcher on Linux; Jiyu ships its own core once it has an installer
-    std::env::var_os("JIYU_CORE").map(PathBuf::from).unwrap_or_else(|| "/opt/hiddify/HiddifyCli".into())
+    // the core Jiyu's package installs; JIYU_CORE for another build of it (with the same SERVICE_TITLE)
+    std::env::var_os("JIYU_CORE").map(PathBuf::from).unwrap_or_else(|| "/opt/jiyu/HiddifyCli".into())
 }
 
 impl Core {
@@ -118,7 +143,7 @@ impl Core {
             .connect()
             .await
             .map_err(|e| format!("Could not reach the core: {e}"))?;
-        Ok(Self { _process: process, fg: CoreClient::new(channel), cli })
+        Ok(Self { _process: process, fg: CoreClient::new(channel), cli, system_proxy: AtomicBool::new(false) })
     }
 
     /// Gives this core the settings, without the TUN, which the VPN service owns: it builds profiles
@@ -147,7 +172,13 @@ impl Core {
     /// headers, names in lower case.
     /// route is a fetch route: "" straight, fragment, warp or mhr (the settings' options).
     pub async fn fetch(&self, url: &str, user_agent: &str, route: &str) -> Result<(String, HashMap<String, String>), String> {
-        let request = FetchUrlRequest { url: url.into(), user_agent: user_agent.into(), timeout_ms: 30_000, route: route.into() };
+        let (body, headers) = self.fetch_bytes(url, user_agent, route, 30_000).await?;
+        Ok((String::from_utf8_lossy(&body).into_owned(), headers))
+    }
+
+    /// fetch, the body as it came, within timeout_ms.
+    pub async fn fetch_bytes(&self, url: &str, user_agent: &str, route: &str, timeout_ms: i32) -> Result<(Vec<u8>, HashMap<String, String>), String> {
+        let request = FetchUrlRequest { url: url.into(), user_agent: user_agent.into(), timeout_ms, route: route.into() };
         let res = self
             .fg
             .clone()
@@ -162,11 +193,22 @@ impl Core {
             return Err(format!("the server answered HTTP {}", res.status_code));
         }
         let headers = res.headers.into_iter().map(|h| (h.name.to_lowercase(), h.value)).collect();
-        Ok((String::from_utf8_lossy(&res.body).into_owned(), headers))
+        Ok((res.body, headers))
     }
 
-    /// Connects a profile as a VPN through the installed VPN service, as the current app does.
-    pub async fn connect(&self, name: &str, content: &str, settings: &Settings) -> Result<ServiceClient, String> {
+    /// Argo's public servers of the region in its signed list config, by name; with test, only those,
+    /// each with its delay in ms through a tunnel of its own (-1 when it did not work). The test runs
+    /// with the settings this core was given last. Also the error the core reports.
+    pub async fn argo_servers(&self, config: &str, region: &str, test: Vec<String>) -> Result<(Vec<(String, i32)>, String), String> {
+        let request = hcore::ArgoServersRequest { config: config.into(), region: region.into(), test };
+        let res = self.fg.clone().argo_servers(request).await.map_err(|e| e.message().to_string())?.into_inner();
+        Ok((res.results.into_iter().map(|r| (r.id, r.latency_ms)).collect(), res.error))
+    }
+
+    /// Connects a profile through the installed VPN service, as the current app does on Linux in
+    /// every mode: the proxy modes run its engine without the TUN. waiting is told when the service
+    /// has to be installed first, and the system asks for the administrator password.
+    pub async fn connect(&self, name: &str, content: &str, settings: &Settings, waiting: impl Fn()) -> Result<ServiceClient, String> {
         let mut fg = self.fg.clone();
         self.apply(settings).await?;
         let config = self.parse(content).await?;
@@ -181,6 +223,7 @@ impl Core {
                 owner_pid: std::process::id() as i32,
                 cli_path: self.cli.to_string_lossy().into(),
                 owner_user: std::env::var("USER").unwrap_or_default(),
+                proxy_only: !settings.inbound.vpn(),
                 ..Default::default()
             })
             .await
@@ -189,6 +232,7 @@ impl Core {
         let mut last = None;
         while let Some(event) = events.message().await.map_err(|e| e.message().to_string())? {
             match Progress::try_from(event.progress) {
+                Ok(Progress::EnsureAdminBgWaitingForElevation) => waiting(),
                 Ok(Progress::EnsureAdminBgFailedPermissionDenied) => return Err("Permission denied.".into()),
                 Ok(Progress::EnsureAdminBgFailedOther) => {
                     return Err(if event.message.is_empty() { "Could not start the VPN service.".into() } else { event.message });
@@ -200,22 +244,59 @@ impl Core {
             return Err("The VPN service did not become ready.".into());
         }
 
-        let secret = std::fs::read_to_string(SERVICE_SECRET).map_err(|e| format!("VPN service secret: {e}"))?;
-        let secret = secret.trim();
-        if secret.len() < 32 {
-            return Err("The VPN service secret is missing. Reinstall the VPN service.".into());
+        let (channel, secret) = service().await?;
+        let handed = self.hand_system_proxy(channel.clone(), secret.clone()).await;
+        // the system proxy mode is pointless without it; beside the TUN it is only a convenience
+        if let Err(e) = handed {
+            if settings.inbound.mode == "system-proxy" {
+                return Err(format!("Could not set the system proxy: {e}"));
+            }
+            eprintln!("system proxy: {e}");
         }
-        let channel = Channel::from_shared(format!("http://127.0.0.1:{SERVICE_PORT}"))
-            .unwrap()
-            .connect()
-            .await
-            .map_err(|e| format!("Could not reach the VPN service: {e}"))?;
-        let secret = Secret(secret.parse().map_err(|_| "bad VPN service secret".to_string())?);
         Ok(CoreClient::with_interceptor(channel, secret))
+    }
+
+    /// The service runs as root and cannot reach the user's desktop session: it says where its
+    /// engine wants the system proxy (the system proxy mode, or a profile's own proxy inbound), and
+    /// this core, which runs as the user, points it there (current app's _applyServiceSystemProxy).
+    async fn hand_system_proxy(&self, channel: Channel, secret: Secret) -> Result<(), String> {
+        let status = HiddifyAdminBgClient::with_interceptor(channel, secret)
+            .status(hcommon::Empty {})
+            .await
+            .map_err(|e| e.message().to_string())?
+            .into_inner();
+        if status.system_proxy.is_empty() {
+            return Ok(());
+        }
+        let request = SetSystemProxyEnabledRequest { is_enabled: true, address: status.system_proxy, support_socks: status.system_proxy_socks };
+        let res = self.fg.clone().set_system_proxy_enabled(request).await.map_err(|e| e.message().to_string())?.into_inner();
+        if res.code != hcommon::ResponseCode::Ok as i32 {
+            return Err(res.message);
+        }
+        self.system_proxy.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Lifts a kill switch turned off, at once: the service applies the kill switch of a reload
+    /// first, then refuses the reload itself while no engine runs or without a config (current app's
+    /// applyKillSwitch). Turned on, it holds from the next connect.
+    pub async fn apply_kill_switch(&self, settings: &Settings) {
+        // no service: no block either
+        let Ok((channel, secret)) = service().await else { return };
+        let request = AdminBgStartRequest { settings_json: settings.core_json(true), owner_pid: std::process::id() as i32, ..Default::default() };
+        let mut client = HiddifyAdminBgClient::with_interceptor(channel, secret);
+        let _ = tokio::time::timeout(Duration::from_secs(5), client.reload(request)).await;
     }
 
     /// Ends the tunnel in the VPN service, then anything this core still runs.
     pub async fn disconnect(&self) {
+        if self.system_proxy.swap(false, Ordering::SeqCst) {
+            let mut fg = self.fg.clone();
+            let off = fg.set_system_proxy_enabled(SetSystemProxyEnabledRequest { is_enabled: false, ..Default::default() });
+            if let Err(e) = tokio::time::timeout(Duration::from_secs(5), off).await {
+                eprintln!("system proxy: {e}");
+            }
+        }
         let cli = Command::new(&self.cli)
             .args(["admin_bgservice", "disconnect"])
             .current_dir(self.cli.parent().unwrap_or(std::path::Path::new("/")))

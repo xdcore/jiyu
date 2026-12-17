@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Jiyu
+Comment=Proxy and VPN client on the Hiddify core
+Exec=jiyu
+Icon=jiyu
+Terminal=false
+Categories=Network;
+Keywords=vpn;proxy;hiddify;
+StartupWMClass=jiyu
