@@ -199,7 +199,7 @@ pub async fn connect_unverified<S>(stream: S, server_name: &str, hello: &Hello) 
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
 {
-    handshake(stream, server_name, hello, false).await
+    handshake(stream, server_name, hello, Verify::Nothing, None).await
 }
 
 /// A handshake to `server_name` over `stream` as `hello`, its certificate checked against the system's roots.
@@ -207,7 +207,54 @@ pub async fn connect<S>(stream: S, server_name: &str, hello: &Hello) -> io::Resu
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
 {
-    handshake(stream, server_name, hello, true).await
+    handshake(stream, server_name, hello, Verify::Roots, None).await
+}
+
+/// A handshake as `hello` with this client certificate, the server's certificate taken only with the
+/// public key `pinned` (SubjectPublicKeyInfo DER; None: any), as WARP's MASQUE pins Cloudflare's edge.
+pub async fn connect_pinned_or_any<S>(stream: S, server_name: &str, hello: &Hello, pinned: Option<&[u8]>, identity: &Identity) -> io::Result<TlsStream<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
+{
+    let verify = pinned.map_or(Verify::Nothing, |k| Verify::Pinned(k.to_vec()));
+    handshake(stream, server_name, hello, verify, Some(identity)).await
+}
+
+/// How the server's certificate is checked.
+enum Verify {
+    Nothing,
+    Roots,
+    Pinned(Vec<u8>),
+}
+
+/// A client certificate and its key.
+pub struct Identity {
+    pub cert: X509,
+    pub key: btls::pkey::PKey<btls::pkey::Private>,
+}
+
+impl Identity {
+    /// A self-signed certificate of an EC key (SEC1 DER), good for a day, as WARP's client makes one
+    /// (usque GenerateCert: serial 0, no names).
+    pub fn self_signed(ec_der: &[u8]) -> io::Result<Identity> {
+        use btls::asn1::Asn1Time;
+        use btls::bn::BigNum;
+        use btls::x509::{X509Builder, X509NameBuilder};
+        let key = btls::pkey::PKey::from_ec_key(btls::ec::EcKey::private_key_from_der(ec_der).map_err(other)?).map_err(other)?;
+        let mut b = X509Builder::new().map_err(other)?;
+        b.set_version(2).map_err(other)?;
+        let serial = BigNum::from_u32(0).and_then(|n| n.to_asn1_integer()).map_err(other)?;
+        let (from, to) = (Asn1Time::days_from_now(0).map_err(other)?, Asn1Time::days_from_now(1).map_err(other)?);
+        b.set_serial_number(&serial).map_err(other)?;
+        b.set_not_before(&from).map_err(other)?;
+        b.set_not_after(&to).map_err(other)?;
+        let empty = X509NameBuilder::new().map_err(other)?.build();
+        b.set_subject_name(&empty).map_err(other)?;
+        b.set_issuer_name(&empty).map_err(other)?;
+        b.set_pubkey(&key).map_err(other)?;
+        b.sign(&key, btls::hash::MessageDigest::sha256()).map_err(other)?;
+        Ok(Identity { cert: b.build(), key })
+    }
 }
 
 /// The system's root certificates: the bundle SSL_CERT_FILE names, or the distribution's.
@@ -238,7 +285,7 @@ const TRUST_ANCHORS: [&[u8]; 28] = [
     &[0xd6, 0x79, 0x09, 0x0c], &[0xd6, 0x79, 0x09, 0x0d], &[0xd6, 0x79, 0x09, 0x0f],
 ];
 
-async fn handshake<S>(stream: S, server_name: &str, h: &Hello, verify: bool) -> io::Result<TlsStream<S>>
+async fn handshake<S>(stream: S, server_name: &str, h: &Hello, verify: Verify, identity: Option<&Identity>) -> io::Result<TlsStream<S>>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
 {
@@ -282,15 +329,25 @@ where
     if let Some(limit) = h.record_size_limit {
         b.set_record_size_limit(limit);
     }
-    if verify {
-        let mut store = X509StoreBuilder::new().map_err(other)?;
-        for root in roots()? {
-            store.add_cert(root).map_err(other)?;
+    let check_name = matches!(verify, Verify::Roots);
+    match verify {
+        Verify::Roots => {
+            let mut store = X509StoreBuilder::new().map_err(other)?;
+            for root in roots()? {
+                store.add_cert(root).map_err(other)?;
+            }
+            b.set_verify_cert_store(store.build()).map_err(other)?;
+            b.set_verify(SslVerifyMode::PEER);
         }
-        b.set_verify_cert_store(store.build()).map_err(other)?;
-        b.set_verify(SslVerifyMode::PEER);
-    } else {
-        b.set_verify(SslVerifyMode::NONE);
+        Verify::Nothing => b.set_verify(SslVerifyMode::NONE),
+        // the leaf's key is the one; the chain above it is not asked about
+        Verify::Pinned(pinned) => b.set_verify_callback(SslVerifyMode::PEER, move |_, ctx| {
+            ctx.error_depth() > 0 || ctx.current_cert().and_then(|c| c.public_key().ok()).and_then(|k| k.public_key_to_der().ok()).is_some_and(|k| k == pinned)
+        }),
+    }
+    if let Some(id) = identity {
+        b.set_certificate(&id.cert).map_err(other)?;
+        b.set_private_key(&id.key).map_err(other)?;
     }
     unsafe {
         let ctx = b.as_ptr();
@@ -305,7 +362,7 @@ where
         }
     }
     let mut config = b.build().configure().map_err(other)?;
-    config.set_verify_hostname(verify);
+    config.set_verify_hostname(check_name);
     if let Some(payload) = h.ech {
         config.set_enable_ech_grease(true);
         unsafe { btls_sys::SSL_set_ech_grease_payload_len(config.as_ptr(), payload) };

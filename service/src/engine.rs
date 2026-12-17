@@ -117,7 +117,7 @@ impl Engine {
     /// Go module to run it. What ran before is stopped first, either way.
     async fn start_rust_locked(&self, start: &AdminBgStartRequest) -> bool {
         self.stop_rust().await;
-        let plan = match crate::wg::plan::plan(start) {
+        let mut plan = match crate::wg::plan::plan(start) {
             Ok(plan) => plan,
             Err(why) => {
                 eprintln!("{SERVICE}: the Go engine runs this connect: {why}");
@@ -125,6 +125,11 @@ impl Engine {
             }
         };
         self.unload_locked().await;
+        // WARP's device and peer, with no other tunnel up: the API and the scan reach the network itself
+        if let Err(e) = crate::wg::warp::prepare(&mut plan).await {
+            eprintln!("{SERVICE}: {e}: the Go engine runs this connect");
+            return false;
+        }
         match crate::wg::tunnel::Running::start(plan).await {
             Ok(running) => {
                 let running = Arc::new(running);

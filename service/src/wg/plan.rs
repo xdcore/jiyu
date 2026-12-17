@@ -28,6 +28,20 @@ pub struct Plan {
     pub remote_dns: SocketAddr,
     pub direct_dns: SocketAddr,
     pub rules: Vec<Rule>,
+    /// WARP's options (the unblocker hop's "warp"): its device and peer are found before the start (warp.rs)
+    pub warp: Option<Value>,
+    /// WARP over MASQUE instead of WireGuard: IP packets in capsules on an HTTP/2 stream
+    pub masque: Option<Masque>,
+}
+
+/// MASQUE's edge and TLS; its key is warp.rs's, at the start.
+#[derive(Clone, Debug)]
+pub struct Masque {
+    pub keys: Option<jiyu_net::masque::Keys>,
+    pub edge: SocketAddr,
+    pub server_name: String,
+    pub insecure: bool,
+    pub hello: &'static jiyu_net::tls::Hello,
 }
 
 /// Cloudflare WARP's server key: a WARP config without a fixed address is the WARP scanner's (Go).
@@ -111,6 +125,8 @@ pub fn plan(start: &AdminBgStartRequest) -> Result<Plan, String> {
     let mut plan = match str_of(&s, "builtin-profile") {
         "" => wireguard_config(&start.config_content)?,
         "proton" => proton(&s)?,
+        "warp" => warp(&s),
+        "warp_masque" => warp_masque(&s)?,
         other => return Err(format!("the {other} profile")),
     };
     plan.name = start.config_name.clone();
@@ -121,6 +137,11 @@ pub fn plan(start: &AdminBgStartRequest) -> Result<Plan, String> {
     plan.direct_dns = direct_dns;
     plan.rules = rules;
     Ok(plan)
+}
+
+#[cfg(test)]
+pub fn tests_plan() -> Plan {
+    empty_plan()
 }
 
 fn empty_plan() -> Plan {
@@ -138,6 +159,8 @@ fn empty_plan() -> Plan {
         remote_dns: SocketAddr::from(([1, 1, 1, 1], 53)),
         direct_dns: SocketAddr::from(([1, 1, 1, 1], 53)),
         rules: vec![],
+        warp: None,
+        masque: None,
     }
 }
 
@@ -204,6 +227,40 @@ fn wireguard_config(content: &str) -> Result<Plan, String> {
         mtu: e.get("mtu").and_then(Value::as_u64).unwrap_or(0) as u16,
         ..empty_plan()
     })
+}
+
+/// WARP's profile over WireGuard (config/chain.go addBuiltinProfile: the unblocker hop's options, no
+/// detour): its device, key and peer are crate::wg::warp's, at the start. MTU: the setting's, else
+/// WARP's 1280 (the core's minWarpMTU).
+fn warp(s: &Value) -> Plan {
+    let w = s.get("unblocker").and_then(|u| u.get("warp")).cloned().unwrap_or(Value::Null);
+    let mtu = w.get("mtu").and_then(Value::as_u64).filter(|&m| m > 0).unwrap_or(1280) as u16;
+    // a peer to be found: UDP, so the noise is kept
+    let peer = Peer { host: String::new(), port: 0, public_key: [0; 32], transport: Transport::Udp, server_name: String::new(), hello: None, tricks: Default::default() };
+    Plan { peers: vec![peer], keepalive: Some(jiyu_net::warp::KEEPALIVE), mtu, warp: Some(w), ..empty_plan() }
+}
+
+/// WARP's profile over MASQUE, over HTTP/2 only: HTTP/3 (QUIC), Auto's first try, and ECH are the Go
+/// engine's. The edge is Cloudflare's HTTP/2 one; TLS is the settings' fingerprint's.
+fn warp_masque(s: &Value) -> Result<Plan, String> {
+    let w = s.get("unblocker").and_then(|u| u.get("warp")).cloned().unwrap_or(Value::Null);
+    let m = w.get("masque").cloned().unwrap_or(Value::Null);
+    if str_of(&m, "vhttp") != "h2" {
+        return Err("WARP MASQUE over HTTP/3 (only HTTP/2 runs in Rust)".into());
+    }
+    if bool_of(&m, "ech-enabled") {
+        return Err("WARP MASQUE with ECH".into());
+    }
+    let hello = jiyu_net::tls::hello(str_of(s, "tls-fingerprint")).ok_or("WARP MASQUE with a fingerprint only uTLS has")?;
+    let server_name = match str_of(&m, "server-name").trim() {
+        "" => jiyu_net::masque::SERVER_NAME.to_string(),
+        name => name.to_string(),
+    };
+    let masque = Masque { keys: None, edge: jiyu_net::masque::h2_edge(), server_name, insecure: bool_of(&m, "tls-insecure"), hello };
+    let mtu = w.get("mtu").and_then(Value::as_u64).filter(|&m| m > 0).unwrap_or(1280) as u16;
+    // the edge, over TCP: no WireGuard noise
+    let peer = Peer { host: masque.edge.ip().to_string(), port: masque.edge.port(), public_key: [0; 32], transport: Transport::Tcp, server_name: String::new(), hello: None, tricks: Default::default() };
+    Ok(Plan { peers: vec![peer], mtu, warp: Some(w), masque: Some(masque), ..empty_plan() })
 }
 
 /// Proton's profile (config/proton.go protonEndpoint): its ways, in the order its pick tries them.
@@ -276,6 +333,25 @@ mod tests {
         let mut proxy = start(vpn(), wg(peer.clone()));
         proxy.proxy_only = true;
         assert!(plan(&proxy).is_err());
+    }
+
+    #[test]
+    fn warp_over_wireguard_and_masque() {
+        let mut s = vpn();
+        s["builtin-profile"] = json!("warp");
+        s["unblocker"] = json!({"warp": {"endpoint": "scan"}});
+        let p = plan(&start(s.clone(), json!({}))).unwrap();
+        assert!(p.warp.is_some() && p.masque.is_none() && p.noise.is_some(), "WireGuard: its peer found at the start, with the noise");
+        assert_eq!((p.mtu, p.keepalive), (1280, Some(25)));
+        s["builtin-profile"] = json!("warp_masque");
+        assert!(plan(&start(s.clone(), json!({}))).is_err_and(|e| e.contains("HTTP/3")), "Auto and HTTP/3: Go's");
+        s["unblocker"]["warp"]["masque"] = json!({"vhttp": "h2", "server-name": "a.example"});
+        let p = plan(&start(s.clone(), json!({}))).unwrap();
+        let m = p.masque.unwrap();
+        assert_eq!((m.server_name.as_str(), m.edge.to_string().as_str(), m.hello.name), ("a.example", "162.159.198.2:443", "hellofirefox_148"));
+        assert!(p.noise.is_none(), "over TCP: no WireGuard noise");
+        s["unblocker"]["warp"]["masque"]["ech-enabled"] = json!(true);
+        assert!(plan(&start(s, json!({}))).is_err());
     }
 
     #[test]

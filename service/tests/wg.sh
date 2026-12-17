@@ -10,6 +10,7 @@ if [ "${WG_TEST_INNER:-}" != 1 ]; then
   cd "$(dirname "$0")/../.."
   export PATH="$HOME/.cargo/bin:$PATH"
   cargo build -q -p jiyu-service --bins --example probe
+  cargo build -q -p jiyu-net --example masque_edge
   export WG="${WG:-wg}" root="$PWD" mode="${1:-rust}" work="$(mktemp -d)"
   trap 'rm -rf "$work"' EXIT
   mkdir -p "$work/data" "$work/run" "$work/empty" "$work/www"
@@ -184,6 +185,42 @@ if [ "$mode" = rust ]; then
   check "web through Stealth in fragments" '[ "$(curl -s -m 5 http://203.0.113.80:8080/hello)" = hello ]'
   check "on the Rust engine, Firefox's TLS" "grep -q 'over TLS (hellofirefox_148)' '$work/service.log'"
   echo "download MB/s over Stealth, Firefox, fragments: $(speed)"
+  $probe stop
+
+  echo "--- WARP over WireGuard (a kept device: its peer given, then a scan's)"
+  cat >"$work/data/warp.json" <<EOF
+{"devices":[{"id":"d","token":"t","private_key":"$client_key","license":"","v4":"10.8.0.2","v6":"","peer_key":"$server_pub","host":"","peer_v4":"10.99.0.1:0","peer_v6":"","ports":[51820]}]}
+EOF
+  chmod 600 "$work/data/warp.json"
+  warp_settings() { # the unblocker hop's warp options
+    echo "{\"enable-tun\":true,\"chain-status\":\"off\",\"remote-dns-address\":\"udp://203.0.113.53\",\"wireguard-noise\":{\"level\":\"dht\"},\"builtin-profile\":\"$1\",\"unblocker\":{\"warp\":$2}}"
+  }
+  export CONFIG='{}' SETTINGS="$(warp_settings warp '{"endpoint":"custom","clean-ip":"10.99.0.1","clean-port":51820}')"
+  $probe start
+  check "web through WARP" '[ "$(curl -s -m 5 http://203.0.113.80:8080/hello)" = hello ]'
+  check "on the Rust engine, the given peer" "grep -q 'WARP: peer 10.99.0.1:51820' '$work/service.log'"
+  $probe stop
+  export SETTINGS="$(warp_settings warp '{"endpoint":"scan","scanner":{"cidrs":["10.99.0.1/32"],"ports":[51819,51820],"count":16,"timeout":500}}')"
+  $probe start
+  check "web through WARP, a scan's peer" '[ "$(curl -s -m 5 http://203.0.113.80:8080/hello)" = hello ]'
+  check "the scan ran" "grep -q 'WARP: scanning' '$work/service.log'"
+  check "its peer kept for the next connect" "grep -q '\"last\":\"10.99.0.1:51820\"' '$work/data/warp.json'"
+  $probe stop
+
+  echo "--- WARP over MASQUE (HTTP/2)"
+  $S ip addr add 162.159.198.2/32 dev lo
+  $S "$root/target/debug/examples/masque_edge" 162.159.198.2:443 "$work/edge.key" 2>"$work/edge.log" &
+  bg="$bg $!"
+  sleep 0.5
+  ec=$(openssl ecparam -name prime256v1 -genkey -noout -outform DER | base64 -w0)
+  cat >"$work/data/warp.json" <<EOF
+{"masque":[{"license":"","private":"$ec","edge_key":"$(cat "$work/edge.key")","v4":"10.8.0.2","v6":"","id":"m","token":"t"}]}
+EOF
+  export SETTINGS="$(warp_settings warp_masque '{"masque":{"vhttp":"h2"}}')"
+  $probe start
+  check "a ping through MASQUE" 'ping -c 2 -W 3 198.51.100.77 >/dev/null'
+  check "on the Rust engine, HTTP/2" "grep -q 'over MASQUE, HTTP/2' '$work/service.log'"
+  check "the edge took cf-connect-ip with the device's certificate" "grep -q 'connect CONNECT cf-connect-ip' '$work/edge.log'"
   $probe stop
 
   echo "--- a rebind after unanswered handshakes"
