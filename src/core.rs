@@ -1,4 +1,4 @@
-//! The Go core (hiddify-core) as the current app runs it on Linux: `HiddifyCli core` in a process of
+//! The Go core (hiddify-core) as the current app runs it on Linux: `JiyuCli core` in a process of
 //! its own for profiles and settings, and Jiyu's own VPN service for the tunnel itself, all over
 //! the core's gRPC API (hcore_service.proto). Mirrors hiddify-app-main's
 //! core_interface_desktop.dart and core_interface_desktop_tun.dart.
@@ -80,15 +80,15 @@ async fn service() -> Result<(Channel, Secret), String> {
 
 fn cli_path() -> PathBuf {
     // the core Jiyu's package installs; JIYU_CORE for another build of it (with the same SERVICE_TITLE)
-    std::env::var_os("JIYU_CORE").map(PathBuf::from).unwrap_or_else(|| "/opt/jiyu/HiddifyCli".into())
+    std::env::var_os("JIYU_CORE").map(PathBuf::from).unwrap_or_else(|| "/opt/jiyu/JiyuCli".into())
 }
 
 impl Core {
-    /// Starts `HiddifyCli core` and waits until its gRPC server answers.
+    /// Starts `JiyuCli core` and waits until its gRPC server answers.
     pub async fn start() -> Result<Self, String> {
         let cli = cli_path();
         if !cli.exists() {
-            return Err(format!("Core not found at {} (set JIYU_CORE).", cli.display()));
+            return Err(format!("Jiyu's core is not installed ({}): install Jiyu's .deb.", cli.display()));
         }
         let base = crate::store::data_dir();
         let (work, temp) = (base.join("working"), base.join("tmp"));
@@ -104,7 +104,7 @@ impl Core {
             // shortcut: plain gRPC on localhost (GRPC_NORMAL_INSECURE); move to mTLS (mode 1) as the current app does
             .args(["--mode", "3"])
             .args(["--owner-pid", &std::process::id().to_string()])
-            // HiddifyCli finds its library as ./lib/hiddify-core.so
+            // JiyuCli finds its library as ./lib/jiyu-core.so
             .current_dir(cli.parent().unwrap_or(std::path::Path::new("/")))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -148,6 +148,11 @@ impl Core {
 
     /// Gives this core the settings, without the TUN, which the VPN service owns: it builds profiles
     /// and downloads through the fetch routes with them.
+    /// The core's own API, for calls of a module of their own (crate::proton).
+    pub fn client(&self) -> CoreClient<Channel> {
+        self.fg.clone()
+    }
+
     pub async fn apply(&self, settings: &Settings) -> Result<(), String> {
         let request = ChangeHiddifySettingsRequest { hiddify_settings_json: settings.core_json(false) };
         self.fg.clone().change_hiddify_settings(request).await.map(|_| ()).map_err(|e| e.message().to_string())
@@ -203,6 +208,18 @@ impl Core {
         let request = hcore::ArgoServersRequest { config: config.into(), region: region.into(), test };
         let res = self.fg.clone().argo_servers(request).await.map_err(|e| e.message().to_string())?.into_inner();
         Ok((res.results.into_iter().map(|r| (r.id, r.latency_ms)).collect(), res.error))
+    }
+
+    /// One server of Psiphon's lists, by IP: its delay in ms through a Psiphon pinned to it, built in
+    /// the core from the settings it was given last (-1 when it did not work), and why it failed.
+    pub async fn test_psiphon_server(&self, ip: &str) -> (i32, String) {
+        match self.fg.clone().test_psiphon_server(hcore::UrlTestRequest { tag: ip.into(), ..Default::default() }).await {
+            Ok(res) => {
+                let info = res.into_inner();
+                if info.error.is_empty() && info.url_test_delay > 0 { (info.url_test_delay, String::new()) } else { (-1, info.error) }
+            }
+            Err(e) => (-1, e.message().to_string()),
+        }
     }
 
     /// Connects a profile through the installed VPN service, as the current app does on Linux in

@@ -39,6 +39,39 @@ export struct UtlsChoice {
     label: string,
 }
 
+// A Psiphon server of the Psiphon page: detail is its country and protocols, state "", "testing", "ok"
+// or "fail", result "123 ms" or "✗", error why its test failed; runs: it runs the protocol set.
+export struct PsiphonServerRow {
+    ip: string,
+    detail: string,
+    state: string,
+    result: string,
+    error: string,
+    runs: bool,
+}
+
+// A line of Settings > Proton's server list (src/proton.rs Row): a country, one of its servers, or one of a
+// server's physical servers; state is the last test's ("", "testing", "ok", "failed"), result the protocols
+// that answered.
+export struct ProtonRow {
+    kind: string,
+    id: string,
+    server: string,
+    title: string,
+    detail: string,
+    state: string,
+    result: string,
+    picked: bool,
+    expandable: bool,
+    expanded: bool,
+}
+
+// A CDN Psiphon's domain fronting may go through, ticked when it does.
+export struct PsiphonCdn {
+    name: string,
+    on: bool,
+}
+
 // An Argo server of the Argo page: state is "", "testing", "ok" or "fail".
 export struct ArgoServerRow {
     name: string,
@@ -126,6 +159,12 @@ export global Icons {
     out property <string> refresh: "M 17.67 6.33 C 16.03 4.73 13.69 3.8 11.16 4.03 C 7.5 4.41 4.5 7.41 4.08 11.06 C 3.52 15.89 7.27 20.02 12 20.02 C 15.19 20.02 17.95 18.14 19.22 15.42 C 19.55 14.77 19.03 14.02 18.33 14.02 C 17.95 14.02 17.58 14.2 17.44 14.53 C 16.31 16.97 13.59 18.52 10.64 17.86 C 8.39 17.34 6.61 15.56 6.14 13.31 C 5.3 9.42 8.25 6 12 6 C 13.64 6 15.14 6.7 16.22 7.78 L 14.72 9.28 C 14.06 9.94 14.53 11.02 15.42 11.02 L 18.98 11.02 C 19.55 11.02 20.02 10.55 20.02 9.98 L 20.02 6.42 C 20.02 5.53 18.94 5.06 18.28 5.72 Z M 24 24";
     out property <string> speed: "M 19.45 9.98 C 19.27 10.31 19.22 10.69 19.41 11.02 C 19.64 11.58 19.83 12.19 19.92 12.8 C 20.16 14.44 19.92 16.08 19.22 17.53 C 19.03 17.86 18.7 18.09 18.33 18.05 L 5.67 18.05 C 5.3 18.09 4.97 17.86 4.78 17.53 C 3.47 14.91 3.75 11.72 5.44 9.33 C 7.17 6.94 10.08 5.67 12.98 6.05 C 13.73 6.14 14.44 6.33 15.09 6.61 C 15.42 6.8 15.8 6.75 16.12 6.56 C 16.41 6.33 16.59 6 16.55 5.62 C 16.5 5.25 16.27 4.92 15.94 4.78 C 12 3.09 7.36 4.12 4.5 7.36 C 1.64 10.59 1.17 15.28 3.33 18.98 C 3.7 19.59 4.36 20.02 5.06 20.02 L 18.94 20.02 C 19.64 20.02 20.3 19.64 20.67 18.98 C 22.22 16.27 22.41 12.98 21.19 10.12 C 21.05 9.8 20.72 9.56 20.39 9.52 C 20.02 9.52 19.64 9.7 19.45 9.98 Z M 10.59 12.61 C 9.8 13.36 9.8 14.62 10.59 15.42 C 11.39 16.22 12.66 16.22 13.41 15.42 L 19.08 6.94 Z M 24 24";
     out property <string> bolt: "M 10.69 21 C 10.31 21 10.03 20.67 10.08 20.34 L 11.02 14.02 L 7.5 14.02 C 6.61 14.02 7.17 13.27 7.17 13.22 C 8.44 10.97 10.36 7.69 12.84 3.28 C 12.94 3.09 13.12 3 13.36 3 C 13.69 3 13.97 3.33 13.92 3.66 L 13.03 9.98 L 16.5 9.98 C 16.92 9.98 17.16 10.17 16.92 10.64 C 13.64 16.41 11.72 19.73 11.16 20.72 C 11.06 20.91 10.88 21 10.69 21 Z M 24 24";
+    // the WARP page: Material's cloud, on a 24 grid
+    out property <string> warp: "M19.35 10.04C18.67 6.59 15.64 4 12 4 9.11 4 6.6 5.64 5.35 8.04 2.34 8.36 0 10.91 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96z";
+    // Proton's mark (hiddify-app assets/images/proton.svg), on a 24 grid
+    out property <string> proton: "M3.83 2 H13.47 A6.72 6.72 0 0 1 13.47 15.43 H7.92 Q5 15.72 3.83 18.94 V16.89 C3.83 13.97 5.58 11.78 9.09 11.78 H12.44 A3.07 3.07 0 0 0 12.44 5.65 H7.92 V8.72 H3.83 Z M7.92 15.43 Q5 15.72 3.83 18.94 V19.37 H7.92 Z M3.83 19.37 H7.92 V22 H3.83 Z";
+    // Psiphon's P (its Android app's status_icon_connected.xml), centred on a 341 grid
+    out property <string> psiphon: "M278.79,10.43l-1.6,-0.7 -208.84,-0.05c-0.93,-0.1 -1.55,0.34 -2.3,0.77 -2.27,1.3 -9.69,10.15 -11.84,12.73 -3,3.59 -5.94,7.5 -8.63,11.33 -0.91,1.3 -8.9,13.06 -8.27,13.6h82.14l-33.06,269.72c14.52,7.24 30.56,10.8 46.48,13.58 3.72,-26.25 5.16,-53 8.12,-79.43l6.11,-6.17 105.53,-0.42c10.14,-7.95 18.85,-17.48 28.36,-26.15l1.13,-3.47 22.2,-172.48c-6.95,-12.14 -16.5,-22.32 -25.52,-32.86ZM251.49,72.26l-14.78,111.91c-0.53,3.52 -3.72,5.46 -5.96,7.86l-74.88,0.44c-4.01,-0.53 -6.52,-5.79 -5.71,-9.62l14.75,-112.69c0.75,-2.72 4.37,-5.49 6.51,-7.31l73.58,-0.2c3.68,0.49 7.29,5.87 6.49,9.61Z";
     // Argo's mark (hiddify-app assets/images/argo.svg), on a 72 grid from -4.5 (its own is -5, -4)
     out property <string> argo: "M55.4,19.3c-1.3,-2.6 -3,-5.2 -5,-7.7c-1.1,-1.3 -2.3,-2.5 -3.5,-3.6c4.6,1.8 8.4,3.3 8.6,3.4C55.6,11.4 55.8,14.6 55.4,19.3L55.4,19.3zM34.8,3.4c4.3,2.3 8.5,6.5 11.7,12c4.2,7.3 5.5,15 3.9,20.5c-1.7,-4.9 -4.5,-10 -8.5,-14.7C34.9,12.8 26.1,7.7 18.4,6.6C24.4,4.3 30.6,2 30.9,2C31,2 32.5,2.5 34.8,3.4L34.8,3.4zM29.1,62c-17.5,-6.8 -21.9,-29.8 -22.8,-42.3c6.3,2.6 12.8,8.5 17.5,16.6C29.1,45.3 30.8,54.9 29.1,62L29.1,62zM6.2,16.6c-0.1,-3.2 0,-5.2 0.1,-5.3c0.1,-0.1 3.5,-1.5 7.7,-3.1C21.8,9 30.8,15.7 36.9,26.1c6.7,11.6 7.6,24.2 2.8,31c0.2,-7.9 -3.4,-17.5 -10.5,-25.9C22.3,23.1 13.8,17.9 6.2,16.6L6.2,16.6z";
     // MHR's Google G (hiddify-app assets/images/google_g.svg), on a 58 grid from -5
@@ -617,9 +656,11 @@ component TrickField inherits Field {
     in property <bool> enabled: true;
     in property <bool> valid: true;
     in property <string> hint;
+    in property <string> placeholder;
     callback edited();
     LineEdit {
         enabled: root.enabled;
+        placeholder-text: root.placeholder;
         text <=> root.text;
         edited => { root.edited(); }
     }
@@ -862,6 +903,162 @@ component ArgoRow inherits Rectangle {
     }
 }
 
+// A Psiphon server: its address, what it offers, its test result and a check while it is the pin.
+component PsiphonRow inherits Rectangle {
+    in property <string> ip;
+    in property <string> detail;
+    in property <string> state;
+    in property <string> result;
+    in property <string> error;
+    in property <bool> selected;
+    // it runs the protocol set: a server that does not is dimmed and cannot be picked
+    in property <bool> runs;
+    callback clicked();
+    height: max(48px, lay.preferred-height);
+    opacity: root.runs || root.selected ? 1 : 0.5;
+    background: Theme.surface;
+    border-radius: 14px;
+    border-width: 1px;
+    border-color: root.selected || row.has-hover ? Theme.accent : Theme.border;
+    drop-shadow-color: root.selected ? Theme.accent.with-alpha(0.4) : transparent;
+    drop-shadow-blur: 14px;
+    row := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { if root.runs || root.selected { root.clicked(); } }
+    }
+    lay := HorizontalLayout {
+        padding: 9px;
+        padding-left: 14px;
+        spacing: 10px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            Text {
+                text: root.ip;
+                color: root.selected ? Theme.accent : Theme.text;
+                font-weight: root.selected ? 700 : 400;
+                overflow: elide;
+            }
+            Text {
+                text: root.detail;
+                color: Theme.muted;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+            if root.error != "": Text {
+                text: root.error;
+                color: Theme.danger;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            Text {
+                text: root.state == "testing" ? "…" : root.result;
+                color: root.state == "ok" ? Theme.ok : root.state == "fail" ? Theme.danger : Theme.muted;
+                font-size: 13px;
+                font-weight: 700;
+            }
+        }
+        if root.selected: VerticalLayout {
+            alignment: center;
+            Check { }
+        }
+    }
+}
+
+// A line of Settings > Proton's server list: a country's header, a server, or one of its physical servers.
+component ProtonListRow inherits Rectangle {
+    in property <ProtonRow> item;
+    in property <bool> testing;
+    callback clicked();
+    callback toggle();
+    callback test();
+    height: max(48px, lay.preferred-height);
+    background: Theme.surface;
+    border-radius: 14px;
+    border-width: 1px;
+    border-color: root.item.picked || ta.has-hover ? Theme.accent : Theme.border;
+    drop-shadow-color: root.item.picked ? Theme.accent.with-alpha(0.4) : transparent;
+    drop-shadow-blur: 14px;
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    lay := HorizontalLayout {
+        padding: 9px;
+        padding-left: root.item.kind == "physical" ? 32px : 14px;
+        spacing: 10px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            Text {
+                text: root.item.title;
+                color: root.item.picked ? Theme.accent : Theme.text;
+                font-weight: root.item.picked || root.item.kind == "country" ? 700 : 400;
+                overflow: elide;
+            }
+            if root.item.detail != "": Text {
+                text: root.item.detail;
+                color: Theme.muted;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+        }
+        if root.item.kind == "server": VerticalLayout {
+            alignment: center;
+            Text {
+                text: root.item.state == "testing" ? "…" : root.item.state == "failed" ? "No answer" : root.item.state == "ok" ? root.item.result + " Works" : "";
+                color: root.item.state == "ok" ? Theme.ok : root.item.state == "failed" ? Theme.danger : Theme.muted;
+                font-size: 13px;
+                font-weight: 700;
+            }
+        }
+        if root.item.kind != "physical": VerticalLayout {
+            alignment: center;
+            IconTile {
+                width: 30px;
+                height: 30px;
+                icon: Icons.speed;
+                opacity: root.testing ? 0.4 : 1;
+                active: tt.has-hover && !root.testing;
+                tt := TouchArea {
+                    mouse-cursor: root.testing ? default : pointer;
+                    clicked => { if !root.testing { root.test(); } }
+                }
+            }
+        }
+        if root.item.picked: VerticalLayout {
+            alignment: center;
+            Check { }
+        }
+        if root.item.kind == "country" || root.item.expandable: VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 26px;
+                height: 26px;
+                Path {
+                    width: 18px;
+                    height: 18px;
+                    viewbox-width: 24;
+                    viewbox-height: 24;
+                    commands: root.item.expanded ? "M 5 9 L 12 16 L 19 9" : "M 9 5 L 16 12 L 9 19";
+                    stroke: Theme.accent;
+                    stroke-width: 2px;
+                    fill: transparent;
+                }
+                TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.toggle(); }
+                }
+            }
+        }
+    }
+}
+
 export component AppWindow inherits Window {
     title: "Jiyu";
     icon: @image-url("../assets/icon.png");
@@ -879,13 +1076,13 @@ export component AppWindow inherits Window {
     // 0 home, 1 settings, 2 config, 3 traffic
     in-out property <int> page: 0;
     in-out property <bool> menu-open: false;
-    // in settings: -1 the list of sections, 0 general, 1 DNS, 2 UDP noise, 3 routing, 5 MHR, 6 inbound, 7 fragment, 8 uTLS, 9 Argo; the menu always opens the list
+    // in settings: -1 the list of sections, 0 general, 1 DNS, 2 UDP noise, 3 routing, 5 MHR, 6 inbound, 7 fragment, 8 uTLS, 9 Argo, 10 WARP, 11 Psiphon, 12 Proton; the menu always opens the list
     in-out property <int> section: -1;
-    // the Argo page was opened from Home's built-in profile: its back goes there
+    // a built-in profile's page was opened from Home's Edit: its back goes there
     in-out property <bool> argo-back-home;
     property <bool> in-section: root.page == 1 && root.section >= 0;
     // 4 is a rule of the routing page, whose back goes to the routing page
-    property <[string]> section-titles: ["GENERAL", "DNS", "UDP NOISE", "ROUTING", "RULE", "MHR", "INBOUND", "FRAGMENT", "UTLS", "ARGO"];
+    property <[string]> section-titles: ["GENERAL", "DNS", "UDP NOISE", "ROUTING", "RULE", "MHR", "INBOUND", "FRAGMENT", "UTLS", "ARGO", "WARP", "PSIPHON", "PROTON"];
 
     // home
     in property <[string]> profiles;
@@ -909,6 +1106,8 @@ export component AppWindow inherits Window {
     callback delete-profile();
     // Home's tab: true while the built-in profiles are open (Argo's)
     in property <bool> profile-builtin;
+    // the built-in profile picked (warp, psiphon, proton or argo): its icon, and its page for Edit
+    in property <string> profile-builtin-key;
     callback profile-tab(bool);
     // the profile dialog: -1 adds a profile, else edits that one
     in-out property <int> editing: -1;
@@ -956,6 +1155,133 @@ export component AppWindow inherits Window {
     in-out property <int> argo-route;
     in-out property <int> argo-region;
     in property <[string]> region-labels;
+    // WARP (section 10): numbers as text, "" the default; tunnel 0 WireGuard 1 MASQUE; endpoint 0
+    // Cloudflare's 1 scan 2 custom (warp-ip and warp-port); masque-http 0 auto 1 HTTP/3 2 HTTP/2
+    in-out property <int> warp-tunnel;
+    in-out property <string> warp-license;
+    in-out property <int> warp-endpoint;
+    in-out property <string> warp-ip;
+    in-out property <string> warp-port;
+    in-out property <string> warp-mtu;
+    in-out property <string> warp-scan-rtt;
+    in-out property <string> warp-scan-timeout;
+    in-out property <string> warp-scan-count;
+    in-out property <string> warp-scan-concurrency;
+    in-out property <string> warp-scan-ports;
+    in-out property <string> warp-scan-cidrs;
+    in-out property <int> masque-http;
+    in-out property <string> masque-sni;
+    in-out property <bool> masque-ech;
+    in-out property <string> masque-ech-config;
+    in-out property <string> masque-ech-query;
+    in-out property <bool> masque-ipv6;
+    in-out property <string> masque-udp-timeout;
+    in-out property <string> masque-keepalive;
+    in-out property <string> masque-packet-size;
+    in-out property <string> masque-reconnect;
+    in-out property <bool> masque-insecure;
+
+    // Psiphon (section 11): region and protocol as indexes of their labels (protocol 0 Auto), the
+    // server list route as one of route-labels, the CDNs ticked, or the user's own edges and names
+    in property <[string]> psiphon-region-labels;
+    in-out property <int> psiphon-region;
+    in property <[string]> psiphon-protocol-labels;
+    in-out property <int> psiphon-protocol;
+    in-out property <string> psiphon-conduit;
+    in-out property <int> psiphon-route;
+    in property <[PsiphonCdn]> psiphon-cdns;
+    in-out property <string> psiphon-edges;
+    in-out property <string> psiphon-names;
+    callback psiphon-cdn-toggled(int, bool);
+    // its servers: the region's of the list the app got; auto while none is pinned
+    in property <[PsiphonServerRow]> psiphon-servers;
+    in property <bool> psiphon-auto: true;
+    in property <string> psiphon-pinned;
+    in property <string> psiphon-pin-note;
+    in property <string> psiphon-count;
+    in property <string> psiphon-list-status;
+    in property <string> psiphon-error;
+    in property <bool> psiphon-busy;
+    in property <bool> psiphon-testing;
+    in property <string> psiphon-progress;
+    in property <bool> psiphon-tested;
+    in-out property <bool> psiphon-hide-failed;
+    callback psiphon-open();
+    callback psiphon-get-list();
+    callback psiphon-test-all();
+    callback psiphon-stop();
+    callback psiphon-clear();
+    callback psiphon-pin(string);
+    callback psiphon-filter();
+
+    // Home's quick settings (src/store.rs Chain): one hop around the profile that connects, extra security
+    // after it or the unblocker before it. Changes call settings-changed().
+    // index of chain-status-labels: Off, Extra security, Unblocker
+    in-out property <int> chain-status;
+    in property <[string]> chain-status-labels;
+    // index of chain-mode-labels, the hop's modes (built-in profiles' ways, and Config: the config picked last)
+    in-out property <int> chain-mode;
+    in property <[string]> chain-mode-labels;
+    // the settings section of the hop's mode, -1 none (Config)
+    in property <int> chain-edit-section: -1;
+    in property <string> chain-note;
+
+    // Settings > Proton (src/proton.rs). Signed out: the login form, then the 2FA code when Proton asks;
+    // the CAPTCHA opens in a window of its own (proton-captcha while it is open).
+    in property <bool> proton-signed-in;
+    in property <bool> proton-busy;
+    in property <bool> proton-captcha;
+    in property <bool> proton-two-factor;
+    in property <string> proton-error;
+    // "Proton could not be reached: this is the list saved on …", or ""
+    in property <string> proton-saved-note;
+    // the username, or "Guest"; "Plan: …" or ""
+    in property <string> proton-account;
+    in property <string> proton-plan;
+    // index of ["Auto", "UDP", "TCP", "Stealth"]
+    in-out property <int> proton-protocol;
+    in property <[string]> proton-protocol-labels;
+    in property <string> proton-protocol-note;
+    // "Auto", then the protocol's ports; hidden with protocol Auto
+    in property <[string]> proton-port-labels;
+    in-out property <int> proton-port;
+    in property <string> proton-port-note;
+    // Stealth's SNI, shown with protocol Auto or Stealth; "" is Proton's name for each server
+    in-out property <string> proton-server-name;
+    // index of route-labels
+    in-out property <int> proton-route;
+    in property <string> proton-route-note;
+    // Auto location picked
+    in property <bool> proton-auto;
+    in property <bool> proton-testing;
+    in property <bool> proton-has-servers;
+    in-out property <bool> proton-hide-failed;
+    in-out property <string> proton-query;
+    in property <[ProtonRow]> proton-rows;
+    callback proton-open();
+    callback proton-login(string, string);
+    callback proton-send-code(string);
+    callback proton-refresh();
+    // after the page asked "Log out of Proton on this device?"
+    callback proton-logout();
+    callback proton-pick-auto();
+    // a server's id, and one of its physical servers' or "" for its default
+    callback proton-pick(string, string);
+    callback proton-test-all();
+    // a country row's id (every server of it), or a server's id
+    callback proton-test-country(string);
+    callback proton-test-server(string);
+    // a country or server row opened or closed: its kind and id
+    callback proton-toggle(string, string);
+    // the query or hide-failed changed
+    callback proton-filter();
+    // the login form's boxes (the password is cleared once sent), and the log out question
+    property <string> proton-user;
+    property <string> proton-pass;
+    property <bool> proton-pass-shown;
+    property <string> proton-code;
+    property <bool> confirm-proton-logout;
+
     // Argo's servers
     in property <[ArgoServerRow]> argo-servers;
     in property <bool> argo-auto;
@@ -978,8 +1304,13 @@ export component AppWindow inherits Window {
     callback argo-filter();
     callback open-url(string);
     // the page opens: Rust loads the list when it has none
-    changed section => { if root.page == 1 && root.section == 9 { root.argo-open(); } }
-    changed page => { if root.page == 1 && root.section == 9 { root.argo-open(); } }
+    changed section => { root.section-opened(); }
+    changed page => { root.section-opened(); }
+    function section-opened() {
+        if root.page == 1 && root.section == 9 { root.argo-open(); }
+        if root.page == 1 && root.section == 11 { root.psiphon-open(); }
+        if root.page == 1 && root.section == 12 { root.proton-open(); }
+    }
 
     // settings
     in-out property <bool> start-on-login;
@@ -1091,6 +1422,10 @@ export component AppWindow inherits Window {
     pure function port-ok(t: string) -> bool {
         return t.is-float() && t.to-float() >= 1 && t.to-float() <= 65535 && Math.mod(t.to-float(), 1) == 0;
     }
+    // empty (the default), or a whole number from lo to hi
+    pure function int-ok(t: string, lo: float, hi: float) -> bool {
+        return t == "" || (t.is-float() && t.to-float() >= lo && t.to-float() <= hi && Math.mod(t.to-float(), 1) == 0);
+    }
 
     // traffic: the connections, or each program's with its own (traffic-programs), sorted by Rust
     in property <[TrafficRow]> traffic;
@@ -1111,7 +1446,7 @@ export component AppWindow inherits Window {
             }
             if root.in-section: BackButton {
                 clicked => {
-                    if root.section == 9 && root.argo-back-home {
+                    if root.argo-back-home {
                         root.page = 0;
                         root.section = -1;
                         root.argo-back-home = false;
@@ -1178,8 +1513,34 @@ export component AppWindow inherits Window {
                 }
                 HorizontalLayout {
                     spacing: 8px;
-                    // Argo is the only built-in profile so far
-                    if root.profile-builtin: VerticalLayout {
+                    if root.profile-builtin && root.profile-builtin-key == "warp": VerticalLayout {
+                        alignment: center;
+                        IconTile { icon: Icons.warp; }
+                    }
+                    if root.profile-builtin && root.profile-builtin-key == "psiphon": VerticalLayout {
+                        alignment: center;
+                        IconTile {
+                            icon: Icons.psiphon;
+                            grid: 341;
+                        }
+                    }
+                    if root.profile-builtin && root.profile-builtin-key == "proton": VerticalLayout {
+                        alignment: center;
+                        IconTile { icon: Icons.proton; }
+                    }
+                    if root.profile-builtin && root.profile-builtin-key == "mhr": VerticalLayout {
+                        alignment: center;
+                        IconTile {
+                            icon: Icons.mhr;
+                            grid: 58;
+                            origin: -5;
+                        }
+                    }
+                    if root.profile-builtin && root.profile-builtin-key == "fragment": VerticalLayout {
+                        alignment: center;
+                        IconTile { icon: Icons.fragment; }
+                    }
+                    if root.profile-builtin && root.profile-builtin-key == "argo": VerticalLayout {
                         alignment: center;
                         IconTile {
                             icon: Icons.argo;
@@ -1229,7 +1590,7 @@ export component AppWindow inherits Window {
                                             if root.profile-builtin {
                                                 // a built-in profile is locked: its settings are its page
                                                 root.page = 1;
-                                                root.section = 9;
+                                                root.section = root.profile-builtin-key == "warp" ? 10 : root.profile-builtin-key == "psiphon" ? 11 : root.profile-builtin-key == "proton" ? 12 : root.profile-builtin-key == "mhr" ? 5 : root.profile-builtin-key == "fragment" ? 7 : 9;
                                                 root.argo-back-home = true;
                                             } else {
                                                 root.edit-profile();
@@ -1672,6 +2033,25 @@ export component AppWindow inherits Window {
                     icon-origin: -5;
                     description: "Your Google Apps Script: a way to update subscriptions when only Google is reachable";
                     clicked => { root.section = 5; }
+                }
+                SectionRow {
+                    title: "WARP";
+                    icon: Icons.warp;
+                    description: "Cloudflare WARP: tunnel, license, endpoint, scanner, MASQUE";
+                    clicked => { root.section = 10; }
+                }
+                SectionRow {
+                    title: "Psiphon";
+                    icon: Icons.psiphon;
+                    icon-grid: 341;
+                    description: "Region, protocol, domain fronting, its servers";
+                    clicked => { root.section = 11; }
+                }
+                SectionRow {
+                    title: "Proton";
+                    icon: Icons.proton;
+                    description: "Account, servers, protocol";
+                    clicked => { root.section = 12; }
                 }
                 SectionRow {
                     title: "Argo";
@@ -2600,8 +2980,652 @@ export component AppWindow inherits Window {
                         test => { root.argo-test(s.name); }
                     }
                 }
+                if root.section == 12 && (root.proton-busy || root.proton-captcha): Card {
+                    if root.proton-busy: ProgressIndicator {
+                        height: 4px;
+                        indeterminate: true;
+                    }
+                    if root.proton-captcha: Note {
+                        text: "Solve the CAPTCHA in its window.";
+                    }
+                }
+                if root.section == 12 && (root.proton-error != "" || root.proton-saved-note != ""): Card {
+                    if root.proton-error != "": Note {
+                        danger: true;
+                        text: root.proton-error;
+                    }
+                    if root.proton-error != "" && root.proton-signed-in && !root.proton-busy: Button {
+                        text: "Try again";
+                        clicked => { root.proton-refresh(); }
+                    }
+                    if root.proton-saved-note != "": Note {
+                        text: root.proton-saved-note;
+                    }
+                }
+                if root.section == 12 && !root.proton-signed-in && !root.proton-two-factor: Card {
+                    Field {
+                        label: "Username or email";
+                        LineEdit {
+                            text <=> root.proton-user;
+                        }
+                    }
+                    Field {
+                        label: "Password";
+                        HorizontalLayout {
+                            spacing: 8px;
+                            LineEdit {
+                                horizontal-stretch: 1;
+                                text <=> root.proton-pass;
+                                input-type: root.proton-pass-shown ? InputType.text : InputType.password;
+                                accepted => {
+                                    if !root.proton-busy && root.proton-user != "" && root.proton-pass != "" {
+                                        root.proton-login(root.proton-user, root.proton-pass);
+                                        root.proton-pass = "";
+                                    }
+                                }
+                            }
+                            Button {
+                                text: root.proton-pass-shown ? "Hide" : "Show";
+                                clicked => { root.proton-pass-shown = !root.proton-pass-shown; }
+                            }
+                        }
+                    }
+                    Button {
+                        text: "Log in";
+                        primary: true;
+                        enabled: !root.proton-busy && root.proton-user != "" && root.proton-pass != "";
+                        clicked => {
+                            root.proton-login(root.proton-user, root.proton-pass);
+                            root.proton-pass = "";
+                        }
+                    }
+                    Note {
+                        text: "Use your Proton VPN account. Logging in works like Proton's own app.";
+                    }
+                }
+                if root.section == 12 && !root.proton-signed-in && root.proton-two-factor: Card {
+                    Field {
+                        label: "Authenticator code (6 digits)";
+                        LineEdit {
+                            text <=> root.proton-code;
+                            accepted => {
+                                if !root.proton-busy && root.proton-code != "" { root.proton-send-code(root.proton-code); }
+                            }
+                        }
+                    }
+                    Button {
+                        text: "Submit";
+                        primary: true;
+                        enabled: !root.proton-busy && root.proton-code != "";
+                        clicked => { root.proton-send-code(root.proton-code); }
+                    }
+                }
+                if root.section == 12 && root.proton-signed-in: Card {
+                    HorizontalLayout {
+                        spacing: 10px;
+                        VerticalLayout {
+                            alignment: center;
+                            IconTile { icon: Icons.proton; }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            spacing: 2px;
+                            Text {
+                                text: root.proton-account;
+                                color: Theme.text;
+                                font-size: 15px;
+                                font-weight: 600;
+                                overflow: elide;
+                            }
+                            if root.proton-plan != "": Note {
+                                text: root.proton-plan;
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Button {
+                            text: "Refresh";
+                            enabled: !root.proton-busy;
+                            clicked => { root.proton-refresh(); }
+                        }
+                        Button {
+                            text: "Log out";
+                            clicked => { root.confirm-proton-logout = true; }
+                        }
+                    }
+                    Note {
+                        text: "Connect with the Proton profile.";
+                    }
+                }
+                if root.section == 12 && root.proton-signed-in: Card {
+                    Field {
+                        label: "Protocol";
+                        ComboBox {
+                            model: root.proton-protocol-labels;
+                            current-index <=> root.proton-protocol;
+                            selected => { root.settings-changed(); }
+                        }
+                        Note {
+                            text: root.proton-protocol-note;
+                        }
+                    }
+                    if root.proton-protocol != 0: Field {
+                        label: "Port";
+                        ComboBox {
+                            model: root.proton-port-labels;
+                            current-index <=> root.proton-port;
+                            selected => { root.settings-changed(); }
+                        }
+                        Note {
+                            text: root.proton-port-note;
+                        }
+                    }
+                    if root.proton-protocol == 0 || root.proton-protocol == 3: Field {
+                        label: "Stealth SNI";
+                        LineEdit {
+                            text <=> root.proton-server-name;
+                            placeholder-text: "Auto: Proton's name for each server";
+                            edited => { root.settings-changed(); }
+                        }
+                    }
+                    Field {
+                        label: "Fetch route";
+                        ComboBox {
+                            model: root.route-labels;
+                            current-index <=> root.proton-route;
+                            selected => { root.settings-changed(); }
+                        }
+                        Note {
+                            text: root.proton-route-note;
+                        }
+                    }
+                }
+                if root.section == 12 && root.proton-signed-in: Card {
+                    title: "SERVERS";
+                    PickCard {
+                        base-height: 72px;
+                        selected: root.proton-auto;
+                        clicked => { root.proton-pick-auto(); }
+                        VerticalLayout {
+                            alignment: center;
+                            IconTile {
+                                icon: Icons.bolt;
+                                active: root.proton-auto;
+                            }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            spacing: 4px;
+                            Text {
+                                text: "Auto (fastest)";
+                                color: Theme.text;
+                                font-size: 15px;
+                                font-weight: 600;
+                            }
+                            Note {
+                                text: "Proton's best servers, tested at connect.";
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Button {
+                            text: root.proton-testing ? "Testing…" : "Test";
+                            enabled: !root.proton-testing && root.proton-has-servers;
+                            clicked => { root.proton-test-all(); }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                CheckBox {
+                                    text: "Hide failed";
+                                    checked <=> root.proton-hide-failed;
+                                    toggled => { root.proton-filter(); }
+                                }
+                            }
+                        }
+                    }
+                    LineEdit {
+                        text <=> root.proton-query;
+                        placeholder-text: "Search by name, city or country code";
+                        edited => { root.proton-filter(); }
+                    }
+                    if root.proton-rows.length == 0 && !root.proton-busy: Note {
+                        text: "No servers";
+                    }
+                    for row in root.proton-rows: ProtonListRow {
+                        item: row;
+                        testing: root.proton-testing;
+                        clicked => {
+                            if row.kind == "country" { root.proton-toggle("country", row.id); }
+                            else if row.kind == "server" { root.proton-pick(row.id, ""); }
+                            else { root.proton-pick(row.server, row.id); }
+                        }
+                        toggle => { root.proton-toggle(row.kind, row.id); }
+                        test => {
+                            if row.kind == "country" { root.proton-test-country(row.id); }
+                            else { root.proton-test-server(row.id); }
+                        }
+                    }
+                }
                 if root.section == 9: Note {
                     text: "To use it, pick \"Argo\" under Built in on the home page. Jiyu signs in to Argo's servers each time it connects.";
+                }
+                if root.section == 10: Card {
+                    Field {
+                        label: "Tunnel";
+                        ComboBox {
+                            model: ["WireGuard", "MASQUE"];
+                            current-index <=> root.warp-tunnel;
+                            selected => { root.settings-changed(); }
+                        }
+                        Note {
+                            text: "MASQUE is WARP over HTTP/3 (HTTP/2 when it cannot), which looks like web traffic.";
+                        }
+                    }
+                    Field {
+                        label: "License key";
+                        LineEdit {
+                            text <=> root.warp-license;
+                            placeholder-text: "Not set";
+                            edited => { root.settings-changed(); }
+                        }
+                        Note {
+                            text: "A WARP+ key; without one, a free account.";
+                        }
+                    }
+                    Field {
+                        label: "Endpoint";
+                        ComboBox {
+                            model: ["Assigned by Cloudflare", "Scan", "Custom"];
+                            current-index <=> root.warp-endpoint;
+                            selected => { root.settings-changed(); }
+                        }
+                    }
+                    if root.warp-endpoint == 2 && root.warp-tunnel == 0: Field {
+                        label: "Address";
+                        LineEdit {
+                            text <=> root.warp-ip;
+                            placeholder-text: "162.159.192.1";
+                            edited => { root.settings-changed(); }
+                        }
+                    }
+                    if root.warp-endpoint == 2 && root.warp-tunnel == 0: TrickField {
+                        label: "Port";
+                        text <=> root.warp-port;
+                        valid: root.warp-port == "" || root.port-ok(root.warp-port);
+                        hint: "1–65535";
+                        placeholder: "Auto";
+                        edited => { root.settings-changed(); }
+                    }
+                    TrickField {
+                        label: "MTU";
+                        text <=> root.warp-mtu;
+                        valid: root.int-ok(root.warp-mtu, 1000, 1500);
+                        hint: "1000–1500, empty for auto";
+                        placeholder: "Auto";
+                        edited => { root.settings-changed(); }
+                    }
+                }
+                if root.section == 10 && root.warp-endpoint == 1: Card {
+                    title: "SCANNER";
+                    TrickField {
+                        label: "Max RTT (ms)";
+                        text <=> root.warp-scan-rtt;
+                        valid: root.int-ok(root.warp-scan-rtt, 1, 2147483647);
+                        hint: "Not valid: a whole number from 1";
+                        placeholder: "Auto";
+                        edited => { root.settings-changed(); }
+                    }
+                    TrickField {
+                        label: "Probe timeout (ms)";
+                        text <=> root.warp-scan-timeout;
+                        valid: root.int-ok(root.warp-scan-timeout, 1, 2147483647);
+                        hint: "Not valid: a whole number from 1";
+                        placeholder: "Auto";
+                        edited => { root.settings-changed(); }
+                    }
+                    TrickField {
+                        label: "Addresses to probe";
+                        text <=> root.warp-scan-count;
+                        valid: root.int-ok(root.warp-scan-count, 1, 2147483647);
+                        hint: "Not valid: a whole number from 1";
+                        placeholder: "Auto";
+                        edited => { root.settings-changed(); }
+                    }
+                    TrickField {
+                        label: "Parallel probes";
+                        text <=> root.warp-scan-concurrency;
+                        valid: root.int-ok(root.warp-scan-concurrency, 1, 2147483647);
+                        hint: "Not valid: a whole number from 1";
+                        placeholder: "Auto";
+                        edited => { root.settings-changed(); }
+                    }
+                    Field {
+                        label: "Ports (comma-separated)";
+                        LineEdit {
+                            text <=> root.warp-scan-ports;
+                            placeholder-text: "Auto";
+                            edited => { root.settings-changed(); }
+                        }
+                    }
+                    Field {
+                        label: "Ranges (CIDRs, comma-separated)";
+                        LineEdit {
+                            text <=> root.warp-scan-cidrs;
+                            placeholder-text: "Auto";
+                            edited => { root.settings-changed(); }
+                        }
+                    }
+                    Button {
+                        text: "Reset";
+                        clicked => {
+                            root.warp-scan-rtt = "";
+                            root.warp-scan-timeout = "";
+                            root.warp-scan-count = "";
+                            root.warp-scan-concurrency = "";
+                            root.warp-scan-ports = "";
+                            root.warp-scan-cidrs = "";
+                            root.settings-changed();
+                        }
+                    }
+                }
+                if root.section == 10 && root.warp-tunnel == 1: Card {
+                    title: "MASQUE";
+                    Field {
+                        label: "HTTP version";
+                        ComboBox {
+                            model: ["Auto", "HTTP/3", "HTTP/2"];
+                            current-index <=> root.masque-http;
+                            selected => { root.settings-changed(); }
+                        }
+                    }
+                    Field {
+                        label: "Server name";
+                        LineEdit {
+                            text <=> root.masque-sni;
+                            placeholder-text: "Auto";
+                            edited => { root.settings-changed(); }
+                        }
+                    }
+                    SwitchRow {
+                        text: "Encrypted Client Hello";
+                        checked <=> root.masque-ech;
+                        toggled => { root.settings-changed(); }
+                    }
+                    if root.masque-ech: Field {
+                        label: "ECH config";
+                        LineEdit {
+                            text <=> root.masque-ech-config;
+                            edited => { root.settings-changed(); }
+                        }
+                    }
+                    if root.masque-ech: Field {
+                        label: "ECH query name";
+                        LineEdit {
+                            text <=> root.masque-ech-query;
+                            edited => { root.settings-changed(); }
+                        }
+                    }
+                    SwitchRow {
+                        text: "Prefer IPv6";
+                        checked <=> root.masque-ipv6;
+                        toggled => { root.settings-changed(); }
+                    }
+                    TrickField {
+                        label: "UDP timeout (s)";
+                        text <=> root.masque-udp-timeout;
+                        valid: root.int-ok(root.masque-udp-timeout, 0, 2147483647);
+                        hint: "Not valid: a whole number";
+                        placeholder: "Auto";
+                        edited => { root.settings-changed(); }
+                    }
+                    TrickField {
+                        label: "UDP keepalive (s)";
+                        text <=> root.masque-keepalive;
+                        valid: root.int-ok(root.masque-keepalive, 0, 2147483647);
+                        hint: "Not valid: a whole number";
+                        placeholder: "Auto";
+                        edited => { root.settings-changed(); }
+                    }
+                    TrickField {
+                        label: "Initial packet size";
+                        text <=> root.masque-packet-size;
+                        valid: root.int-ok(root.masque-packet-size, 0, 2147483647);
+                        hint: "Not valid: a whole number";
+                        placeholder: "Auto";
+                        edited => { root.settings-changed(); }
+                    }
+                    TrickField {
+                        label: "Reconnect delay (s)";
+                        text <=> root.masque-reconnect;
+                        valid: root.int-ok(root.masque-reconnect, 0, 2147483647);
+                        hint: "Not valid: a whole number";
+                        placeholder: "Auto";
+                        edited => { root.settings-changed(); }
+                    }
+                    SwitchRow {
+                        text: "Skip TLS verification";
+                        checked <=> root.masque-insecure;
+                        toggled => { root.settings-changed(); }
+                    }
+                    Note {
+                        text: "TLS fragmentation comes from the fragment page (when it is on, with its values) and the HTTP/2 handshake from uTLS.";
+                    }
+                    Button {
+                        text: "Reset";
+                        clicked => {
+                            root.masque-http = 0;
+                            root.masque-sni = "";
+                            root.masque-ech = false;
+                            root.masque-ech-config = "";
+                            root.masque-ech-query = "";
+                            root.masque-ipv6 = false;
+                            root.masque-udp-timeout = "";
+                            root.masque-keepalive = "";
+                            root.masque-packet-size = "";
+                            root.masque-reconnect = "";
+                            root.masque-insecure = false;
+                            root.settings-changed();
+                        }
+                    }
+                }
+                if root.section == 10: Note {
+                    text: "To use it, pick \"WARP\" under Built in on the home page. The subscription and server list routes named WARP use it too.";
+                }
+                if root.section == 11: Card {
+                    Field {
+                        label: "Region";
+                        ComboBox {
+                            model: root.psiphon-region-labels;
+                            current-index <=> root.psiphon-region;
+                            selected => { root.settings-changed(); }
+                        }
+                    }
+                    Field {
+                        label: "Protocol";
+                        ComboBox {
+                            model: root.psiphon-protocol-labels;
+                            current-index <=> root.psiphon-protocol;
+                            selected => { root.settings-changed(); }
+                        }
+                    }
+                    Field {
+                        label: "Conduit pairing ID";
+                        LineEdit {
+                            text <=> root.psiphon-conduit;
+                            placeholder-text: "Not set";
+                            edited => { root.settings-changed(); }
+                        }
+                    }
+                    Note {
+                        text: "With a Conduit pairing ID, Psiphon connects through your own Conduit station only, over its in-proxy protocols.";
+                    }
+                }
+                if root.section == 11: Card {
+                    title: "DOMAIN FRONTING";
+                    Note {
+                        text: root.psiphon-edges != "" ? "Your own edges are tried in place of the CDNs'." : "The CDNs whose edges the scanner tries, keeping the ones that answer on this network. None ticked: all of them.";
+                    }
+                    for c[i] in root.psiphon-cdns: CheckBox {
+                        text: c.name;
+                        checked: c.on;
+                        enabled: root.psiphon-edges == "";
+                        toggled => { root.psiphon-cdn-toggled(i, self.checked); }
+                    }
+                    Field {
+                        label: "Your own edges (IPs or ranges, comma-separated)";
+                        LineEdit {
+                            text <=> root.psiphon-edges;
+                            edited => { root.settings-changed(); }
+                        }
+                    }
+                    if root.psiphon-edges != "": Field {
+                        label: "Server names of your edges";
+                        LineEdit {
+                            text <=> root.psiphon-names;
+                            edited => { root.settings-changed(); }
+                        }
+                    }
+                }
+                if root.section == 11: Card {
+                    title: "SERVERS";
+                    HorizontalLayout {
+                        spacing: 10px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            spacing: 2px;
+                            Text {
+                                text: "Server list";
+                                color: Theme.text;
+                                font-size: 15px;
+                                font-weight: 600;
+                            }
+                            Note {
+                                text: root.psiphon-list-status;
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            IconTile {
+                                icon: Icons.refresh;
+                                opacity: root.psiphon-busy ? 0.4 : 1;
+                                active: psiphon-refresh-ta.has-hover && !root.psiphon-busy;
+                                psiphon-refresh-ta := TouchArea {
+                                    mouse-cursor: root.psiphon-busy ? default : pointer;
+                                    clicked => { if !root.psiphon-busy { root.psiphon-get-list(); } }
+                                }
+                            }
+                        }
+                    }
+                    Field {
+                        label: "Server list route";
+                        ComboBox {
+                            model: root.route-labels;
+                            current-index <=> root.psiphon-route;
+                            selected => { root.settings-changed(); }
+                        }
+                        Note {
+                            text: "How the list is got while you are not connected; when connected it comes through the connection.";
+                        }
+                    }
+                    if root.psiphon-error != "": Note {
+                        danger: true;
+                        text: root.psiphon-error;
+                    }
+                    if root.psiphon-pin-note != "": Note {
+                        danger: true;
+                        text: root.psiphon-pin-note;
+                    }
+                    if root.psiphon-count != "": Note {
+                        text: root.psiphon-count;
+                    }
+                    PickCard {
+                        base-height: 72px;
+                        selected: root.psiphon-auto;
+                        clicked => { root.psiphon-pin(""); }
+                        VerticalLayout {
+                            alignment: center;
+                            IconTile {
+                                icon: Icons.bolt;
+                                active: root.psiphon-auto;
+                            }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            spacing: 4px;
+                            Text {
+                                text: "Auto";
+                                color: Theme.text;
+                                font-size: 15px;
+                                font-weight: 600;
+                            }
+                            Note {
+                                text: "Psiphon picks the server. Or pick one below: it then connects to that one only.";
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        if root.psiphon-testing: Button {
+                            text: "Stop";
+                            clicked => { root.psiphon-stop(); }
+                        }
+                        if !root.psiphon-testing: Button {
+                            text: "Test";
+                            enabled: !root.psiphon-busy && root.psiphon-servers.length > 0;
+                            clicked => { root.psiphon-test-all(); }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                CheckBox {
+                                    text: "Hide failed";
+                                    checked <=> root.psiphon-hide-failed;
+                                    toggled => { root.psiphon-filter(); }
+                                }
+                            }
+                        }
+                        Button {
+                            text: "Clear";
+                            enabled: root.psiphon-tested && !root.psiphon-testing;
+                            clicked => { root.psiphon-clear(); }
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.psiphon-progress;
+                            color: Theme.muted;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                            horizontal-alignment: right;
+                        }
+                    }
+                    Note {
+                        text: "A quick TCP connection orders the servers, then each gets a real Psiphon tunnel with these settings (8 at a time, up to 30 s each). Test while disconnected for your own network's results.";
+                    }
+                    if root.psiphon-count == "" && !root.psiphon-busy: Note {
+                        text: "No list yet: get it above. Until then Psiphon uses the list built into Jiyu.";
+                    }
+                    for s in root.psiphon-servers: PsiphonRow {
+                        ip: s.ip;
+                        detail: s.detail;
+                        state: s.state;
+                        result: s.result;
+                        error: s.error;
+                        runs: s.runs;
+                        selected: !root.psiphon-auto && s.ip == root.psiphon-pinned;
+                        clicked => { root.psiphon-pin(s.ip); }
+                    }
+                }
+                if root.section == 11: Note {
+                    text: "To use it, pick \"Psiphon\" under Built in on the home page. Its TLS protocols use the uTLS fingerprint and the fragment page's fragment.";
                 }
                 if root.section == 8: Note {
                     text: "The browser whose TLS handshake (ClientHello) every connection imitates: v2ray configs (VLESS, VMess, Trojan, AnyTLS, HTTP, REALITY), MASQUE over HTTP/2 and DoT/DoH DNS. A config's own fingerprint is replaced; its HTTP version (ALPN) is kept. QUIC (HTTP/3, Hysteria, TUIC) cannot take it.";
@@ -2748,6 +3772,112 @@ export component AppWindow inherits Window {
                     root.section = -1;
                     root.argo-back-home = false;
                     root.menu-open = false;
+                }
+            }
+
+            // the chain: one hop around the profile that connects, its route top to bottom as the traffic goes
+            Rectangle {
+                height: 1px;
+                background: Theme.border;
+            }
+            HorizontalLayout {
+                padding-top: 8px;
+                spacing: 8px;
+                Text {
+                    text: "CHAIN";
+                    color: Theme.muted;
+                    font-size: 12px;
+                    letter-spacing: 2px;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                ComboBox {
+                    width: 140px;
+                    model: root.chain-status-labels;
+                    current-index <=> root.chain-status;
+                    selected => { root.settings-changed(); }
+                }
+            }
+            if root.chain-status != 0: VerticalLayout {
+                spacing: 2px;
+                padding-left: 4px;
+                Text {
+                    text: "This device";
+                    color: Theme.muted;
+                    font-size: 12px;
+                }
+                Text {
+                    text: "↓";
+                    color: Theme.accent;
+                }
+                // the unblocker before the profile, extra security after it
+                if root.chain-status == 1: Text {
+                    text: root.profiles.length > 0 ? root.profiles[root.profile-index] : "No profile";
+                    color: Theme.text;
+                    font-size: 12px;
+                    overflow: elide;
+                }
+                if root.chain-status == 1: Text {
+                    text: "↓";
+                    color: Theme.accent;
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        background: Theme.accent.with-alpha(0.08);
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: Theme.accent;
+                        ComboBox {
+                            width: parent.width;
+                            model: root.chain-mode-labels;
+                            current-index <=> root.chain-mode;
+                            selected => { root.settings-changed(); }
+                        }
+                    }
+                    // the hop's settings page, as a built-in's Edit opens it
+                    if root.chain-edit-section >= 0: IconTile {
+                        width: 32px;
+                        height: 32px;
+                        icon: Icons.settings;
+                        active: chain-edit.has-hover;
+                        chain-edit := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.page = 1;
+                                root.section = root.chain-edit-section;
+                                root.argo-back-home = true;
+                                root.menu-open = false;
+                            }
+                        }
+                    }
+                }
+                if root.chain-status == 2: Text {
+                    text: "↓";
+                    color: Theme.accent;
+                }
+                if root.chain-status == 2: Text {
+                    text: root.profiles.length > 0 ? root.profiles[root.profile-index] : "No profile";
+                    color: Theme.text;
+                    font-size: 12px;
+                    overflow: elide;
+                }
+                Text {
+                    text: "↓";
+                    color: Theme.accent;
+                }
+                Text {
+                    text: "Internet";
+                    color: Theme.muted;
+                    font-size: 12px;
+                }
+                Rectangle { height: 6px; }
+                Text {
+                    text: root.chain-note;
+                    color: Theme.muted;
+                    font-size: 11px;
+                    wrap: word-wrap;
                 }
             }
         }
@@ -2943,11 +4073,44 @@ export component AppWindow inherits Window {
             }
         }
     }
+    if root.confirm-proton-logout: Rectangle {
+        background: #000000a0;
+        TouchArea { }
+        Card {
+            title: "LOG OUT";
+            height: 170px;
+            x: 20px;
+            width: parent.width - 40px;
+            y: (parent.height - self.height) / 2;
+            Text {
+                text: "Log out of Proton on this device?";
+                color: Theme.text;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+                Button {
+                    text: "Cancel";
+                    clicked => { root.confirm-proton-logout = false; }
+                }
+                Button {
+                    text: "Log out";
+                    primary: true;
+                    clicked => {
+                        root.proton-logout();
+                        root.confirm-proton-logout = false;
+                    }
+                }
+            }
+        }
+    }
 }
 
 // The tray icon: a click opens the window; its menu opens it, connects or disconnects, and quits.
 export component Tray inherits SystemTrayIcon {
-    icon: @image-url("../assets/icon.png");
+    // a solid mark of its own at 32 px: the logo's thin outline fades to a smudge at the panel's 16 px
+    icon: @image-url("../assets/tray.png");
     title: "Jiyu";
     tooltip: "Jiyu";
     in property <string> state: "off";

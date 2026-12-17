@@ -1,4 +1,4 @@
-//! The built-in profiles, Argo the only one so far: locked profiles the core builds from the settings
+//! The built-in profiles, WARP, Psiphon and Argo: locked profiles the core builds from the settings
 //! (the current app's BuiltinProfile), and Argo's public servers, got and tested through the core
 //! (its argo_servers_notifier.dart).
 
@@ -9,7 +9,10 @@ use std::path::PathBuf;
 use std::time::SystemTime;
 
 /// The built-in profiles: the core's key (config BuiltinProfile) and the name the list shows.
-pub const BUILTINS: [(&str, &str); 1] = [("argo", "Argo")];
+/// The built-in profiles, as the current app lists them (BuiltinProfile): the core builds each from its
+/// settings page's (Fragment's from the TLS tricks).
+pub const BUILTINS: [(&str, &str); 6] =
+    [("warp", "WARP"), ("psiphon", "Psiphon"), ("proton", "Proton"), ("mhr", "MHR"), ("fragment", "Fragment"), ("argo", "Argo")];
 
 /// A built-in profile's config: one proxy that goes nowhere, so it reads as a single config, and should
 /// the core ever run it in place of what the settings build, nothing leaves unprotected.
@@ -21,14 +24,20 @@ pub fn placeholder(name: &str) -> String {
 /// what the core builds it from.
 pub fn connection(key: &str, mut settings: Settings, tests: &Tests) -> Option<(String, String, Settings)> {
     let (key, name) = BUILTINS.iter().find(|b| b.0 == key)?;
-    settings.builtin_profile = key.to_string();
+    // WARP's mode is its tunnel's: over WireGuard or MASQUE
+    settings.builtin_profile = if *key == "warp" { settings.warp.tunnel.clone() } else { key.to_string() };
     if *key == "argo" {
-        // the list the app got goes to the core that connects (the VPN service keeps its own); none, it
-        // gets one itself
-        settings.argo_list = std::fs::read_to_string(list_file()).unwrap_or_default();
-        settings.argo_preferred = preferred(tests);
+        settings = with_list(settings, tests);
     }
     Some((name.to_string(), placeholder(name), settings))
+}
+
+/// settings with what an Argo profile or hop connects with: the list the app got goes to the core that
+/// connects (the VPN service keeps its own; none, it gets one itself), and the servers its test found working.
+pub fn with_list(mut settings: Settings, tests: &Tests) -> Settings {
+    settings.argo_list = std::fs::read_to_string(list_file()).unwrap_or_default();
+    settings.argo_preferred = preferred(tests);
+    settings
 }
 
 /// Argo's server list, as Argo signed it: the core takes this address for "from any of its mirrors"
@@ -270,6 +279,16 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&content).unwrap();
         assert_eq!((v["outbounds"][0]["tag"].as_str(), v["outbounds"][0]["server_port"].as_u64()), (Some("Argo"), Some(9)));
         assert_eq!((s.builtin_profile.as_str(), s.argo_preferred.clone()), ("argo", names(&["x"])));
-        assert!(connection("warp", Settings::default(), &Tests::new()).is_none());
+        assert!(connection("nope", Settings::default(), &Tests::new()).is_none());
+    }
+
+    #[test]
+    fn warp_connects_over_its_tunnel() {
+        let mut settings = Settings::default();
+        let (name, _, s) = connection("warp", settings.clone(), &Tests::new()).unwrap();
+        assert_eq!((name.as_str(), s.builtin_profile.as_str()), ("WARP", "warp"));
+        settings.warp.tunnel = "warp_masque".into();
+        assert_eq!(connection("warp", settings, &Tests::new()).unwrap().2.builtin_profile, "warp_masque");
+        assert_eq!(connection("psiphon", Settings::default(), &Tests::new()).unwrap().2.builtin_profile, "psiphon");
     }
 }

@@ -12,9 +12,9 @@ Direct, Fragment, WARP or MHR (the route needs a core with FetchUrl's route fiel
 
 ## Build and run
 
-Needs Rust (stable) and `protoc`. On Linux it runs its own core, installed at `/opt/jiyu/HiddifyCli` (or
+Needs Rust (stable) and `protoc`. On Linux it runs its own core, installed at `/opt/jiyu/JiyuCli` (or
 the path in `JIYU_CORE`), and connects through its own VPN service, JiyuAdminBG on port 18030, beside
-Hiddify's. `packaging/build-deb.sh` builds that core (`make linux-amd64 SERVICE_TITLE=Jiyu SERVICE_PORT=18030`
+Hiddify's. `packaging/build-deb.sh` builds that core (`make linux-amd64 SERVICE_TITLE=Jiyu SERVICE_PORT=18030`, which names it `JiyuCli` with `lib/jiyu-core.so`
 in hiddify-core) and the `.deb`, whose install sets the service up (apt asks for the password); without it,
 Jiyu asks for the password at the first connect.
 

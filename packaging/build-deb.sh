@@ -19,14 +19,14 @@ rm -rf "$root"
 install -Dm755 target/release/jiyu "$root/usr/bin/jiyu"
 install -Dm644 packaging/jiyu.desktop "$root/usr/share/applications/jiyu.desktop"
 install -Dm644 assets/icon.png "$root/usr/share/icons/hicolor/256x256/apps/jiyu.png"
-install -Dm755 target/core/HiddifyCli "$root/opt/jiyu/HiddifyCli"
-install -Dm644 target/core/lib/hiddify-core.so "$root/opt/jiyu/lib/hiddify-core.so"
+install -Dm755 target/core/JiyuCli "$root/opt/jiyu/JiyuCli"
+install -Dm644 target/core/lib/jiyu-core.so "$root/opt/jiyu/lib/jiyu-core.so"
 
 # the shared libraries the binary and the core link, as packages (dpkg-shlibdeps wants a debian/control beside it)
 work="target/deb/shlibdeps"
 rm -rf "$work" && mkdir -p "$work/debian"
 printf 'Source: jiyu\n\nPackage: jiyu\nArchitecture: amd64\n' >"$work/debian/control"
-libs=$(cd "$work" && dpkg-shlibdeps -O -e"../../../$root/usr/bin/jiyu" -e"../../../$root/opt/jiyu/lib/hiddify-core.so" 2>/dev/null | sed -n 's/^shlibs:Depends=//p')
+libs=$(cd "$work" && dpkg-shlibdeps -O -e"../../../$root/usr/bin/jiyu" -e"../../../$root/opt/jiyu/lib/jiyu-core.so" 2>/dev/null | sed -n 's/^shlibs:Depends=//p')
 
 # what winit opens at run time (dlopen), which dpkg-shlibdeps cannot see: Wayland, X11 and the keyboard's
 windowing="libwayland-client0, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libx11-xcb1, libxcursor1, libxi6"
@@ -38,7 +38,7 @@ Version: $version
 Architecture: amd64
 Maintainer: Jiyu personal build <noreply@localhost>
 Depends: ${libs:+$libs, }$windowing, pkexec | policykit-1
-Recommends: xdg-utils, nftables
+Recommends: xdg-utils, nftables, libwebkit2gtk-4.1-0
 Installed-Size: $(du -sk "$root/usr" "$root/opt" | awk '{s += $1} END {print s}')
 Section: net
 Priority: optional
@@ -59,7 +59,7 @@ service='jiyu_vpn_service() {
     [ -z "$owner" ] && owner="$(stat -c %u /var/lib/jiyu-admin-bgservice/control.secret 2>/dev/null || true)"
     set -- install "$owner"
   fi
-  /opt/jiyu/HiddifyCli admin_bgservice "$@" >/dev/null 2>&1 ||
+  /opt/jiyu/JiyuCli admin_bgservice "$@" >/dev/null 2>&1 ||
     echo "Jiyu: the VPN service could not be ${1}ed; Jiyu does it at the first connect" >&2
 }'
 # dpkg runs postinst configure on every install and upgrade, prerm remove only on a removal

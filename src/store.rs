@@ -34,14 +34,212 @@ pub struct Settings {
     /// The core's region: ir, or other for elsewhere; Argo's public servers are the region's.
     pub region: String,
     pub argo: Argo,
-    /// What a connect adds for its profile, never saved: the built-in profile it is ("argo"), and for
-    /// Argo the server list the app got and the servers its test found working, the fastest first.
+    /// The one WARP and the one Psiphon: their built-in profiles' and the fetch routes'.
+    pub warp: Warp,
+    pub psiphon: Psiphon,
+    /// Proton's profile settings; the account itself is crate::proton's, apart from the settings.
+    pub proton: Proton,
+    /// The chain's hop around the profile that connects: Home's quick settings.
+    pub chain: Chain,
+    /// What a connect adds for its profile, never saved: the built-in profile it is (the core's mode:
+    /// "argo", "warp", "warp_masque", "psiphon"), for Argo the server list the app got and the servers
+    /// its test found working, the fastest first, and Psiphon's server list the app got (base64).
     #[serde(skip)]
     pub builtin_profile: String,
     #[serde(skip)]
     pub argo_list: String,
     #[serde(skip)]
     pub argo_preferred: Vec<String>,
+    #[serde(skip)]
+    pub psiphon_list: String,
+    /// The Proton profile's options (crate::proton::connection_options), when it connects.
+    #[serde(skip)]
+    pub proton_options: Option<serde_json::Value>,
+    /// The config a Config hop runs, as the core parsed it (the config picked last under Mine).
+    #[serde(skip)]
+    pub chain_profile: String,
+}
+
+/// The chain (hiddify-core config/chain.go): off, or one hop around the profile that connects. Extra
+/// security goes after it, so the internet sees the hop's IP; the unblocker before it, to reach its
+/// server past filtering. A hop is a built-in profile's way, or "profile": the config picked last.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct Chain {
+    /// a CHAIN_STATUSES key
+    pub status: String,
+    /// each hop's mode, a chain_modes key
+    pub extra_security: String,
+    pub unblocker: String,
+}
+
+impl Default for Chain {
+    fn default() -> Self {
+        Chain { status: "off".into(), extra_security: "warp".into(), unblocker: "psiphon".into() }
+    }
+}
+
+pub const CHAIN_STATUSES: [(&str, &str); 3] = [("off", "Off"), ("extra_security", "Extra security"), ("unblocker", "Unblocker")];
+
+/// The modes a hop offers, as the current app's ChainMode.extraSecurityModes and unblockerModes:
+/// the TLS tricks' fragment only gets past filtering, it hides nothing.
+pub fn chain_modes(status: &str) -> &'static [(&'static str, &'static str)] {
+    const EXTRA: [(&str, &str); 5] = [("warp", "WARP"), ("psiphon", "Psiphon"), ("proton", "Proton"), ("argo", "Argo"), ("profile", "Config")];
+    const UNBLOCKER: [(&str, &str); 6] =
+        [("psiphon", "Psiphon"), ("warp", "WARP"), ("proton", "Proton"), ("argo", "Argo"), ("fragment", "Fragment"), ("profile", "Config")];
+    match status {
+        "extra_security" => &EXTRA,
+        "unblocker" => &UNBLOCKER,
+        _ => &[],
+    }
+}
+
+/// The Proton profile's settings, as the current app's Settings > Proton keeps them (ProtonPrefs: those
+/// backed up); the core reads them in config/proton.go ProtonOptions.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct Proton {
+    /// "auto" (Smart: UDP, then TCP, then Stealth), "wireguard-udp", "wireguard-tcp" or "wireguard-tls"
+    pub protocol: String,
+    /// each protocol's port; 0 Auto, every port probed and the first that answers taken
+    pub udp_port: u16,
+    pub tcp_port: u16,
+    pub tls_port: u16,
+    /// Stealth's SNI; "" Proton's name for each server
+    pub server_name: String,
+    /// how Proton's API is reached, a profile::ROUTES key
+    pub fetch_route: String,
+}
+
+impl Default for Proton {
+    fn default() -> Self {
+        Proton { protocol: "auto".into(), udp_port: 0, tcp_port: 0, tls_port: 0, server_name: String::new(), fetch_route: String::new() }
+    }
+}
+
+/// WARP (hiddify-core config/chain.go ChainWarpOptions), as the current app's Settings > WARP.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct Warp {
+    /// the core's mode: "warp" over WireGuard, "warp_masque" over MASQUE
+    pub tunnel: String,
+    pub license_key: String,
+    /// where the peer comes from: profile (Cloudflare's), scan or custom
+    pub endpoint: String,
+    /// the custom peer
+    pub clean_ip: String,
+    pub clean_port: u16,
+    /// 0 the mode's default
+    pub mtu: u32,
+    pub scanner: WarpScanner,
+    pub masque: Masque,
+}
+
+impl Default for Warp {
+    fn default() -> Self {
+        Self {
+            tunnel: "warp".into(),
+            license_key: String::new(),
+            endpoint: "scan".into(),
+            clean_ip: String::new(),
+            clean_port: 0,
+            mtu: 0,
+            scanner: WarpScanner::default(),
+            masque: Masque::default(),
+        }
+    }
+}
+
+/// WARP's endpoint scan (ChainWarpScannerOptions); 0 and "" keep the scanner's own.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct WarpScanner {
+    /// ms
+    pub max_rtt: u32,
+    /// ms
+    pub timeout: u32,
+    pub count: u32,
+    pub concurrency: u32,
+    /// "2408, 500": ports, comma-separated
+    pub ports: String,
+    /// CIDRs, comma-separated
+    pub cidrs: String,
+}
+
+/// The MASQUE tunnel (ChainWarpMasqueOptions); seconds for the times.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct Masque {
+    /// auto, h3 or h2
+    pub vhttp: String,
+    pub server_name: String,
+    pub ech: bool,
+    pub ech_config: String,
+    pub ech_query_server_name: String,
+    pub use_ipv6: bool,
+    pub udp_timeout: u32,
+    pub keepalive: u32,
+    pub packet_size: u16,
+    pub reconnect_delay: u32,
+    pub tls_insecure: bool,
+}
+
+impl Default for Masque {
+    fn default() -> Self {
+        Self {
+            vhttp: "auto".into(),
+            server_name: String::new(),
+            ech: false,
+            ech_config: String::new(),
+            ech_query_server_name: String::new(),
+            use_ipv6: false,
+            udp_timeout: 0,
+            keepalive: 0,
+            packet_size: 0,
+            reconnect_delay: 0,
+            tls_insecure: false,
+        }
+    }
+}
+
+/// Psiphon (ChainPsiphonOptions), as the current app's Settings > Psiphon.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct Psiphon {
+    /// "AUTO" or a country code (crate::psiphon::REGIONS)
+    pub region: String,
+    /// the one protocol it runs (crate::psiphon::PROTOCOLS); "" every one it can
+    pub protocol: String,
+    pub conduit_pairing_id: String,
+    /// the IP of the one server it connects to; "" Psiphon picks
+    pub server: String,
+    /// how its server list is got while not connected: a fetch route, "" direct
+    pub fetch_route: String,
+    /// the CDNs domain fronting goes through (crate::psiphon::CDNS); none, all of them
+    pub cdns: Vec<String>,
+    /// the user's own CDN edges instead, CIDRs comma-separated, with their server names
+    pub edges: String,
+    pub server_names: String,
+}
+
+impl Default for Psiphon {
+    fn default() -> Self {
+        Self {
+            region: "AUTO".into(),
+            protocol: String::new(),
+            conduit_pairing_id: String::new(),
+            server: String::new(),
+            fetch_route: String::new(),
+            cdns: Vec::new(),
+            edges: String::new(),
+            server_names: String::new(),
+        }
+    }
+}
+
+/// "a, b\nc": its items, trimmed, the empty ones left out.
+pub fn split_list(s: &str) -> Vec<String> {
+    s.split([',', '\n']).map(str::trim).filter(|x| !x.is_empty()).map(String::from).collect()
 }
 
 /// The Argo profile's settings (hiddify-core config/argo.go ArgoOptions): ArgoVPN's network, its
@@ -253,9 +451,16 @@ impl Default for Settings {
             // Jiyu's rules start with Iran's, so its users are Iran's
             region: "ir".into(),
             argo: Argo::default(),
+            warp: Warp::default(),
+            psiphon: Psiphon::default(),
             builtin_profile: String::new(),
             argo_list: String::new(),
             argo_preferred: Vec::new(),
+            psiphon_list: String::new(),
+            proton: Proton::default(),
+            proton_options: None,
+            chain: Chain::default(),
+            chain_profile: String::new(),
         }
     }
 }
@@ -317,10 +522,13 @@ impl Settings {
                 "bridge": self.argo.bridge.trim(),
                 "domain": self.argo.domain.trim(),
                 "server": self.argo.server,
-                "fetch": { "mode": self.argo.fetch_route },
+                "fetch": { "mode": self.fetch_mode(&self.argo.fetch_route) },
                 "config": self.argo_list,
                 "preferred": self.argo_preferred,
             },
+            // the core builds the built-in profiles from the unblocker's; the same for both hops, as the current app
+            "extra-security": self.hop_json(false),
+            "unblocker": self.hop_json(true),
             "mux": {
                 "enable": i.mux,
                 "protocol": i.mux_protocol,
@@ -333,7 +541,6 @@ impl Settings {
             "ipv6-mode": self.ipv6_mode,
             "route-rule": crate::rules::route_rule(&self.rules),
             "rule-set-files": crate::rules::rule_set_files(&self.rule_sets()),
-            // the core makes MHR's certificate itself and adds where it is
             "mhr": {
                 "deployment-ids": self.mhr.deployment_ids,
                 "auth-key": self.mhr.auth_key,
@@ -342,6 +549,27 @@ impl Settings {
                 "server-names": self.mhr.server_names,
             },
         });
+        // MHR's CA, one per install in Jiyu's own folder, once MHR is set up: the core makes it and trusts it
+        // in its own fetches (Proton's API, the lists, subscriptions), no system store needed (hcore/mhr_ca.go)
+        if !self.mhr.deployment_ids.is_empty() {
+            let dir = data_dir().join("mhr");
+            v["mhr"]["certificate-path"] = json!(dir.join("ca.crt"));
+            v["mhr"]["key-path"] = json!(dir.join("ca.key"));
+        }
+        // apart: one more key overflows json!'s recursion
+        v["proton-fetch"] = json!({ "mode": self.fetch_mode(&self.proton.fetch_route) });
+        v["proton"] = json!(self.proton_options);
+        // both hops' modes, as the current app sends them; the status says which one runs
+        v["chain-status"] = json!(self.chain.status);
+        v["extra-security"]["mode"] = json!(self.fetch_mode(&self.chain.extra_security));
+        v["unblocker"]["mode"] = json!(self.fetch_mode(&self.chain.unblocker));
+        let hop = match self.chain.status.as_str() {
+            "extra_security" => "extra-security",
+            _ => "unblocker",
+        };
+        if !self.chain_profile.is_empty() {
+            v[hop]["profile"] = json!({ "config": self.chain_profile });
+        }
         // the profile the core builds from the settings, its saved config a placeholder
         if !self.builtin_profile.is_empty() {
             v["builtin-profile"] = json!(self.builtin_profile);
@@ -357,6 +585,83 @@ impl Settings {
             }
         }
         v.to_string()
+    }
+
+    /// WARP and Psiphon as a chain hop's (ChainHopOptions), without a mode: the chain is off. The
+    /// core hands the unblocker's Psiphon server list to every Psiphon: with_list for that one only.
+    fn hop_json(&self, with_list: bool) -> serde_json::Value {
+        let (w, p) = (&self.warp, &self.psiphon);
+        let mut warp = json!({
+            "license-key": w.license_key.trim(),
+            "endpoint": w.endpoint,
+            "mtu": w.mtu,
+        });
+        if w.endpoint == "custom" {
+            warp["clean-ip"] = json!(w.clean_ip.trim());
+            warp["clean-port"] = json!(w.clean_port);
+        }
+        // as the current app: a block left at its defaults is not sent, the core's own (MASQUE's
+        // HTTP version is "" then, which only nil reads as auto)
+        if w.scanner != WarpScanner::default() {
+            let s = &w.scanner;
+            let ports: Vec<u16> = split_list(&s.ports).iter().filter_map(|p| p.parse().ok()).filter(|&p| p > 0).collect();
+            warp["scanner"] = json!({
+                "max-rtt": s.max_rtt,
+                "timeout": s.timeout,
+                "count": s.count,
+                "concurrency": s.concurrency,
+                "ports": ports,
+                "cidrs": split_list(&s.cidrs),
+            });
+        }
+        if w.masque != Masque::default() {
+            let m = &w.masque;
+            warp["masque"] = json!({
+                "vhttp": m.vhttp,
+                "server-name": m.server_name.trim(),
+                "use-ipv6": m.use_ipv6,
+                "udp-timeout": m.udp_timeout,
+                "udp-keepalive": m.keepalive,
+                "udp-initial-packet-size": m.packet_size,
+                "reconnect-delay": m.reconnect_delay,
+                "tls-insecure": m.tls_insecure,
+                "ech-enabled": m.ech,
+                "ech-config": m.ech_config.trim(),
+                "ech-query-server-name": m.ech_query_server_name.trim(),
+            });
+        }
+        let mut psiphon = json!({
+            "region": p.region,
+            "protocol": p.protocol,
+            "conduit-pairing-id": p.conduit_pairing_id.trim(),
+            "server": p.server,
+            "fetch": { "mode": self.fetch_mode(&p.fetch_route) },
+        });
+        if with_list && !self.psiphon_list.is_empty() {
+            psiphon["server-list"] = json!(self.psiphon_list);
+        }
+        let edges = split_list(&p.edges);
+        if !p.cdns.is_empty() || !edges.is_empty() {
+            // the user's own edges take the place of the CDNs', with their names
+            let names = if edges.is_empty() { Vec::new() } else { split_list(&p.server_names) };
+            psiphon["scanner"] = json!({ "sets": p.cdns, "cidrs": edges, "server-names": names });
+        }
+        json!({ "warp": warp, "psiphon": psiphon })
+    }
+
+    /// A fetch route as the core reads it: WARP is the WARP of the settings, over MASQUE too.
+    /// The mode of the hop that runs ("warp", "profile"... a chain_modes key), none when the chain is off.
+    pub fn chain_hop(&self) -> Option<&str> {
+        match self.chain.status.as_str() {
+            "extra_security" => Some(&self.chain.extra_security),
+            "unblocker" => Some(&self.chain.unblocker),
+            _ => None,
+        }
+    }
+
+    /// The core's key of a fetch route or a hop's mode: WARP's is its tunnel's.
+    pub fn fetch_mode(&self, route: &str) -> String {
+        if route == "warp" { self.warp.tunnel.clone() } else { route.to_string() }
     }
 
     /// The rule-sets the enabled rules use.
@@ -527,6 +832,75 @@ mod tests {
         let saved = serde_json::to_value(&s).unwrap();
         assert!(saved.get("builtin_profile").is_none() && saved.get("argo_list").is_none());
         assert_eq!(saved["argo"]["network"], "public");
+    }
+
+    #[test]
+    fn the_chain_reaches_the_core() {
+        let mut s = Settings::default();
+        let v: serde_json::Value = serde_json::from_str(&s.core_json(false)).unwrap();
+        assert_eq!((v["chain-status"].as_str(), v["extra-security"]["mode"].as_str(), v["unblocker"]["mode"].as_str()), (Some("off"), Some("warp"), Some("psiphon")));
+        assert_eq!(s.chain_hop(), None);
+        s.chain.status = "extra_security".into();
+        s.warp.tunnel = "warp_masque".into();
+        s.chain_profile = "{\"outbounds\":[]}".into();
+        let v: serde_json::Value = serde_json::from_str(&s.core_json(false)).unwrap();
+        assert_eq!(v["extra-security"]["mode"], "warp_masque");
+        assert_eq!(v["extra-security"]["profile"]["config"], "{\"outbounds\":[]}");
+        assert!(v["unblocker"]["profile"].is_null());
+        assert_eq!(s.chain_hop(), Some("warp"));
+        assert!(chain_modes("extra_security").iter().all(|m| m.0 != "fragment"));
+    }
+
+    #[test]
+    fn mhr_names_its_ca_once_set_up() {
+        let mut s = Settings::default();
+        let v: serde_json::Value = serde_json::from_str(&s.core_json(false)).unwrap();
+        assert!(v["mhr"]["certificate-path"].is_null());
+        s.mhr.deployment_ids = vec!["AKfy".into()];
+        let v: serde_json::Value = serde_json::from_str(&s.core_json(true)).unwrap();
+        assert!(v["mhr"]["certificate-path"].as_str().unwrap().ends_with("jiyu/mhr/ca.crt"));
+        assert!(v["mhr"]["key-path"].as_str().unwrap().ends_with("jiyu/mhr/ca.key"));
+    }
+
+    #[test]
+    fn warp_and_psiphon_reach_the_core() {
+        let mut s = Settings::default();
+        let v: serde_json::Value = serde_json::from_str(&s.core_json(true)).unwrap();
+        let hop = &v["unblocker"];
+        assert_eq!(hop["warp"], json!({ "license-key": "", "endpoint": "scan", "mtu": 0 }));
+        assert_eq!(hop["psiphon"]["region"], "AUTO");
+        assert!(hop["psiphon"].get("scanner").is_none() && hop["psiphon"].get("server-list").is_none());
+        // the same WARP and Psiphon for both hops, as the current app; each its own mode
+        assert_eq!((&v["extra-security"]["warp"], &v["extra-security"]["psiphon"]), (&hop["warp"], &hop["psiphon"]));
+        assert_eq!(hop["mode"], "psiphon");
+
+        s.warp.endpoint = "custom".into();
+        s.warp.clean_ip = " 162.159.192.1 ".into();
+        s.warp.clean_port = 2408;
+        s.warp.scanner.ports = "2408, x, 500".into();
+        s.warp.masque.server_name = "a.example".into();
+        s.warp.tunnel = "warp_masque".into();
+        s.psiphon.fetch_route = "warp".into();
+        s.psiphon.cdns = vec!["fastly".into()];
+        s.psiphon.server_names = "ignored.example".into();
+        s.psiphon_list = "QUJD".into();
+        s.argo.fetch_route = "warp".into();
+        let v: serde_json::Value = serde_json::from_str(&s.core_json(true)).unwrap();
+        let warp = &v["unblocker"]["warp"];
+        assert_eq!((warp["clean-ip"].as_str(), warp["clean-port"].as_u64()), (Some("162.159.192.1"), Some(2408)));
+        assert_eq!(warp["scanner"]["ports"], json!([2408, 500]));
+        // a changed MASQUE block goes whole, its HTTP version auto
+        assert_eq!((warp["masque"]["vhttp"].as_str(), warp["masque"]["server-name"].as_str()), (Some("auto"), Some("a.example")));
+        let psiphon = &v["unblocker"]["psiphon"];
+        // the WARP route is WARP over its tunnel
+        assert_eq!(psiphon["fetch"]["mode"], "warp_masque");
+        assert_eq!(v["argo"]["fetch"]["mode"], "warp_masque");
+        // the server names go only with the user's own edges
+        assert_eq!(psiphon["scanner"], json!({ "sets": ["fastly"], "cidrs": [], "server-names": [] }));
+        assert_eq!(psiphon["server-list"], "QUJD");
+        assert!(v["extra-security"]["psiphon"].get("server-list").is_none());
+        // the list a connect adds is never saved
+        assert!(serde_json::to_value(&s).unwrap().get("psiphon_list").is_none());
     }
 
     #[test]

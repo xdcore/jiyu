@@ -1,7 +1,10 @@
 mod argo;
+mod captcha;
 mod configs;
 mod core;
 mod profile;
+mod proton;
+mod psiphon;
 mod rules;
 mod store;
 mod tricks;
@@ -65,12 +68,19 @@ type Failures = Arc<Mutex<HashMap<String, String>>>;
 
 type CoreCell = Arc<OnceCell<Result<Core, String>>>;
 type ArgoState = Arc<Mutex<argo::State>>;
+type PsiphonState = Arc<Mutex<psiphon::State>>;
+type ProtonState = proton::Shared;
 
 async fn core(cell: &CoreCell) -> Result<&Core, String> {
     cell.get_or_init(Core::start).await.as_ref().map_err(Clone::clone)
 }
 
 fn main() -> Result<(), slint::PlatformError> {
+    // Jiyu's own process for Proton's CAPTCHA window (crate::captcha), before anything of the app starts
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some(captcha::ARG) {
+        std::process::exit(captcha::run(args.get(2).map_or("", String::as_str)));
+    }
     // two workers are plenty for a few gRPC streams and a download, not one per CPU
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio runtime");
     let _rt = rt.enter();
@@ -108,6 +118,8 @@ fn main() -> Result<(), slint::PlatformError> {
     let failures: Failures = Arc::default();
     // Argo's public servers on its page: the list, and what is being done with it
     let argo_state: ArgoState = Arc::default();
+    let psiphon_state: PsiphonState = Arc::default();
+    let proton_state: ProtonState = Arc::new(Mutex::new(proton::State::new()));
     // the rule the rule page shows, by its place in the list
     let current: Arc<Mutex<usize>> = Arc::default();
     show_settings(&ui, &settings.lock().unwrap());
@@ -195,12 +207,19 @@ fn main() -> Result<(), slint::PlatformError> {
 
     rule_callbacks(&ui, &settings, &current, &failures);
     argo_callbacks(&ui, &settings, &argo_state, &core_cell);
+    psiphon_callbacks(&ui, &settings, &psiphon_state, &core_cell);
+    proton_callbacks(&ui, &settings, &proton_state, &core_cell);
+    refresh_proton(&ui, &proton_state, &settings);
 
     ui.on_settings_changed({
-        let (weak, settings, cell, argo_state) = (ui.as_weak(), settings.clone(), core_cell.clone(), argo_state.clone());
+        let (weak, settings, cell, argo_state, psiphon_state, proton_state) =
+            (ui.as_weak(), settings.clone(), core_cell.clone(), argo_state.clone(), psiphon_state.clone(), proton_state.clone());
         move || {
             let ui = weak.unwrap();
             let mut s = settings.lock().unwrap();
+            let was_psiphon = (s.psiphon.region.clone(), s.psiphon.protocol.clone());
+            let was_proton = s.proton.clone();
+            let was_chain = s.chain.clone();
             let was_region = s.region.clone();
             let was_on_login = s.start_on_login;
             let was_kill_switch = s.inbound.kill_switch;
@@ -225,7 +244,21 @@ fn main() -> Result<(), slint::PlatformError> {
             }
             // each region has its Argo servers
             let region_changed = s.region != was_region;
+            let psiphon_changed = (s.psiphon.region.clone(), s.psiphon.protocol.clone()) != was_psiphon;
+            let proton_changed = s.proton != was_proton;
+            // another hop has its own modes
+            if s.chain != was_chain {
+                show_chain(&ui, &s);
+            }
             drop(s);
+            // Proton's protocol has its ports and servers
+            if proton_changed {
+                refresh_proton(&ui, &proton_state, &settings);
+            }
+            // Psiphon's region filters its servers, its protocol which ones it can reach
+            if psiphon_changed {
+                refresh_psiphon(&ui, &psiphon_state, &settings);
+            }
             if region_changed {
                 {
                     // a test under way is of the old region's servers: it ends
@@ -323,7 +356,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 // the core's parser decides: what it cannot run is not saved
                 let resolved = match core(&cell).await {
                     Ok(core) => match core.apply(&settings).await {
-                        Ok(()) => profile::resolve(core, &name, &input, &user_agent, &route).await,
+                        Ok(()) => profile::resolve(core, &name, &input, &user_agent, &settings.fetch_mode(&route)).await,
                         Err(e) => Err(e),
                     },
                     Err(e) => Err(e),
@@ -395,7 +428,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 // the same link and the user's name for it; the content is the server's answer now
                 let resolved = match core(&cell).await {
                     Ok(core) => match core.apply(&settings).await {
-                        Ok(()) => profile::resolve(core, &item.name, &item.url, &item.user_agent, &item.route).await,
+                        Ok(()) => profile::resolve(core, &item.name, &item.url, &item.user_agent, &settings.fetch_mode(&item.route)).await,
                         Err(e) => Err(e),
                     },
                     Err(e) => Err(e),
@@ -529,8 +562,16 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     ui.on_toggle_connection({
-        let (weak, profiles, settings, cell, watchers, argo_state, traffic) =
-            (ui.as_weak(), profiles.clone(), settings.clone(), core_cell.clone(), watchers.clone(), argo_state.clone(), traffic.clone());
+        let (weak, profiles, settings, cell, watchers, argo_state, traffic, proton_state) = (
+            ui.as_weak(),
+            profiles.clone(),
+            settings.clone(),
+            core_cell.clone(),
+            watchers.clone(),
+            argo_state.clone(),
+            traffic.clone(),
+            proton_state.clone(),
+        );
         move || {
             let ui = weak.unwrap();
             let state = ui.get_state();
@@ -551,27 +592,56 @@ fn main() -> Result<(), slint::PlatformError> {
                 return;
             }
             // the name, the config and the settings it connects with
-            let target = {
+            let (target, hop_config) = {
                 let (p, settings) = (profiles.lock().unwrap(), settings.lock().unwrap().clone());
-                if p.builtin.is_empty() {
+                let tests = argo_state.lock().unwrap().tests.clone();
+                let hop = settings.chain_hop().map(str::to_string);
+                // a Config hop runs the config picked last under Mine, around a built-in profile
+                let hop_config = match hop.as_deref() {
+                    Some("profile") if p.builtin.is_empty() => {
+                        return ui.set_message("The Config hop runs the config you picked last: connect with a built-in profile, or pick another hop.".into());
+                    }
+                    Some("profile") => match p.items.get(p.selected) {
+                        Some(x) => Some(picked_content(x)),
+                        None => return ui.set_message("The Config hop runs the config you picked last: add one under Mine first.".into()),
+                    },
+                    _ => None,
+                };
+                let settings = if hop.as_deref() == Some("argo") { argo::with_list(settings, &tests) } else { settings };
+                let target = if p.builtin.is_empty() {
                     // only the picked config runs, with what it goes through, as v2rayNG connects
                     p.items.get(p.selected).map(|x| (x.name.clone(), picked_content(x), settings))
                 } else {
-                    argo::connection(&p.builtin, settings, &argo_state.lock().unwrap().tests)
-                }
+                    argo::connection(&p.builtin, settings, &tests)
+                };
+                (target, hop_config)
             };
             let Some((name, content, settings)) = target else {
                 return ui.set_message("Add a profile first.".into());
             };
+            // any Psiphon it runs starts from the list the app got
+            let settings = psiphon::with_list(settings);
             set_state(&ui, "connecting", "Connecting…");
-            let (weak, cell, watchers, traffic) = (weak.clone(), cell.clone(), watchers.clone(), traffic.clone());
+            let (weak, cell, watchers, traffic, proton_state) = (weak.clone(), cell.clone(), watchers.clone(), traffic.clone(), proton_state.clone());
             tokio::spawn(async move {
+                let mut settings = settings;
                 let result = match core(&cell).await {
                     Ok(core) => {
                         let waiting = || {
                             let _ = weak.upgrade_in_event_loop(|ui| ui.set_status_text("Installing the VPN service: enter your password".into()));
                         };
-                        let r = core.connect(&name, &content, &settings, waiting).await;
+                        let r = async {
+                            // Proton's servers and key, its certificate renewed when due: its profile or hop
+                            if settings.builtin_profile == "proton" || settings.chain_hop() == Some("proton") {
+                                settings.proton_options = Some(proton::connection_options(core, &proton_state, &settings).await?);
+                            }
+                            // the core takes a hop's config as it parsed it
+                            if let Some(config) = &hop_config {
+                                settings.chain_profile = core.parse(config).await?;
+                            }
+                            core.connect(&name, &content, &settings, waiting).await
+                        }
+                        .await;
                         if r.is_err() {
                             // a half-made start must not stay up in the service
                             core.disconnect().await;
@@ -805,6 +875,7 @@ fn size(bytes: i64) -> String {
 fn show_profiles(ui: &AppWindow, p: &store::Profiles) {
     let builtin = argo::BUILTINS.iter().position(|b| b.0 == p.builtin);
     ui.set_profile_builtin(builtin.is_some());
+    ui.set_profile_builtin_key(p.builtin.as_str().into());
     if let Some(i) = builtin {
         let names: Vec<SharedString> = argo::BUILTINS.iter().map(|b| b.1.into()).collect();
         ui.set_profiles(ModelRc::new(VecModel::from(names)));
@@ -920,6 +991,12 @@ fn index_of(items: &[(&str, &str, &str)], value: &str) -> i32 {
 }
 
 fn show_settings(ui: &AppWindow, s: &store::Settings) {
+    show_warp_psiphon(ui, s);
+    show_chain(ui, s);
+    ui.set_proton_protocol_labels(ModelRc::new(VecModel::from(proton::PROTOCOLS.iter().map(|p| SharedString::from(p.1)).collect::<Vec<_>>())));
+    ui.set_proton_protocol(proton::PROTOCOLS.iter().position(|p| p.0 == proton::shown_protocol(&s.proton.protocol)).unwrap_or(0) as i32);
+    ui.set_proton_server_name(s.proton.server_name.as_str().into());
+    ui.set_proton_route(profile::ROUTES.iter().position(|r| r.0 == s.proton.fetch_route).unwrap_or(0) as i32);
     ui.set_argo_network(ARGO_NETWORKS.iter().position(|&n| n == s.argo.network).unwrap_or(0) as i32);
     ui.set_argo_protocol(if s.argo.protocol == "B" { 1 } else { 0 });
     ui.set_argo_bridge(s.argo.bridge.as_str().into());
@@ -1032,6 +1109,9 @@ fn open_utls_family(ui: &AppWindow, i: usize) {
 }
 
 fn read_settings(ui: &AppWindow, s: &mut store::Settings) {
+    read_warp_psiphon(ui, s);
+    read_proton(ui, s);
+    read_chain(ui, s);
     s.argo.network = ARGO_NETWORKS.get(ui.get_argo_network() as usize).unwrap_or(&"public").to_string();
     s.argo.protocol = if ui.get_argo_protocol() == 1 { "B" } else { "A" }.into();
     s.argo.bridge = ui.get_argo_bridge().to_string();
@@ -1180,6 +1260,336 @@ fn argo_callbacks(ui: &AppWindow, settings: &Arc<Mutex<store::Settings>>, state:
         move || refresh_argo(&weak.unwrap(), &state, &settings)
     });
     ui.on_open_url(|url| open_url(&url));
+}
+
+const WARP_TUNNELS: [&str; 2] = ["warp", "warp_masque"];
+const WARP_ENDPOINTS: [&str; 3] = ["profile", "scan", "custom"];
+const MASQUE_HTTP: [&str; 3] = ["auto", "h3", "h2"];
+
+/// A number field: "" for 0, the default.
+fn num_text(n: impl Into<u64>) -> SharedString {
+    match n.into() {
+        0 => "".into(),
+        n => n.to_string().into(),
+    }
+}
+
+/// A number field's value: 0, the default, when empty or not a number.
+fn num<T: std::str::FromStr + Default>(t: SharedString) -> T {
+    t.trim().parse().unwrap_or_default()
+}
+
+fn show_warp_psiphon(ui: &AppWindow, s: &store::Settings) {
+    let (w, sc, m, p) = (&s.warp, &s.warp.scanner, &s.warp.masque, &s.psiphon);
+    let pos = |items: &[&str], v: &str| items.iter().position(|&x| x == v).unwrap_or(0) as i32;
+    ui.set_warp_tunnel(pos(&WARP_TUNNELS, &w.tunnel));
+    ui.set_warp_license(w.license_key.as_str().into());
+    ui.set_warp_endpoint(pos(&WARP_ENDPOINTS, &w.endpoint));
+    ui.set_warp_ip(w.clean_ip.as_str().into());
+    ui.set_warp_port(num_text(w.clean_port));
+    ui.set_warp_mtu(num_text(w.mtu));
+    ui.set_warp_scan_rtt(num_text(sc.max_rtt));
+    ui.set_warp_scan_timeout(num_text(sc.timeout));
+    ui.set_warp_scan_count(num_text(sc.count));
+    ui.set_warp_scan_concurrency(num_text(sc.concurrency));
+    ui.set_warp_scan_ports(sc.ports.as_str().into());
+    ui.set_warp_scan_cidrs(sc.cidrs.as_str().into());
+    ui.set_masque_http(pos(&MASQUE_HTTP, &m.vhttp));
+    ui.set_masque_sni(m.server_name.as_str().into());
+    ui.set_masque_ech(m.ech);
+    ui.set_masque_ech_config(m.ech_config.as_str().into());
+    ui.set_masque_ech_query(m.ech_query_server_name.as_str().into());
+    ui.set_masque_ipv6(m.use_ipv6);
+    ui.set_masque_udp_timeout(num_text(m.udp_timeout));
+    ui.set_masque_keepalive(num_text(m.keepalive));
+    ui.set_masque_packet_size(num_text(m.packet_size));
+    ui.set_masque_reconnect(num_text(m.reconnect_delay));
+    ui.set_masque_insecure(m.tls_insecure);
+
+    let strings = |v: Vec<String>| ModelRc::new(VecModel::from(v.into_iter().map(SharedString::from).collect::<Vec<_>>()));
+    ui.set_psiphon_region_labels(strings(psiphon::REGIONS.iter().map(|r| r.1.to_string()).collect()));
+    ui.set_psiphon_region(psiphon::REGIONS.iter().position(|r| r.0 == p.region).unwrap_or(0) as i32);
+    ui.set_psiphon_protocol_labels(strings(std::iter::once("Auto").chain(psiphon::PROTOCOLS).map(String::from).collect()));
+    ui.set_psiphon_protocol(psiphon::PROTOCOLS.iter().position(|&x| x == p.protocol).map_or(0, |i| i as i32 + 1));
+    ui.set_psiphon_conduit(p.conduit_pairing_id.as_str().into());
+    ui.set_psiphon_route(profile::ROUTES.iter().position(|r| r.0 == p.fetch_route).unwrap_or(0) as i32);
+    let cdns: Vec<PsiphonCdn> = psiphon::CDNS.iter().map(|c| PsiphonCdn { name: c.1.into(), on: p.cdns.iter().any(|x| x == c.0) }).collect();
+    ui.set_psiphon_cdns(ModelRc::new(VecModel::from(cdns)));
+    ui.set_psiphon_edges(p.edges.as_str().into());
+    ui.set_psiphon_names(p.server_names.as_str().into());
+}
+
+fn read_warp_psiphon(ui: &AppWindow, s: &mut store::Settings) {
+    let pick = |items: &[&'static str], i: i32| items.get(i as usize).copied().unwrap_or(items[0]).to_string();
+    let w = &mut s.warp;
+    w.tunnel = pick(&WARP_TUNNELS, ui.get_warp_tunnel());
+    w.license_key = ui.get_warp_license().trim().to_string();
+    w.endpoint = pick(&WARP_ENDPOINTS, ui.get_warp_endpoint());
+    w.clean_ip = ui.get_warp_ip().trim().to_string();
+    w.clean_port = num(ui.get_warp_port());
+    w.mtu = num(ui.get_warp_mtu());
+    let sc = &mut w.scanner;
+    sc.max_rtt = num(ui.get_warp_scan_rtt());
+    sc.timeout = num(ui.get_warp_scan_timeout());
+    sc.count = num(ui.get_warp_scan_count());
+    sc.concurrency = num(ui.get_warp_scan_concurrency());
+    sc.ports = ui.get_warp_scan_ports().trim().to_string();
+    sc.cidrs = ui.get_warp_scan_cidrs().trim().to_string();
+    let m = &mut w.masque;
+    m.vhttp = pick(&MASQUE_HTTP, ui.get_masque_http());
+    m.server_name = ui.get_masque_sni().trim().to_string();
+    m.ech = ui.get_masque_ech();
+    m.ech_config = ui.get_masque_ech_config().trim().to_string();
+    m.ech_query_server_name = ui.get_masque_ech_query().trim().to_string();
+    m.use_ipv6 = ui.get_masque_ipv6();
+    m.udp_timeout = num(ui.get_masque_udp_timeout());
+    m.keepalive = num(ui.get_masque_keepalive());
+    m.packet_size = num(ui.get_masque_packet_size());
+    m.reconnect_delay = num(ui.get_masque_reconnect());
+    m.tls_insecure = ui.get_masque_insecure();
+
+    let p = &mut s.psiphon;
+    p.region = psiphon::REGIONS.get(ui.get_psiphon_region() as usize).map_or("AUTO", |r| r.0).into();
+    p.protocol = usize::try_from(ui.get_psiphon_protocol() - 1).ok().and_then(|i| psiphon::PROTOCOLS.get(i)).map_or("", |x| x).into();
+    p.conduit_pairing_id = ui.get_psiphon_conduit().trim().to_string();
+    p.fetch_route = profile::ROUTES.get(ui.get_psiphon_route() as usize).map_or("", |r| r.0).into();
+    let cdns = ui.get_psiphon_cdns();
+    p.cdns = psiphon::CDNS.iter().enumerate().filter(|(i, _)| cdns.row_data(*i).is_some_and(|c| c.on)).map(|(_, c)| c.0.to_string()).collect();
+    p.edges = ui.get_psiphon_edges().trim().to_string();
+    p.server_names = ui.get_psiphon_names().trim().to_string();
+}
+
+/// The Psiphon page's servers: the list the app got, tested and pinned (psiphon.rs).
+fn psiphon_callbacks(ui: &AppWindow, settings: &Arc<Mutex<store::Settings>>, state: &PsiphonState, cell: &CoreCell) {
+    let all = || (ui.as_weak(), settings.clone(), state.clone(), cell.clone());
+    ui.on_psiphon_open({
+        let (weak, settings, state, _) = all();
+        move || {
+            let idle = { let s = state.lock().unwrap(); s.list.servers.is_empty() && !s.list.busy() };
+            if idle {
+                psiphon_read(&weak, &settings, &state);
+            }
+        }
+    });
+    ui.on_psiphon_get_list({
+        let (weak, settings, state, cell) = all();
+        move || {
+            if state.lock().unwrap().list.busy() {
+                return;
+            }
+            {
+                let mut s = state.lock().unwrap();
+                s.list.loading = true;
+                s.list.error.clear();
+            }
+            refresh_psiphon_later(&weak, &state, &settings);
+            let now = settings.lock().unwrap().clone();
+            let (weak, settings, state, cell) = (weak.clone(), settings.clone(), state.clone(), cell.clone());
+            tokio::spawn(async move {
+                let got = match core(&cell).await {
+                    Ok(core) => psiphon::get_list(core, &now).await,
+                    Err(e) => Err(e),
+                };
+                {
+                    let mut s = state.lock().unwrap();
+                    s.list.loading = false;
+                    if let Err(e) = got {
+                        s.list.error = format!("Could not get the list: {e}");
+                    }
+                }
+                psiphon_read(&weak, &settings, &state);
+            });
+        }
+    });
+    ui.on_psiphon_test_all({
+        let (weak, settings, state, cell) = all();
+        move || psiphon_test(&weak, &settings, &state, &cell)
+    });
+    ui.on_psiphon_stop({
+        let (weak, settings, state, _) = all();
+        move || {
+            state.lock().unwrap().list.stop();
+            refresh_psiphon(&weak.unwrap(), &state, &settings);
+        }
+    });
+    ui.on_psiphon_clear({
+        let (weak, settings, state, _) = all();
+        move || {
+            state.lock().unwrap().clear();
+            refresh_psiphon(&weak.unwrap(), &state, &settings);
+        }
+    });
+    ui.on_psiphon_pin({
+        let (weak, settings, state, _) = all();
+        move |ip| {
+            let ui = weak.unwrap();
+            {
+                let mut s = settings.lock().unwrap();
+                s.psiphon.server = ip.to_string();
+                if let Err(e) = store::save_settings(&s) {
+                    ui.set_message(format!("Could not save settings: {e}").into());
+                }
+            }
+            refresh_psiphon(&ui, &state, &settings);
+        }
+    });
+    ui.on_psiphon_filter({
+        let (weak, settings, state, _) = all();
+        move || refresh_psiphon(&weak.unwrap(), &state, &settings)
+    });
+    ui.on_psiphon_cdn_toggled({
+        let weak = ui.as_weak();
+        move |i, on| {
+            let ui = weak.unwrap();
+            let cdns = ui.get_psiphon_cdns();
+            if let Some(mut c) = cdns.row_data(i as usize) {
+                c.on = on;
+                cdns.set_row_data(i as usize, c);
+            }
+            ui.invoke_settings_changed();
+        }
+    });
+}
+
+/// Reads the list file the app got, off the UI thread.
+fn psiphon_read(weak: &Weak<AppWindow>, settings: &Arc<Mutex<store::Settings>>, state: &PsiphonState) {
+    let (weak, settings, state) = (weak.clone(), settings.clone(), state.clone());
+    tokio::task::spawn_blocking(move || {
+        let read = psiphon::read_list();
+        {
+            let mut s = state.lock().unwrap();
+            match read {
+                Ok(Some((servers, got_at))) => s.set_servers(servers, got_at),
+                Ok(None) => {}
+                Err(e) => s.list.error = format!("Could not read the list: {e}"),
+            }
+        }
+        refresh_psiphon_later(&weak, &state, &settings);
+    });
+}
+
+/// Tests the servers the page shows that run the protocol set.
+fn psiphon_test(weak: &Weak<AppWindow>, settings: &Arc<Mutex<store::Settings>>, state: &PsiphonState, cell: &CoreCell) {
+    let now = settings.lock().unwrap().clone();
+    let (run, servers) = {
+        let mut st = state.lock().unwrap();
+        if st.list.busy() {
+            return;
+        }
+        let hide_failed = weak.upgrade().is_some_and(|ui| ui.get_psiphon_hide_failed());
+        let servers: Vec<psiphon::Server> = st
+            .rows(&now.psiphon.region, hide_failed, &now.psiphon.server)
+            .iter()
+            .filter_map(|ip| st.servers.get(ip))
+            .filter(|s| s.runs(&now.psiphon.protocol))
+            .cloned()
+            .collect();
+        if servers.is_empty() {
+            return;
+        }
+        (st.start_test(servers.iter().map(|s| s.ip.clone()).collect()), servers)
+    };
+    refresh_psiphon_later(weak, state, settings);
+    let (weak, settings, state, cell) = (weak.clone(), settings.clone(), state.clone(), cell.clone());
+    tokio::spawn(async move {
+        // the core tests with the settings it was given last: these, with the list
+        let applied = match core(&cell).await {
+            Ok(core) => core.apply(&psiphon::with_list(now.clone())).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = applied {
+            {
+                let mut st = state.lock().unwrap();
+                if st.list.run == run {
+                    st.list.stop();
+                    st.list.error = e;
+                }
+            }
+            return refresh_psiphon_later(&weak, &state, &settings);
+        }
+        let tunnel = {
+            let cell = cell.clone();
+            move |ip: String| {
+                let cell = cell.clone();
+                async move {
+                    match core(&cell).await {
+                        Ok(core) => core.test_psiphon_server(&ip).await,
+                        Err(e) => (-1, e),
+                    }
+                }
+            }
+        };
+        let done = {
+            let (weak, state, settings) = (weak.clone(), state.clone(), settings.clone());
+            move || refresh_psiphon_later(&weak, &state, &settings)
+        };
+        psiphon::test(state.clone(), run, servers, now.psiphon.protocol.clone(), tunnel, done).await;
+        refresh_psiphon_later(&weak, &state, &settings);
+    });
+}
+
+fn refresh_psiphon_later(weak: &Weak<AppWindow>, state: &PsiphonState, settings: &Arc<Mutex<store::Settings>>) {
+    let (state, settings) = (state.clone(), settings.clone());
+    let _ = weak.upgrade_in_event_loop(move |ui| refresh_psiphon(&ui, &state, &settings));
+}
+
+/// Shows the Psiphon page's servers as they are now.
+fn refresh_psiphon(ui: &AppWindow, state: &PsiphonState, settings: &Arc<Mutex<store::Settings>>) {
+    let p = settings.lock().unwrap().psiphon.clone();
+    let st = state.lock().unwrap();
+    let ips = st.rows(&p.region, ui.get_psiphon_hide_failed(), &p.server);
+    let rows: Vec<PsiphonServerRow> = ips
+        .iter()
+        .map(|ip| {
+            let server = st.servers.get(ip);
+            let runs = server.is_some_and(|s| s.runs(&p.protocol));
+            let detail = server.map_or(String::new(), |s| {
+                let protocols = s.protocols.join(" · ");
+                let head = psiphon::country(&s.region);
+                if runs { format!("{head} · {protocols}") } else { format!("{head} · no {} · {protocols}", p.protocol) }
+            });
+            let (state, result) = match st.list.tests.get(ip) {
+                _ if st.list.testing.contains(ip) => ("testing", String::new()),
+                Some(&ms) if ms >= 0 => ("ok", format!("{ms} ms")),
+                Some(_) => ("fail", "✗".into()),
+                None => ("", String::new()),
+            };
+            PsiphonServerRow {
+                ip: ip.as_str().into(),
+                detail: detail.into(),
+                state: state.into(),
+                result: result.into(),
+                error: st.errors.get(ip).map_or("", |e| e.as_str()).into(),
+                runs,
+            }
+        })
+        .collect();
+    let shown = rows.len();
+    ui.set_psiphon_servers(ModelRc::new(VecModel::from(rows)));
+    ui.set_psiphon_pinned(p.server.as_str().into());
+    let listed = st.servers.contains_key(&p.server);
+    ui.set_psiphon_auto(p.server.is_empty());
+    ui.set_psiphon_pin_note(if p.server.is_empty() || listed || st.servers.is_empty() {
+        "".into()
+    } else {
+        format!("{} is not in the list the app got: Psiphon may not find it.", p.server).into()
+    });
+    let region = psiphon::REGIONS.iter().find(|r| r.0 == p.region).map_or("Auto", |r| r.1);
+    ui.set_psiphon_count(if st.servers.is_empty() { "".into() } else { format!("{shown} of {} servers · {region}", st.servers.len()).into() });
+    ui.set_psiphon_list_status(
+        match st.list.got_at {
+            _ if st.list.loading => "Getting the list…".to_string(),
+            Some(t) => argo::got_text(t, std::time::SystemTime::now()),
+            None => "Not got yet: Psiphon starts from the list built into Jiyu.".to_string(),
+        }
+        .into(),
+    );
+    ui.set_psiphon_error(st.list.error.as_str().into());
+    ui.set_psiphon_busy(st.list.busy());
+    ui.set_psiphon_testing(!st.list.testing.is_empty());
+    let done = st.list.total - st.list.testing.len().min(st.list.total);
+    ui.set_psiphon_progress(if st.list.testing.is_empty() { "".into() } else { format!("{done}/{}", st.list.total).into() });
+    ui.set_psiphon_tested(!st.list.tests.is_empty());
 }
 
 /// Shows the Argo page's servers as they are now.
@@ -1570,6 +1980,278 @@ fn new_key() -> Result<String, String> {
 fn open_at(v: &str) -> (Option<i32>, Option<i32>) {
     let mut n = v.split(':').map(|n| n.trim().parse::<i32>().ok());
     (n.next().flatten(), n.next().flatten())
+}
+
+/// Home's quick settings: the chain's hop, its modes, and what it does.
+fn show_chain(ui: &AppWindow, s: &store::Settings) {
+    let labels = |l: &[(&str, &str)]| ModelRc::new(VecModel::from(l.iter().map(|x| SharedString::from(x.1)).collect::<Vec<_>>()));
+    ui.set_chain_status_labels(labels(&store::CHAIN_STATUSES));
+    ui.set_chain_status(store::CHAIN_STATUSES.iter().position(|x| x.0 == s.chain.status).unwrap_or(0) as i32);
+    let modes = store::chain_modes(&s.chain.status);
+    ui.set_chain_mode_labels(labels(modes));
+    let mode = s.chain_hop().unwrap_or("");
+    let i = modes.iter().position(|m| m.0 == mode).unwrap_or(0);
+    ui.set_chain_mode(i as i32);
+    let (key, name) = modes.get(i).copied().unwrap_or(("", ""));
+    // the settings page of the hop's mode, as Home's Edit of a built-in opens it
+    ui.set_chain_edit_section(match key {
+        "warp" => 10,
+        "psiphon" => 11,
+        "proton" => 12,
+        "argo" => 9,
+        "fragment" => 7,
+        _ => -1,
+    });
+    let name = if key == "profile" { "The config you picked last" } else { name };
+    ui.set_chain_note(
+        match s.chain.status.as_str() {
+            "extra_security" => format!("{name} goes after the profile: the internet sees its IP, and the profile's server cannot see your traffic. Good for public proxies; a bit slower."),
+            "unblocker" => format!("{name} goes before the profile, to reach its server past filtering. For a personal proxy; a bit slower."),
+            _ => "Straight through the profile.".into(),
+        }
+        .into(),
+    );
+}
+
+fn read_chain(ui: &AppWindow, s: &mut store::Settings) {
+    let status = store::CHAIN_STATUSES.get(ui.get_chain_status() as usize).map_or("off", |x| x.0);
+    // the modes shown are the old hop's until Home shows the new one's
+    if status == s.chain.status {
+        if let Some(m) = store::chain_modes(status).get(ui.get_chain_mode() as usize) {
+            match status {
+                "extra_security" => s.chain.extra_security = m.0.into(),
+                "unblocker" => s.chain.unblocker = m.0.into(),
+                _ => {}
+            }
+        }
+    }
+    s.chain.status = status.into();
+}
+
+/// Settings > Proton's protocol, port, Stealth SNI and route.
+fn read_proton(ui: &AppWindow, s: &mut store::Settings) {
+    let protocol = proton::PROTOCOLS.get(ui.get_proton_protocol() as usize).map_or(proton::AUTO, |p| p.0);
+    // the port list shown is the old protocol's until the page shows the new one's
+    if protocol == proton::shown_protocol(&s.proton.protocol) {
+        let port = ui.get_proton_port_labels().row_data(ui.get_proton_port() as usize).and_then(|l| l.parse().ok()).unwrap_or(0);
+        match protocol {
+            "wireguard-udp" => s.proton.udp_port = port,
+            "wireguard-tcp" => s.proton.tcp_port = port,
+            "wireguard-tls" => s.proton.tls_port = port,
+            _ => {}
+        }
+    }
+    s.proton.protocol = protocol.into();
+    s.proton.server_name = ui.get_proton_server_name().trim().to_lowercase();
+    s.proton.fetch_route = profile::ROUTES.get(ui.get_proton_route() as usize).map_or("", |r| r.0).into();
+}
+
+fn proton_callbacks(ui: &AppWindow, settings: &Arc<Mutex<store::Settings>>, state: &ProtonState, cell: &CoreCell) {
+    let all = || (ui.as_weak(), settings.clone(), state.clone(), cell.clone());
+    // a signed-in account with no list yet: fetched once when the page opens
+    ui.on_proton_open({
+        let (weak, settings, state, cell) = all();
+        move || {
+            let want = { let st = state.lock().unwrap(); st.account.signed_in() && st.servers.is_empty() && !st.busy };
+            if want {
+                proton_spawn(&weak, &state, &settings, &cell, |core, st, s| Box::pin(proton::load_servers(core, st, s)));
+            }
+        }
+    });
+    ui.on_proton_login({
+        let (weak, settings, state, cell) = all();
+        move |username, password| {
+            if state.lock().unwrap().busy || username.trim().is_empty() || password.is_empty() {
+                return;
+            }
+            proton::begin_login(&state, &username, &password);
+            proton_spawn(&weak, &state, &settings, &cell, |core, st, s| Box::pin(proton::login(core, st, s)));
+        }
+    });
+    ui.on_proton_send_code({
+        let (weak, settings, state, cell) = all();
+        move |code| {
+            if state.lock().unwrap().busy || code.trim().is_empty() {
+                return;
+            }
+            let code = code.to_string();
+            proton_spawn(&weak, &state, &settings, &cell, move |core, st, s| Box::pin(async move { proton::two_factor(core, st, s, &code).await }));
+        }
+    });
+    ui.on_proton_refresh({
+        let (weak, settings, state, cell) = all();
+        move || proton_spawn(&weak, &state, &settings, &cell, |core, st, s| Box::pin(proton::load_servers(core, st, s)))
+    });
+    ui.on_proton_logout({
+        let (weak, settings, state, cell) = all();
+        move || {
+            if !state.lock().unwrap().busy {
+                proton_spawn(&weak, &state, &settings, &cell, |core, st, s| Box::pin(proton::logout(core, st, s)));
+            }
+        }
+    });
+    ui.on_proton_pick_auto({
+        let (weak, settings, state, _) = all();
+        move || {
+            state.lock().unwrap().select_auto();
+            refresh_proton(&weak.unwrap(), &state, &settings);
+        }
+    });
+    ui.on_proton_pick({
+        let (weak, settings, state, _) = all();
+        move |server, physical| {
+            let protocol = settings.lock().unwrap().proton.protocol.clone();
+            state.lock().unwrap().select(&server, &physical, &protocol);
+            refresh_proton(&weak.unwrap(), &state, &settings);
+        }
+    });
+    let test = |only: Option<Vec<String>>, weak: &Weak<AppWindow>, settings: &Arc<Mutex<store::Settings>>, state: &ProtonState, cell: &CoreCell| {
+        if state.lock().unwrap().test_running {
+            return;
+        }
+        proton_spawn(weak, state, settings, cell, move |core, st, s| Box::pin(proton::test(core, st, s, only)));
+    };
+    ui.on_proton_test_all({
+        let (weak, settings, state, cell) = all();
+        move || test(None, &weak, &settings, &state, &cell)
+    });
+    ui.on_proton_test_country({
+        let (weak, settings, state, cell) = all();
+        move |country| {
+            let ids = state.lock().unwrap().servers.iter().filter(|s| s.exit_country == country.as_str()).map(|s| s.id.clone()).collect();
+            test(Some(ids), &weak, &settings, &state, &cell)
+        }
+    });
+    ui.on_proton_test_server({
+        let (weak, settings, state, cell) = all();
+        move |id| test(Some(vec![id.to_string()]), &weak, &settings, &state, &cell)
+    });
+    ui.on_proton_toggle({
+        let (weak, settings, state, _) = all();
+        move |kind, id| {
+            {
+                let key = format!("{kind}:{id}");
+                let mut st = state.lock().unwrap();
+                if !st.toggled.remove(&key) {
+                    st.toggled.insert(key);
+                }
+            }
+            refresh_proton(&weak.unwrap(), &state, &settings);
+        }
+    });
+    ui.on_proton_filter({
+        let (weak, settings, state, _) = all();
+        move || refresh_proton(&weak.unwrap(), &state, &settings)
+    });
+}
+
+/// A Proton call to the core, the page shown as it goes: a login waits on its CAPTCHA window, a test on
+/// its tunnels.
+fn proton_spawn<F>(weak: &Weak<AppWindow>, state: &ProtonState, settings: &Arc<Mutex<store::Settings>>, cell: &CoreCell, op: F)
+where
+    F: for<'a> FnOnce(&'a Core, &'a ProtonState, &'a store::Settings) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> + Send + 'static,
+{
+    let (weak, state, settings, cell) = (weak.clone(), state.clone(), settings.clone(), cell.clone());
+    tokio::spawn(async move {
+        let now = settings.lock().unwrap().clone();
+        let ticker = {
+            let (weak, state, settings) = (weak.clone(), state.clone(), settings.clone());
+            tokio::spawn(async move {
+                // redrawn only on a change: rows made anew under the pointer would lose its click
+                let mut shown = None;
+                loop {
+                    let now = Some(state.lock().unwrap().snapshot());
+                    if now != shown {
+                        refresh_proton_later(&weak, &state, &settings);
+                        shown = now;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                }
+            })
+        };
+        match core(&cell).await {
+            Ok(core) => op(core, &state, &now).await,
+            Err(e) => state.lock().unwrap().error = e,
+        }
+        ticker.abort();
+        refresh_proton_later(&weak, &state, &settings);
+    });
+}
+
+fn refresh_proton_later(weak: &Weak<AppWindow>, state: &ProtonState, settings: &Arc<Mutex<store::Settings>>) {
+    let (state, settings) = (state.clone(), settings.clone());
+    let _ = weak.upgrade_in_event_loop(move |ui| refresh_proton(&ui, &state, &settings));
+}
+
+/// Shows Settings > Proton as it is now: the account, the protocol's ports, the server list.
+fn refresh_proton(ui: &AppWindow, state: &ProtonState, settings: &Arc<Mutex<store::Settings>>) {
+    let p = settings.lock().unwrap().proton.clone();
+    let st = state.lock().unwrap();
+    let protocol = proton::shown_protocol(&p.protocol);
+    ui.set_proton_signed_in(st.account.signed_in());
+    ui.set_proton_busy(st.busy);
+    ui.set_proton_captcha(st.captcha);
+    ui.set_proton_two_factor(st.need_two_factor);
+    ui.set_proton_error(st.error.as_str().into());
+    let saved = st.saved_at.map(|t| format!("Proton could not be reached: this is the list kept from before ({}).", argo::got_text(t, std::time::SystemTime::now()).to_lowercase()));
+    ui.set_proton_saved_note(saved.unwrap_or_default().into());
+    ui.set_proton_account(if st.account.username.is_empty() { "Guest".into() } else { st.account.username.as_str().into() });
+    ui.set_proton_plan(if st.plan.is_empty() { SharedString::new() } else { format!("Plan: {}", st.plan).into() });
+    ui.set_proton_protocol_note(
+        match protocol {
+            "wireguard-udp" => "WireGuard over UDP, with noise and MTU.",
+            "wireguard-tcp" => "WireGuard in TCP, for networks that block UDP.",
+            "wireguard-tls" => "WireGuard in TLS, looks like HTTPS.",
+            _ => "UDP, then TCP, then Stealth: the first that answers.",
+        }
+        .into(),
+    );
+    // UDP 443 is not offered: a stored one shows as Auto
+    let port = match protocol {
+        "wireguard-udp" => p.udp_port,
+        "wireguard-tcp" => p.tcp_port,
+        "wireguard-tls" => p.tls_port,
+        _ => 0,
+    };
+    let mut ports = st.account.ports(protocol);
+    if port != 0 && !ports.contains(&port) {
+        ports.push(port);
+    }
+    ports.retain(|&p| !(protocol == "wireguard-udp" && p == 443));
+    let shown = ports.iter().position(|&x| x == port).map_or(0, |i| i + 1);
+    let labels: Vec<SharedString> = std::iter::once("Auto".into()).chain(ports.iter().map(|p| p.to_string().into())).collect();
+    ui.set_proton_port_labels(ModelRc::new(VecModel::from(labels)));
+    ui.set_proton_port(shown as i32);
+    ui.set_proton_port_note(if shown == 0 { "Every port tested, the first that answers." } else { "Always this port." }.into());
+    ui.set_proton_route_note(
+        match p.fetch_route.as_str() {
+            "fragment" => "Splits the TLS ClientHello, no tunnel.",
+            "warp" => "A WARP tunnel for Proton's fetches only.",
+            "mhr" => "Through MHR's Google front.",
+            _ => "Straight to Proton's API.",
+        }
+        .into(),
+    );
+    ui.set_proton_auto(st.account.server == proton::AUTO);
+    ui.set_proton_testing(st.test_running);
+    ui.set_proton_has_servers(!st.servers.is_empty());
+    let rows: Vec<ProtonRow> = st
+        .rows(protocol, &ui.get_proton_query(), ui.get_proton_hide_failed())
+        .into_iter()
+        .map(|r| ProtonRow {
+            kind: r.kind.into(),
+            id: r.id.into(),
+            server: r.server.into(),
+            title: r.title.into(),
+            detail: r.detail.into(),
+            state: r.state.into(),
+            result: r.result.into(),
+            picked: r.picked,
+            expandable: r.expandable,
+            expanded: r.expanded,
+        })
+        .collect();
+    ui.set_proton_rows(ModelRc::new(VecModel::from(rows)));
 }
 
 #[cfg(test)]

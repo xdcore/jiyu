@@ -1,6 +1,6 @@
 [package]
 name = "jiyu"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 
 [dependencies]
@@ -22,6 +22,8 @@ base64 = "0.22"
 url = "2"
 percent-encoding = "2"
 getrandom = "0.3"
+# dlopen for the CAPTCHA window (src/captcha.rs)
+libc = "0.2"
 
 [build-dependencies]
 slint-build = "1.19"
