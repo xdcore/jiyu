@@ -111,6 +111,8 @@ pub fn up(addresses: &[(IpAddr, u8)], mtu: u16, rules: &[Rule], netlink: &mut Ne
         }
     }
     let failed = netlink.routes(&routes, TABLE, index)?;
+    let direct: Vec<(IpAddr, u8)> = routes.iter().filter(|r| r.2 == RouteKind::Throw).map(|r| (r.0, r.1)).collect();
+    crate::killswitch::allow_direct(&direct);
     if failed > 0 {
         eprintln!("{SERVICE}: {failed} of {} rule routes were not added", routes.len());
     }
@@ -152,6 +154,7 @@ pub fn down() {
         let _ = run("ip", &[family, "route", "flush", "table", &table]);
     }
     let _ = nft(&format!("table inet {NFT_TABLE}\ndelete table inet {NFT_TABLE}\n"));
+    crate::killswitch::forget_direct();
     let _ = run("ip", &["link", "del", TUN]);
     let _ = std::fs::remove_file(marker());
 }

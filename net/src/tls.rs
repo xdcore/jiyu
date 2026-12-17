@@ -6,7 +6,7 @@
 use btls::ssl::{CertificateCompressionAlgorithm, CertificateCompressor, KeyShare, SslConnector, SslMethod, SslOptions, SslVerifyMode, SslVersion};
 use btls::x509::X509;
 use btls::x509::store::X509StoreBuilder;
-use foreign_types::ForeignTypeRef;
+use foreign_types::{ForeignType, ForeignTypeRef};
 use std::io;
 use std::pin::Pin;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -137,21 +137,20 @@ pub const HELLOS: [Hello; 12] = [
     firefox("hellofirefox_102", b"\x02h2", false),
 ];
 
-/// The hello a `tls-fingerprint` setting names, when this TLS can make it: the core's names (sing-box's
-/// short ones, Xray's hello names, in any case), Auto ("") this system's browser as the core's
-/// systemFingerprint has it. None for one only the core's uTLS has (Safari, iOS, older ones, random).
-pub fn hello(name: &str) -> Option<&'static Hello> {
+/// The hello a `tls-fingerprint` setting names: the core's names (sing-box's short ones, Xray's hello
+/// names, in any case). Auto (""), and a name the core no longer has (Safari, iOS, random and the like:
+/// it keeps only these), are this system's browser, as the core's systemFingerprint: Firefox on Linux,
+/// Chrome elsewhere.
+pub fn hello(name: &str) -> &'static Hello {
     let name = name.to_ascii_lowercase();
     let name = match name.as_str() {
-        "" if cfg!(any(target_os = "macos", target_os = "ios")) => return None,
-        "" if cfg!(target_os = "linux") => "hellofirefox_148",
-        "" | "chrome" | "hellochrome_auto" | "chrome_psk" | "chrome_psk_shuffle" | "chrome_padding_psk_shuffle" | "chrome_pq" | "chrome_pq_psk" => {
-            "hellochrome_155"
-        }
+        "chrome" | "hellochrome_auto" | "chrome_psk" | "chrome_psk_shuffle" | "chrome_padding_psk_shuffle" | "chrome_pq" | "chrome_pq_psk" => "hellochrome_155",
         "firefox" | "hellofirefox_auto" => "hellofirefox_148",
         other => other,
     };
-    HELLOS.iter().find(|h| h.name == name)
+    let auto = if cfg!(target_os = "linux") { "hellofirefox_148" } else { "hellochrome_155" };
+    let find = |name: &str| HELLOS.iter().find(|h| h.name == name);
+    find(name).or_else(|| find(auto)).expect("Auto's hello is in HELLOS")
 }
 
 struct Brotli;
@@ -199,7 +198,7 @@ pub async fn connect_unverified<S>(stream: S, server_name: &str, hello: &Hello) 
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
 {
-    handshake(stream, server_name, hello, Verify::Nothing, None).await
+    handshake(stream, server_name, hello, Verify::Nothing, None, None).await
 }
 
 /// A handshake to `server_name` over `stream` as `hello`, its certificate checked against the system's roots.
@@ -207,17 +206,18 @@ pub async fn connect<S>(stream: S, server_name: &str, hello: &Hello) -> io::Resu
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
 {
-    handshake(stream, server_name, hello, Verify::Roots, None).await
+    handshake(stream, server_name, hello, Verify::Roots, None, None).await
 }
 
 /// A handshake as `hello` with this client certificate, the server's certificate taken only with the
-/// public key `pinned` (SubjectPublicKeyInfo DER; None: any), as WARP's MASQUE pins Cloudflare's edge.
-pub async fn connect_pinned_or_any<S>(stream: S, server_name: &str, hello: &Hello, pinned: Option<&[u8]>, identity: &Identity) -> io::Result<TlsStream<S>>
+/// public key `pinned` (SubjectPublicKeyInfo DER; None: any), as WARP's MASQUE pins Cloudflare's edge;
+/// `ech`: an ECHConfigList to hide the server name in.
+pub async fn connect_pinned_or_any<S>(stream: S, server_name: &str, hello: &Hello, pinned: Option<&[u8]>, identity: &Identity, ech: Option<&[u8]>) -> io::Result<TlsStream<S>>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
 {
     let verify = pinned.map_or(Verify::Nothing, |k| Verify::Pinned(k.to_vec()));
-    handshake(stream, server_name, hello, verify, Some(identity)).await
+    handshake(stream, server_name, hello, verify, Some(identity), ech).await
 }
 
 /// How the server's certificate is checked.
@@ -257,8 +257,28 @@ impl Identity {
     }
 }
 
+#[cfg(test)]
+static TEST_ROOTS: std::sync::Mutex<Vec<X509>> = std::sync::Mutex::new(Vec::new());
+
+/// A root the tests' local servers' certificates chain to, trusted with the system's.
+#[cfg(test)]
+pub fn trust_for_tests(root: X509) {
+    TEST_ROOTS.lock().unwrap().push(root);
+}
+
 /// The system's root certificates: the bundle SSL_CERT_FILE names, or the distribution's.
 fn roots() -> io::Result<Vec<X509>> {
+    #[cfg(test)]
+    {
+        let mut all = system_roots().unwrap_or_default();
+        all.extend(TEST_ROOTS.lock().unwrap().iter().cloned());
+        return Ok(all);
+    }
+    #[cfg(not(test))]
+    system_roots()
+}
+
+fn system_roots() -> io::Result<Vec<X509>> {
     let path = std::env::var_os("SSL_CERT_FILE").map(std::path::PathBuf::from).into_iter().chain(
         ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem"].map(std::path::PathBuf::from),
     );
@@ -285,14 +305,44 @@ const TRUST_ANCHORS: [&[u8]; 28] = [
     &[0xd6, 0x79, 0x09, 0x0c], &[0xd6, 0x79, 0x09, 0x0d], &[0xd6, 0x79, 0x09, 0x0f],
 ];
 
-async fn handshake<S>(stream: S, server_name: &str, h: &Hello, verify: Verify, identity: Option<&Identity>) -> io::Result<TlsStream<S>>
+async fn handshake<S>(stream: S, server_name: &str, h: &Hello, verify: Verify, identity: Option<&Identity>, ech: Option<&[u8]>) -> io::Result<TlsStream<S>>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
 {
+    let ssl = ssl(server_name, h, verify, identity, false, ech, None)?;
+    let mut tls = TlsStream::new(ssl, stream).map_err(other)?;
+    Pin::new(&mut tls).connect().await.map_err(other)?;
+    Ok(tls)
+}
+
+/// A QUIC handshake's TLS as `hello` (crate::quic drives it): TLS 1.3 only, ALPN h3, no ALPS (h2's) or
+/// record size limit, the client certificate and pinned key as connect_pinned_or_any's.
+pub fn quic_ssl(server_name: &str, hello: &Hello, pinned: Option<&[u8]>, identity: &Identity, ech: Option<&[u8]>) -> io::Result<btls::ssl::Ssl> {
+    let verify = pinned.map_or(Verify::Nothing, |k| Verify::Pinned(k.to_vec()));
+    ssl(server_name, hello, verify, Some(identity), true, ech, None)
+}
+
+/// connect's handshake offering only HTTP/1.1 in its ALPN: a server that would take h2 speaks 1.1.
+pub async fn connect_http1<S>(stream: S, server_name: &str, hello: &Hello) -> io::Result<TlsStream<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
+{
+    let ssl = ssl(server_name, hello, Verify::Roots, None, false, None, Some(b"\x08http/1.1"))?;
+    let mut tls = TlsStream::new(ssl, stream).map_err(other)?;
+    Pin::new(&mut tls).connect().await.map_err(other)?;
+    Ok(tls)
+}
+
+/// The server took no ECH from the config offered (BoringSSL's ECH_REJECTED): the caller tries without.
+pub fn ech_rejected(e: &impl std::fmt::Display) -> bool {
+    e.to_string().contains("ECH_REJECTED")
+}
+
+fn ssl(server_name: &str, h: &Hello, verify: Verify, identity: Option<&Identity>, quic: bool, ech: Option<&[u8]>, alpn: Option<&[u8]>) -> io::Result<btls::ssl::Ssl> {
     let refused = |what: &str| other(format!("BoringSSL refused {}'s {what}", h.name));
     let chrome = h.order.is_empty();
     let mut b = SslConnector::builder(SslMethod::tls()).map_err(other)?;
-    b.set_min_proto_version(Some(SslVersion::TLS1_2)).map_err(other)?;
+    b.set_min_proto_version(Some(if quic { SslVersion::TLS1_3 } else { SslVersion::TLS1_2 })).map_err(other)?;
     b.set_max_proto_version(Some(SslVersion::TLS1_3)).map_err(other)?;
     b.set_preserve_tls13_cipher_list(h.tls13);
     b.set_cipher_list(h.ciphers).map_err(other)?;
@@ -314,7 +364,7 @@ where
     if !h.ticket {
         b.set_options(SslOptions::NO_TICKET);
     }
-    b.set_alpn_protos(h.alpn).map_err(other)?;
+    b.set_alpn_protos(alpn.unwrap_or(if quic { b"\x02h3" } else { h.alpn })).map_err(other)?;
     for algorithm in h.compression {
         match algorithm {
             1 => b.add_certificate_compression_algorithm(Zlib),
@@ -326,7 +376,7 @@ where
     if let Some(sigalgs) = h.delegated_credentials {
         b.set_delegated_credentials(sigalgs).map_err(other)?;
     }
-    if let Some(limit) = h.record_size_limit {
+    if let Some(limit) = h.record_size_limit.filter(|_| !quic) {
         b.set_record_size_limit(limit);
     }
     let check_name = matches!(verify, Verify::Roots);
@@ -376,7 +426,7 @@ where
         let ssl = config.as_ptr();
         btls_sys::SSL_set_omit_psk_key_exchange_modes(ssl, (!h.psk_modes).into());
         btls_sys::SSL_set_grease_sigalgs(ssl, h.trust_anchors.into());
-        if let Some(new_codepoint) = h.alps {
+        if let Some(new_codepoint) = h.alps.filter(|_| !quic) {
             if btls_sys::SSL_add_application_settings(ssl, b"h2".as_ptr(), 2, std::ptr::null(), 0) != 1 {
                 return Err(refused("ALPS"));
             }
@@ -384,9 +434,12 @@ where
         }
     }
     let ssl = config.into_ssl(server_name).map_err(other)?;
-    let mut tls = TlsStream::new(ssl, stream).map_err(other)?;
-    Pin::new(&mut tls).connect().await.map_err(other)?;
-    Ok(tls)
+    if let Some(list) = ech {
+        if unsafe { btls_sys::SSL_set1_ech_config_list(ssl.as_ptr(), list.as_ptr(), list.len()) } != 1 {
+            return Err(other("the ECH config does not parse"));
+        }
+    }
+    Ok(ssl)
 }
 
 fn random_bit() -> bool {
@@ -511,17 +564,19 @@ mod tests {
     #[tokio::test]
     async fn chrome_shuffles_its_extensions() {
         let order = |record: Vec<u8>| shape(&record, false);
-        let h = hello("chrome").unwrap();
+        let h = hello("chrome");
         assert_ne!(order(sent(h).await), order(sent(h).await));
     }
 
     #[test]
     fn names_reach_their_hellos() {
-        assert_eq!(hello("chrome").unwrap().name, "hellochrome_155");
-        assert_eq!(hello("HelloChrome_120").unwrap().name, "hellochrome_120");
-        assert_eq!(hello("chrome_pq").unwrap().name, "hellochrome_155");
-        assert_eq!(hello("firefox").unwrap().name, "hellofirefox_148");
-        assert_eq!(hello("").unwrap().name, "hellofirefox_148", "Auto on Linux is Firefox, as the core's");
-        assert!(hello("hellochrome_112_psk_shuf").is_none() && hello("safari").is_none() && hello("random").is_none());
+        assert_eq!(hello("chrome").name, "hellochrome_155");
+        assert_eq!(hello("HelloChrome_120").name, "hellochrome_120");
+        assert_eq!(hello("chrome_pq").name, "hellochrome_155");
+        assert_eq!(hello("firefox").name, "hellofirefox_148");
+        assert_eq!(hello("").name, "hellofirefox_148", "Auto on Linux is Firefox, as the core's");
+        for gone in ["hellochrome_112_psk_shuf", "safari", "random", "hellogolang"] {
+            assert_eq!(hello(gone).name, "hellofirefox_148", "{gone}: no longer the core's, so Auto");
+        }
     }
 }

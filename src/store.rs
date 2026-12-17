@@ -179,7 +179,6 @@ pub struct Masque {
     pub ech_config: String,
     pub ech_query_server_name: String,
     pub use_ipv6: bool,
-    pub udp_timeout: u32,
     pub keepalive: u32,
     pub packet_size: u16,
     pub reconnect_delay: u32,
@@ -195,7 +194,6 @@ impl Default for Masque {
             ech_config: String::new(),
             ech_query_server_name: String::new(),
             use_ipv6: false,
-            udp_timeout: 0,
             keepalive: 0,
             packet_size: 0,
             reconnect_delay: 0,
@@ -412,6 +410,12 @@ pub fn new_secret() -> String {
     out
 }
 
+/// MHR's CA in Jiyu's folder (the paths core_json sends), made when missing.
+pub fn mhr_ca() -> Result<(), String> {
+    let dir = data_dir().join("mhr");
+    jiyu_net::mhr::Authority::ensure(&dir.join("ca.crt"), &dir.join("ca.key")).map(|_| ())
+}
+
 #[derive(Serialize, Deserialize, Clone, Default)]
 #[serde(default)]
 pub struct Mhr {
@@ -547,8 +551,8 @@ impl Settings {
                 "server-names": self.mhr.server_names,
             },
         });
-        // MHR's CA, one per install in Jiyu's own folder, once MHR is set up: the core makes it and trusts it
-        // in its own fetches (Proton's API, the lists, subscriptions), no system store needed (hcore/mhr_ca.go)
+        // MHR's CA, one per install in Jiyu's own folder, once MHR is set up (mhr_ca makes it): the engine
+        // ends the apps' TLS with it; the app's own fetches relay requests and need none
         if !self.mhr.deployment_ids.is_empty() {
             let dir = data_dir().join("mhr");
             v["mhr"]["certificate-path"] = json!(dir.join("ca.crt"));
@@ -621,7 +625,6 @@ impl Settings {
                 "vhttp": m.vhttp,
                 "server-name": m.server_name.trim(),
                 "use-ipv6": m.use_ipv6,
-                "udp-timeout": m.udp_timeout,
                 "udp-keepalive": m.keepalive,
                 "udp-initial-packet-size": m.packet_size,
                 "reconnect-delay": m.reconnect_delay,

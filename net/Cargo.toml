@@ -1,6 +1,6 @@
 [package]
 name = "jiyu-net"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 
 # The network code both the UI and the VPN service run: Chrome's TLS, WireGuard's UDP noise,
@@ -21,14 +21,23 @@ foreign-types = "0.5"
 brotli-decompressor = "5"
 ruzstd = "0.9"
 # HTTPS on Chrome's TLS (src/https.rs)
-hyper = { version = "1", features = ["client", "http1", "http2"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
+hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "server"] }
 http = "1"
 http-body-util = "0.1"
 bytes = "1"
 h2 = "0.4"
 # Proton's SRP (src/srp.rs)
 bcrypt = "0.19"
+# a TCP/IP stack on a tunnel's packets (src/stack.rs)
+smoltcp = { version = "0.14.0", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "socket-dns", "async"] }
+# MASQUE over HTTP/3 (src/quic.rs, src/h3.rs): quinn's QUIC with BoringSSL's TLS, ring's packet protection
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "ring"] }
+quinn-proto = { version = "0.11", default-features = false, features = ["ring"] }
+ring = "0.17"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread"] }
+# a QUIC edge of another TLS library for crate::masque's HTTP/3 test
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "ring", "rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }

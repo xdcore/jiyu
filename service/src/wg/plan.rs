@@ -30,19 +30,34 @@ pub struct Plan {
     pub rules: Vec<Rule>,
     /// WARP's options (the unblocker hop's "warp"): its device and peer are found before the start (warp.rs)
     pub warp: Option<Value>,
-    /// WARP over MASQUE instead of WireGuard: IP packets in capsules on an HTTP/2 stream
+    /// WARP over MASQUE instead of WireGuard: IP packets over CONNECT-IP, HTTP/2 or HTTP/3
     pub masque: Option<Masque>,
+    /// the TLS tricks' fragments on WARP's API and MASQUE's TLS, as the core's applyMASQUETLS
+    pub tricks: jiyu_net::fragment::Tricks,
+    /// MHR instead of a tunnel: the apps' TCP taken by the engine's stack, their requests relayed
+    pub mhr: Option<Mhr>,
+    /// the TCP connections to the internet open before the start are closed once it is up
+    pub terminate_tcp: bool,
 }
 
-/// MASQUE's edge and TLS; its key is warp.rs's, at the start.
+/// MASQUE's options and TLS; its key is warp.rs's, at the start.
 #[derive(Clone, Debug)]
 pub struct Masque {
     pub keys: Option<jiyu_net::masque::Keys>,
-    pub edge: SocketAddr,
-    pub server_name: String,
-    pub insecure: bool,
+    pub options: jiyu_net::masque::Options,
     pub hello: &'static jiyu_net::tls::Hello,
 }
+
+/// MHR's relay and the CA that ends the apps' TLS (files the app made in its folder).
+#[derive(Clone, Debug)]
+pub struct Mhr {
+    pub options: jiyu_net::mhr::Options,
+    pub certificate: std::path::PathBuf,
+    pub key: std::path::PathBuf,
+}
+
+/// The TUN's address with MHR: the apps' side of the engine's stack (sing-box's default inet4 address)
+const MHR_ADDRESS: (&str, u8) = ("172.19.0.1", 30);
 
 /// Cloudflare WARP's server key: a WARP config without a fixed address is the WARP scanner's (Go).
 const WARP_KEY: &str = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=";
@@ -101,8 +116,10 @@ pub fn plan(start: &AdminBgStartRequest) -> Result<Plan, String> {
     if !matches!(str_of(&s, "chain-status"), "" | "off") {
         return Err("a chain hop".into());
     }
-    for (setting, what) in [("terminate-tcp", "TCP terminate"), ("local-proxy-in-vpn", "the local proxy in VPN mode"), ("enable-fake-dns", "fake DNS")] {
-        if bool_of(&s, setting) {
+    // MHR answers names with fake addresses itself
+    let by_name = str_of(&s, "builtin-profile") == "mhr";
+    for (setting, what) in [("local-proxy-in-vpn", "the local proxy in VPN mode"), ("enable-fake-dns", "fake DNS")] {
+        if bool_of(&s, setting) && !(by_name && setting == "enable-fake-dns") {
             return Err(what.into());
         }
     }
@@ -112,11 +129,6 @@ pub fn plan(start: &AdminBgStartRequest) -> Result<Plan, String> {
     let noise = noise::level(str_of(&n, "level"), str_of(&n, "count"), str_of(&n, "size"), str_of(&n, "delay"))?;
     let max_mtu = s.get("wireguard-mtu").and_then(Value::as_u64).unwrap_or(0) as u32;
     let rules = rules::compile(s.get("route-rule").unwrap_or(&Value::Null), str_of(&s, "region"), &start.resources)?;
-    // here direct traffic leaves from the app's own socket, which the kill switch refuses; the Go
-    // engine sends it from the service
-    if bool_of(&s, "kill-switch") && rules.iter().any(|r| r.action == rules::Action::Direct) {
-        return Err("the kill switch with direct rules".into());
-    }
     let fit_mtu = |mtu: u32| {
         let mtu = if mtu == 0 { if max_mtu == 0 { DEFAULT_MTU } else { max_mtu.max(MIN_MTU) } } else { mtu };
         (if max_mtu == 0 { mtu } else { mtu.min(max_mtu.max(MIN_MTU)) }) as u16
@@ -125,23 +137,21 @@ pub fn plan(start: &AdminBgStartRequest) -> Result<Plan, String> {
     let mut plan = match str_of(&s, "builtin-profile") {
         "" => wireguard_config(&start.config_content)?,
         "proton" => proton(&s)?,
-        "warp" => warp(&s),
+        "warp" => warp(&s)?,
         "warp_masque" => warp_masque(&s)?,
+        "mhr" => mhr(&s)?,
         other => return Err(format!("the {other} profile")),
     };
     plan.name = start.config_name.clone();
     plan.mtu = fit_mtu(u32::from(plan.mtu));
-    // the noise goes over UDP only; behind a stream it does nothing
-    plan.noise = if plan.peers.iter().all(|p| p.transport != Transport::Udp) { None } else { noise };
+    // the noise goes over UDP only (WireGuard's, or MASQUE's QUIC); behind a stream it does nothing
+    let quic = plan.masque.as_ref().is_some_and(|m| m.options.mode != jiyu_net::masque::Mode::H2);
+    plan.noise = if plan.peers.iter().all(|p| p.transport != Transport::Udp) && !quic { None } else { noise };
     plan.remote_dns = remote_dns;
     plan.direct_dns = direct_dns;
     plan.rules = rules;
+    plan.terminate_tcp = bool_of(&s, "terminate-tcp");
     Ok(plan)
-}
-
-#[cfg(test)]
-pub fn tests_plan() -> Plan {
-    empty_plan()
 }
 
 fn empty_plan() -> Plan {
@@ -161,6 +171,9 @@ fn empty_plan() -> Plan {
         rules: vec![],
         warp: None,
         masque: None,
+        tricks: Default::default(),
+        terminate_tcp: false,
+        mhr: None,
     }
 }
 
@@ -232,35 +245,43 @@ fn wireguard_config(content: &str) -> Result<Plan, String> {
 /// WARP's profile over WireGuard (config/chain.go addBuiltinProfile: the unblocker hop's options, no
 /// detour): its device, key and peer are crate::wg::warp's, at the start. MTU: the setting's, else
 /// WARP's 1280 (the core's minWarpMTU).
-fn warp(s: &Value) -> Plan {
+fn warp(s: &Value) -> Result<Plan, String> {
     let w = s.get("unblocker").and_then(|u| u.get("warp")).cloned().unwrap_or(Value::Null);
     let mtu = w.get("mtu").and_then(Value::as_u64).filter(|&m| m > 0).unwrap_or(1280) as u16;
     // a peer to be found: UDP, so the noise is kept
     let peer = Peer { host: String::new(), port: 0, public_key: [0; 32], transport: Transport::Udp, server_name: String::new(), hello: None, tricks: Default::default() };
-    Plan { peers: vec![peer], keepalive: Some(jiyu_net::warp::KEEPALIVE), mtu, warp: Some(w), ..empty_plan() }
+    let tricks = jiyu_net::fragment::Tricks::from_settings(s, false)?;
+    Ok(Plan { peers: vec![peer], keepalive: Some(jiyu_net::warp::KEEPALIVE), mtu, warp: Some(w), tricks, ..empty_plan() })
 }
 
-/// WARP's profile over MASQUE, over HTTP/2 only: HTTP/3 (QUIC), Auto's first try, and ECH are the Go
-/// engine's. The edge is Cloudflare's HTTP/2 one; TLS is the settings' fingerprint's.
+/// WARP's profile over MASQUE (the core's warp endpoint in MASQUE mode): HTTP/2, HTTP/3 or both at once,
+/// ECH when asked for. TLS is the settings' fingerprint's, with the TLS tricks' fragments on HTTP/2's.
 fn warp_masque(s: &Value) -> Result<Plan, String> {
     let w = s.get("unblocker").and_then(|u| u.get("warp")).cloned().unwrap_or(Value::Null);
-    let m = w.get("masque").cloned().unwrap_or(Value::Null);
-    if str_of(&m, "vhttp") != "h2" {
-        return Err("WARP MASQUE over HTTP/3 (only HTTP/2 runs in Rust)".into());
-    }
-    if bool_of(&m, "ech-enabled") {
-        return Err("WARP MASQUE with ECH".into());
-    }
-    let hello = jiyu_net::tls::hello(str_of(s, "tls-fingerprint")).ok_or("WARP MASQUE with a fingerprint only uTLS has")?;
-    let server_name = match str_of(&m, "server-name").trim() {
-        "" => jiyu_net::masque::SERVER_NAME.to_string(),
-        name => name.to_string(),
-    };
-    let masque = Masque { keys: None, edge: jiyu_net::masque::h2_edge(), server_name, insecure: bool_of(&m, "tls-insecure"), hello };
+    let options = jiyu_net::masque::Options::from_settings(w.get("masque").unwrap_or(&Value::Null))?;
+    let masque = Masque { keys: None, options, hello: jiyu_net::tls::hello(str_of(s, "tls-fingerprint")) };
     let mtu = w.get("mtu").and_then(Value::as_u64).filter(|&m| m > 0).unwrap_or(1280) as u16;
-    // the edge, over TCP: no WireGuard noise
-    let peer = Peer { host: masque.edge.ip().to_string(), port: masque.edge.port(), public_key: [0; 32], transport: Transport::Tcp, server_name: String::new(), hello: None, tricks: Default::default() };
-    Ok(Plan { peers: vec![peer], mtu, warp: Some(w), masque: Some(masque), ..empty_plan() })
+    // the edges are the device's, dialed by the tunnel: no WireGuard peer
+    let edge = jiyu_net::masque::h2_edge();
+    let peer = Peer { host: edge.ip().to_string(), port: edge.port(), public_key: [0; 32], transport: Transport::Tcp, server_name: String::new(), hello: None, tricks: Default::default() };
+    let tricks = jiyu_net::fragment::Tricks::from_settings(s, false)?;
+    Ok(Plan { peers: vec![peer], mtu, warp: Some(w), masque: Some(masque), tricks, ..empty_plan() })
+}
+
+/// The MHR profile (config/mhr.go, its VPN mode as forMHR): no tunnel; the TUN's TCP is the engine's
+/// stack's, each connection's requests relayed by name, the names answered with fake addresses, UDP
+/// refused (QUIC falls back to TCP).
+fn mhr(s: &Value) -> Result<Plan, String> {
+    let options = jiyu_net::mhr::Options::from_settings(s)?;
+    let path = |k: &str| s.get("mhr").and_then(|m| m.get(k)).and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let (certificate, key) = (path("certificate-path"), path("key-path"));
+    if certificate.is_empty() || key.is_empty() {
+        return Err("MHR: no CA yet; open Settings > MHR".into());
+    }
+    // no server: the peer is a placeholder no packet goes to
+    let peer = Peer { host: "127.0.0.1".into(), port: 0, public_key: [0; 32], transport: Transport::Tcp, server_name: String::new(), hello: None, tricks: Default::default() };
+    let address = (MHR_ADDRESS.0.parse::<IpAddr>().map_err(|e| e.to_string())?, MHR_ADDRESS.1);
+    Ok(Plan { peers: vec![peer], addresses: vec![address], mtu: 1500, mhr: Some(Mhr { options, certificate: certificate.into(), key: key.into() }), ..empty_plan() })
 }
 
 /// Proton's profile (config/proton.go protonEndpoint): its ways, in the order its pick tries them.
@@ -329,7 +350,9 @@ mod tests {
         guarded["kill-switch"] = json!(true);
         assert!(plan(&start(guarded.clone(), wg(peer.clone()))).is_ok(), "the kill switch alone stays on Rust");
         guarded["route-rule"] = json!({"rules": [{"enabled": true, "outbound": "direct", "domain_suffix": [".ir"]}]});
-        assert!(plan(&start(guarded, wg(peer.clone()))).is_err_and(|e| e.contains("kill switch")));
+        guarded["terminate-tcp"] = json!(true);
+        let p = plan(&start(guarded, wg(peer.clone()))).unwrap();
+        assert!(p.terminate_tcp, "the kill switch with direct rules and TCP terminate: Rust's too");
         let mut proxy = start(vpn(), wg(peer.clone()));
         proxy.proxy_only = true;
         assert!(plan(&proxy).is_err());
@@ -344,14 +367,37 @@ mod tests {
         assert!(p.warp.is_some() && p.masque.is_none() && p.noise.is_some(), "WireGuard: its peer found at the start, with the noise");
         assert_eq!((p.mtu, p.keepalive), (1280, Some(25)));
         s["builtin-profile"] = json!("warp_masque");
-        assert!(plan(&start(s.clone(), json!({}))).is_err_and(|e| e.contains("HTTP/3")), "Auto and HTTP/3: Go's");
-        s["unblocker"]["warp"]["masque"] = json!({"vhttp": "h2", "server-name": "a.example"});
+        let p = plan(&start(s.clone(), json!({}))).unwrap();
+        assert_eq!(p.masque.unwrap().options.mode, jiyu_net::masque::Mode::Auto, "no block: auto");
+        assert!(p.noise.is_some(), "auto runs QUIC too: the noise before it");
+        s["unblocker"]["warp"]["masque"] = json!({"vhttp": "h3", "server-name": "a.example", "ech-enabled": true});
+        s["tls-tricks"] = json!({"enable-fragment": true, "fragment-method": "sni"});
         let p = plan(&start(s.clone(), json!({}))).unwrap();
         let m = p.masque.unwrap();
-        assert_eq!((m.server_name.as_str(), m.edge.to_string().as_str(), m.hello.name), ("a.example", "162.159.198.2:443", "hellofirefox_148"));
-        assert!(p.noise.is_none(), "over TCP: no WireGuard noise");
-        s["unblocker"]["warp"]["masque"]["ech-enabled"] = json!(true);
+        assert_eq!((m.options.mode, m.options.server_name.as_str(), &m.options.ech, m.hello.name), (jiyu_net::masque::Mode::H3, "a.example", &jiyu_net::masque::Ech::Lookup("a.example".into()), "hellofirefox_148"));
+        assert!(matches!(p.tricks.hello, jiyu_net::fragment::Hello::SniCut { .. }), "the TLS tricks on MASQUE's TLS");
+        s["unblocker"]["warp"]["masque"] = json!({"vhttp": "h2"});
+        assert!(plan(&start(s.clone(), json!({}))).unwrap().noise.is_none(), "HTTP/2 only, over TCP: no noise");
+        s["unblocker"]["warp"]["masque"] = json!({"vhttp": "h4"});
         assert!(plan(&start(s, json!({}))).is_err());
+    }
+
+    #[test]
+    fn mhr_takes_the_tuns_tcp() {
+        let mut s = vpn();
+        s["builtin-profile"] = json!("mhr");
+        assert!(plan(&start(s.clone(), json!({}))).err().unwrap().contains("deployment ID"));
+        s["mhr"] = json!({"deployment-ids": ["AKfy"], "auth-key": "k"});
+        assert!(plan(&start(s.clone(), json!({}))).err().unwrap().contains("CA"));
+        s["mhr"]["certificate-path"] = json!("/home/u/.local/share/jiyu/mhr/ca.crt");
+        s["mhr"]["key-path"] = json!("/home/u/.local/share/jiyu/mhr/ca.key");
+        s["enable-fake-dns"] = json!(true);
+        let p = plan(&start(s.clone(), json!({}))).unwrap();
+        let m = p.mhr.unwrap();
+        assert_eq!((m.options.ids, m.key.to_str().unwrap()), (vec!["AKfy".to_string()], "/home/u/.local/share/jiyu/mhr/ca.key"));
+        assert_eq!((p.addresses, p.mtu, p.noise.is_none(), p.warp.is_none()), (vec![("172.19.0.1".parse().unwrap(), 30)], 1500, true, true));
+        s["builtin-profile"] = json!("warp");
+        assert!(plan(&start(s, json!({}))).is_err(), "fake DNS stays Go's for the others");
     }
 
     #[test]
@@ -370,7 +416,7 @@ mod tests {
         assert_eq!(p.peers.last().unwrap().hello.unwrap().name, "hellofirefox_148", "Auto's Stealth is Firefox's on Linux");
         s["proton"]["protocol"] = json!("wireguard-tls");
         s["tls-fingerprint"] = json!("safari");
-        assert!(plan(&start(s.clone(), json!({}))).is_err_and(|e| e.contains("safari")), "a fingerprint only uTLS has: Go's");
+        assert_eq!(plan(&start(s.clone(), json!({}))).unwrap().peers[0].hello.unwrap().name, "hellofirefox_148", "a fingerprint the core no longer has: Auto");
         s["tls-fingerprint"] = json!("chrome");
         let p = plan(&start(s.clone(), json!({}))).unwrap();
         assert_eq!((p.peers.len(), p.peers[0].transport, p.peers[0].port), (1, Transport::Tls, 443));

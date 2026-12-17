@@ -14,6 +14,9 @@ use std::time::Duration;
 /// sing-tun's DefaultAutoRedirectInputMark: auto_redirect marks the UDP and ICMP it takes into the TUN.
 const AUTO_REDIRECT_INPUT_MARK: u32 = 0x2023;
 
+/// Whether the block is in the host: the Rust engine's direct addresses go into its sets only then.
+static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[derive(Default)]
 pub struct KillSwitch {
     inner: Arc<Mutex<Inner>>,
@@ -58,6 +61,7 @@ impl KillSwitch {
         let app = cgroup_of(&owner.to_string()).map_err(|e| format!("kill switch: the app's cgroup: {e}"))?;
         let service = cgroup_of("self").map_err(|e| format!("kill switch: the service's cgroup: {e}"))?;
         nft(&rules(&app, &service)).map_err(|e| format!("kill switch: {e}"))?;
+        ON.store(true, std::sync::atomic::Ordering::SeqCst);
         if inner.owner != owner {
             self.watch_locked(&mut inner, owner);
             let _ = std::fs::create_dir_all(data_dir());
@@ -112,6 +116,9 @@ impl KillSwitch {
         let mut inner = self.inner.lock().unwrap();
         if owner > 0 && alive(owner) {
             self.watch_locked(&mut inner, owner);
+            ON.store(true, std::sync::atomic::Ordering::SeqCst);
+            // the engine that put addresses in it is gone with the last run
+            forget_direct();
             return;
         }
         let _ = std::fs::remove_file(owner_path());
@@ -145,6 +152,7 @@ pub fn alive(pid: i32) -> bool {
 
 /// Removes the kill switch's table, if there is one.
 pub fn unblock() -> Result<(), String> {
+    ON.store(false, std::sync::atomic::Ordering::SeqCst);
     if !nft_installed() {
         return Ok(()); // no nftables: no table of ours either
     }
@@ -166,6 +174,8 @@ fn rules(app: &str, service: &str) -> String {
         r#"table inet {table}
 delete table inet {table}
 table inet {table} {{
+	set direct4 {{ type ipv4_addr; flags interval; auto-merge; }}
+	set direct6 {{ type ipv6_addr; flags interval; auto-merge; }}
 	chain output {{
 		type filter hook output priority filter; policy accept;
 		oifname "lo" accept
@@ -175,6 +185,8 @@ table inet {table} {{
 		meta mark {mark:#x} accept
 		socket cgroupv2 level {app_level} "{app}" accept
 		socket cgroupv2 level {service_level} "{service}" accept
+		ip daddr @direct4 accept
+		ip6 daddr @direct6 accept
 		ip daddr {{ 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255 }} accept
 		ip6 daddr {{ fc00::/7, fe80::/10, ff00::/8 }} accept
 		meta l4proto tcp reject with tcp reset
@@ -211,6 +223,50 @@ fn nft_installed() -> bool {
     Command::new("nft").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok()
 }
 
+/// Lets the Rust engine's direct addresses through the block while it runs: the Go engine sends direct
+/// traffic from this service, the Rust one routes it back to the host's table, from the app's own socket.
+// shortcut: one nft run a lookup that routes new direct addresses (a few ms); batch them if lookups slow down
+pub fn allow_direct(nets: &[(std::net::IpAddr, u8)]) {
+    if nets.is_empty() || !ON.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    if let Err(e) = nft(&elements(nets)) {
+        eprintln!("{SERVICE}: kill switch: direct addresses: {e}");
+    }
+}
+
+/// Takes them out again: once the engine stops nothing leaves from the real address.
+pub fn forget_direct() {
+    if ON.load(std::sync::atomic::Ordering::SeqCst) {
+        let _ = nft(&format!("flush set inet {KILL_SWITCH_TABLE} direct4\nflush set inet {KILL_SWITCH_TABLE} direct6\n"));
+    }
+}
+
+/// The nft commands that add the networks to the sets, each address cut to its prefix.
+fn elements(nets: &[(std::net::IpAddr, u8)]) -> String {
+    use std::net::IpAddr;
+    let (mut v4, mut v6) = (Vec::new(), Vec::new());
+    for &(ip, prefix) in nets {
+        match ip {
+            IpAddr::V4(a) => {
+                let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - u32::from(prefix.min(32))) };
+                v4.push(format!("{}/{prefix}", std::net::Ipv4Addr::from(u32::from(a) & mask)));
+            }
+            IpAddr::V6(a) => {
+                let mask = if prefix == 0 { 0 } else { u128::MAX << (128 - u32::from(prefix.min(128))) };
+                v6.push(format!("{}/{prefix}", std::net::Ipv6Addr::from(u128::from(a) & mask)));
+            }
+        }
+    }
+    let mut out = String::new();
+    for (set, list) in [("direct4", v4), ("direct6", v6)] {
+        if !list.is_empty() {
+            out += &format!("add element inet {KILL_SWITCH_TABLE} {set} {{ {} }}\n", list.join(", "));
+        }
+    }
+    out
+}
+
 fn nft(ruleset: &str) -> Result<(), String> {
     let mut child = Command::new("nft")
         .args(["-f", "-"])
@@ -237,7 +293,19 @@ mod tests {
         assert!(r.contains(r#"socket cgroupv2 level 3 "user.slice/user-1000.slice/app-jiyu.scope" accept"#), "{r}");
         assert!(r.contains(r#"socket cgroupv2 level 2 "system.slice/JiyuAdminBG.service" accept"#), "{r}");
         assert!(r.contains("meta mark 0x2023 accept"));
+        let direct = r.find("ip daddr @direct4 accept").expect("the Rust engine's direct addresses");
+        assert!(direct < r.find("reject").unwrap() && r.contains("set direct6 { type ipv6_addr; flags interval; auto-merge; }"));
         assert!(r.starts_with("table inet jiyu_killswitch\ndelete table inet jiyu_killswitch\n"));
+    }
+
+    #[test]
+    fn direct_networks_cut_to_their_prefix() {
+        let nets = [("1.2.3.4".parse().unwrap(), 24), ("8.8.8.8".parse().unwrap(), 32), ("2001:db8::1".parse().unwrap(), 32)];
+        assert_eq!(
+            elements(&nets),
+            "add element inet jiyu_killswitch direct4 { 1.2.3.0/24, 8.8.8.8/32 }\nadd element inet jiyu_killswitch direct6 { 2001:db8::/32 }\n"
+        );
+        assert_eq!(elements(&[]), "");
     }
 
     #[test]

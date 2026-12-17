@@ -10,7 +10,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 const API: &str = "https://api.cloudflareclient.com/v0i1909051800/";
-const API_TIME: Duration = Duration::from_secs(30);
+/// one try of the API: three of them stay inside the app's 70 s wait for a connect
+const API_TIME: Duration = Duration::from_secs(15);
 /// WARP's WireGuard key, for a profile that has none
 pub const PEER_KEY: &str = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=";
 /// what the core keeps a WARP tunnel's handshake fresh with (h_ready.go warpKeepalive)
@@ -136,16 +137,27 @@ fn random(n: usize) -> usize {
 }
 
 /// Registers a new device with a new key (CreateProfileLicense), and the user's license when given.
-pub async fn register(license: &str) -> Result<Device, String> {
-    let hello = crate::tls::hello("chrome").ok_or("WARP: no TLS")?;
-    let tricks = crate::fragment::Tricks::default();
+/// Cloudflare's API in Chrome's TLS with the settings' TLS tricks, three tries: a network that resets
+/// some connections to it lets one through.
+pub(crate) async fn api(method: &str, url: &str, headers: &[(&str, String)], body: Vec<u8>, tricks: &crate::fragment::Tricks) -> Result<(u16, Vec<u8>), String> {
+    let mut why = String::new();
+    for _ in 0..3 {
+        match crate::https::request(method, url, headers, Some(body.clone()), API_TIME, crate::tls::hello("chrome"), tricks).await {
+            Ok(answer) => return Ok(answer),
+            Err(e) => why = e,
+        }
+    }
+    Err(why)
+}
+
+pub async fn register(license: &str, tricks: &crate::fragment::Tricks) -> Result<Device, String> {
     let mut private = [0u8; 32];
     getrandom::fill(&mut private).map_err(|e| e.to_string())?;
     let public = PublicKey::from(&StaticSecret::from(private));
     let tos = time_rfc3339();
     let body = json!({"install_id": "", "tos": tos, "key": b64(public.as_bytes()), "fcm_token": "", "type": "ios", "locale": "en_US"});
     let headers = [("content-type", "application/json; charset=UTF-8".to_string())];
-    let (status, answer) = crate::https::request("POST", &format!("{API}reg"), &headers, Some(body.to_string().into_bytes()), API_TIME, hello, &tricks).await?;
+    let (status, answer) = api("POST", &format!("{API}reg"), &headers, body.to_string().into_bytes(), tricks).await?;
     if status != 200 {
         return Err(format!("WARP: Cloudflare refused the registration ({status})"));
     }
@@ -156,7 +168,7 @@ pub async fn register(license: &str) -> Result<Device, String> {
     }
     let headers = [headers[0].clone(), ("authorization", format!("Bearer {}", device.token))];
     let body = json!({ "license": license.trim() }).to_string().into_bytes();
-    let (status, _) = crate::https::request("POST", &format!("{API}reg/{}/account", device.id), &headers, Some(body), API_TIME, hello, &tricks).await?;
+    let (status, _) = api("POST", &format!("{API}reg/{}/account", device.id), &headers, body, tricks).await?;
     if status != 200 {
         return Err(format!("WARP: Cloudflare refused the license ({status})"));
     }

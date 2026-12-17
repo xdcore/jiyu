@@ -4,7 +4,6 @@
 //! tested and one can be pinned (Settings > Psiphon).
 
 use crate::argo;
-use crate::core::Core;
 use crate::store::{self, Settings};
 use base64::Engine;
 use std::collections::{HashMap, VecDeque};
@@ -189,13 +188,9 @@ pub fn server_runs(capabilities: &[&str], protocol: &str) -> bool {
 }
 
 /// Gets the list again over the settings' fetch route into the list file: how many servers it has.
-pub async fn get_list(core: &Core, settings: &Settings) -> Result<usize, String> {
-    // the fetch routes are those of the settings the core was given last
-    core.apply(settings).await?;
+pub async fn get_list(settings: &Settings) -> Result<usize, String> {
     let route = settings.fetch_mode(&settings.psiphon.fetch_route);
-    // a WARP or profile tunnel needs up to 40 s to come up first
-    let timeout = if route.is_empty() || route == "fragment" { 60_000 } else { 100_000 };
-    let (body, _) = core.fetch_bytes(LIST_URL, "", &route, timeout).await?;
+    let (body, _) = crate::fetch::download(settings, LIST_URL, "", &route, std::time::Duration::from_secs(60)).await?;
     let count = read_servers(&body)?.len();
     std::fs::create_dir_all(store::data_dir()).map_err(|e| e.to_string())?;
     // written aside and renamed: a cut list would fail its signature at every start of Psiphon

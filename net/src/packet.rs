@@ -22,6 +22,8 @@ pub struct Parsed<'a> {
     pub payload: &'a [u8],
     /// TCP's FIN or RST
     pub tcp_end: bool,
+    /// TCP's first packet: SYN without ACK
+    pub syn: bool,
 }
 
 pub fn parse(packet: &[u8]) -> Option<Parsed<'_>> {
@@ -53,7 +55,7 @@ pub fn parse(packet: &[u8]) -> Option<Parsed<'_>> {
         }
         _ => return None,
     };
-    let (mut src_port, mut dst_port, mut payload, mut tcp_end) = (0, 0, &[][..], false);
+    let (mut src_port, mut dst_port, mut payload, mut tcp_end, mut syn) = (0, 0, &[][..], false, false);
     match protocol {
         UDP if header.len() >= 8 => {
             src_port = u16::from_be_bytes([header[0], header[1]]);
@@ -64,10 +66,11 @@ pub fn parse(packet: &[u8]) -> Option<Parsed<'_>> {
             src_port = u16::from_be_bytes([header[0], header[1]]);
             dst_port = u16::from_be_bytes([header[2], header[3]]);
             tcp_end = header[13] & 0x05 != 0; // FIN or RST
+            syn = header[13] & 0x12 == 0x02;
         }
         _ => {}
     }
-    Some(Parsed { flow: Flow { protocol, src, src_port, dst, dst_port }, payload, tcp_end })
+    Some(Parsed { flow: Flow { protocol, src, src_port, dst, dst_port }, payload, tcp_end, syn })
 }
 
 fn checksum(mut sum: u32, data: &[u8]) -> u32 {

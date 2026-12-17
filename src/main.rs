@@ -2,6 +2,7 @@ mod argo;
 mod captcha;
 mod configs;
 mod core;
+mod fetch;
 mod logs;
 mod profile;
 mod proton;
@@ -394,7 +395,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 // the core's parser decides: what it cannot run is not saved
                 let resolved = match core(&cell).await {
                     Ok(core) => match core.apply(&settings).await {
-                        Ok(()) => profile::resolve(core, &name, &input, &user_agent, &settings.fetch_mode(&route)).await,
+                        Ok(()) => profile::resolve(core, &settings, &name, &input, &user_agent, &settings.fetch_mode(&route)).await,
                         Err(e) => Err(e),
                     },
                     Err(e) => Err(e),
@@ -466,7 +467,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 // the same link and the user's name for it; the content is the server's answer now
                 let resolved = match core(&cell).await {
                     Ok(core) => match core.apply(&settings).await {
-                        Ok(()) => profile::resolve(core, &item.name, &item.url, &item.user_agent, &settings.fetch_mode(&item.route)).await,
+                        Ok(()) => profile::resolve(core, &settings, &item.name, &item.url, &item.user_agent, &settings.fetch_mode(&item.route)).await,
                         Err(e) => Err(e),
                     },
                     Err(e) => Err(e),
@@ -1138,8 +1139,10 @@ fn used_family(value: &str) -> i32 {
     if utls::FAMILIES[f].1.iter().any(|(v, _)| *v == value) { f as i32 } else { -1 }
 }
 
-/// The uTLS page's fingerprint in use: the settings list's line, the selection and the family's dot.
+/// The uTLS page's fingerprint in use: the settings list's line, the selection and the family's dot. One
+/// the list no longer has (saved before only Rust's fingerprints were kept) is Auto, as the core takes it.
 fn show_utls(ui: &AppWindow, value: &str) {
+    let value = if used_family(value) < 0 { "" } else { value };
     ui.set_utls_current(format!("Every TLS handshake looks like: {}", utls::label_of(value)).into());
     ui.set_utls_value(value.into());
     ui.set_utls_used_family(used_family(value));
@@ -1345,7 +1348,6 @@ fn show_warp_psiphon(ui: &AppWindow, s: &store::Settings) {
     ui.set_masque_ech_config(m.ech_config.as_str().into());
     ui.set_masque_ech_query(m.ech_query_server_name.as_str().into());
     ui.set_masque_ipv6(m.use_ipv6);
-    ui.set_masque_udp_timeout(num_text(m.udp_timeout));
     ui.set_masque_keepalive(num_text(m.keepalive));
     ui.set_masque_packet_size(num_text(m.packet_size));
     ui.set_masque_reconnect(num_text(m.reconnect_delay));
@@ -1387,7 +1389,6 @@ fn read_warp_psiphon(ui: &AppWindow, s: &mut store::Settings) {
     m.ech_config = ui.get_masque_ech_config().trim().to_string();
     m.ech_query_server_name = ui.get_masque_ech_query().trim().to_string();
     m.use_ipv6 = ui.get_masque_ipv6();
-    m.udp_timeout = num(ui.get_masque_udp_timeout());
     m.keepalive = num(ui.get_masque_keepalive());
     m.packet_size = num(ui.get_masque_packet_size());
     m.reconnect_delay = num(ui.get_masque_reconnect());
@@ -1417,7 +1418,7 @@ fn psiphon_callbacks(ui: &AppWindow, settings: &Arc<Mutex<store::Settings>>, sta
         }
     });
     ui.on_psiphon_get_list({
-        let (weak, settings, state, cell) = all();
+        let (weak, settings, state, _) = all();
         move || {
             if state.lock().unwrap().list.busy() {
                 return;
@@ -1429,12 +1430,9 @@ fn psiphon_callbacks(ui: &AppWindow, settings: &Arc<Mutex<store::Settings>>, sta
             }
             refresh_psiphon_later(&weak, &state, &settings);
             let now = settings.lock().unwrap().clone();
-            let (weak, settings, state, cell) = (weak.clone(), settings.clone(), state.clone(), cell.clone());
+            let (weak, settings, state) = (weak.clone(), settings.clone(), state.clone());
             tokio::spawn(async move {
-                let got = match core(&cell).await {
-                    Ok(core) => psiphon::get_list(core, &now).await,
-                    Err(e) => Err(e),
-                };
+                let got = psiphon::get_list(&now).await;
                 {
                     let mut s = state.lock().unwrap();
                     s.list.loading = false;
@@ -2356,7 +2354,7 @@ mod tests {
         assert_eq!(used_family("hellochrome_999"), -1);
         assert_eq!(used_family("hellochrome_120"), 0);
         assert_eq!(used_family("hellofirefox_120"), 1);
-        assert_eq!(used_family("hellogolang"), 8);
+        assert_eq!(used_family("hellogolang"), -1, "gone with the fingerprints Rust has not");
     }
 
     fn conn(process: &str, pid: u32, kind: &str, total: (i64, i64), speed: (i64, i64)) -> ConnectionInfo {

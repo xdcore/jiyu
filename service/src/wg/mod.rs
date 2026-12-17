@@ -6,6 +6,7 @@ pub mod dns;
 pub mod net;
 pub mod plan;
 pub mod rules;
+pub mod terminate;
 pub mod tun;
 pub mod tunnel;
 pub mod warp;

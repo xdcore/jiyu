@@ -310,15 +310,9 @@ impl Core {
         self.parse(content).await
     }
 
-    /// Downloads a URL in the core, directly and with Chrome's TLS handshake: the body and the
-    /// headers, names in lower case.
-    /// route is a fetch route: "" straight, fragment, warp or mhr (the settings' options).
-    pub async fn fetch(&self, url: &str, user_agent: &str, route: &str) -> Result<(String, HashMap<String, String>), String> {
-        let (body, headers) = self.fetch_bytes(url, user_agent, route, 30_000).await?;
-        Ok((String::from_utf8_lossy(&body).into_owned(), headers))
-    }
-
-    /// fetch, the body as it came, within timeout_ms.
+    /// Downloads a URL in the core (Argo's list, which the core reads itself): the body as it came and
+    /// the headers, names in lower case, within timeout_ms. route is a fetch route: "" straight,
+    /// fragment, warp or mhr (the settings' options).
     pub async fn fetch_bytes(&self, url: &str, user_agent: &str, route: &str, timeout_ms: i32) -> Result<(Vec<u8>, HashMap<String, String>), String> {
         let request = FetchUrlRequest { url: url.into(), user_agent: user_agent.into(), timeout_ms, route: route.into() };
         let (mut client, _busy) = self.client().await?;
@@ -365,6 +359,10 @@ impl Core {
     /// the administrator password.
     pub async fn connect(&self, name: &str, content: &str, settings: &Settings, waiting: impl Fn()) -> Result<ServiceClient, String> {
         self.apply(settings).await?;
+        // MHR's CA, which the engine ends the apps' TLS with: made here, the engine only reads it
+        if !settings.mhr.deployment_ids.is_empty() {
+            crate::store::mhr_ca()?;
+        }
         let config = self.parsed(content).await?;
         let request = AdminBgStartRequest {
             config_content: config,

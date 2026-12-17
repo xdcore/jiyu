@@ -114,33 +114,59 @@ impl Engine {
     }
 
     /// Starts the Rust engine for a start the plan takes: Ok(true) when it runs, Ok(false) for the
-    /// Go module to run it. What ran before is stopped first, either way.
-    async fn start_rust_locked(&self, start: &AdminBgStartRequest) -> bool {
+    /// Go module to run it. What ran before is stopped first, either way. WARP and MHR are Rust's
+    /// alone: when they cannot start, the app hears why (Err), and no Go engine runs them.
+    async fn start_rust_locked(&self, start: &AdminBgStartRequest) -> Result<bool, Status> {
         self.stop_rust().await;
         let mut plan = match crate::wg::plan::plan(start) {
             Ok(plan) => plan,
             Err(why) => {
                 eprintln!("{SERVICE}: the Go engine runs this connect: {why}");
-                return false;
+                return Ok(false);
             }
         };
         self.unload_locked().await;
+        let (warp, mhr) = (plan.warp.is_some(), plan.mhr.is_some());
+        let fallback = |e: String| {
+            if warp {
+                eprintln!("{SERVICE}: WARP did not start: {e}");
+                return Err(Status::unavailable(if e.starts_with("WARP") || e.starts_with("MASQUE") { e } else { format!("WARP: {e}") }));
+            }
+            if mhr {
+                eprintln!("{SERVICE}: MHR did not start: {e}");
+                return Err(Status::unavailable(if e.starts_with("MHR") { e } else { format!("MHR: {e}") }));
+            }
+            eprintln!("{SERVICE}: the Rust engine did not start ({e}): the Go engine runs this connect");
+            Ok(false)
+        };
         // WARP's device and peer, with no other tunnel up: the API and the scan reach the network itself
         if let Err(e) = crate::wg::warp::prepare(&mut plan).await {
-            eprintln!("{SERVICE}: {e}: the Go engine runs this connect");
-            return false;
+            return fallback(e);
         }
+        // TCP terminate: what is open now, closed once the tunnel is up
+        let open = if plan.terminate_tcp {
+            crate::wg::terminate::list(crate::wg::terminate::to_internet).unwrap_or_else(|e| {
+                eprintln!("{SERVICE}: terminate TCP: listing the connections: {e}");
+                Vec::new()
+            })
+        } else {
+            Vec::new()
+        };
         match crate::wg::tunnel::Running::start(plan).await {
             Ok(running) => {
+                if !open.is_empty() {
+                    let (closed, last) = crate::wg::terminate::destroy(&open);
+                    let why = last.map_or(String::new(), |e| format!(" ({e})"));
+                    let text = format!("terminate TCP: closed {closed} of the {} connections open before the VPN{why}", open.len());
+                    eprintln!("{SERVICE}: {text}");
+                    let _ = running.log.send(crate::wg::tunnel::Line { level: 2, text });
+                }
                 let running = Arc::new(running);
                 *self.rust.lock().unwrap() = Some(running.clone());
                 watch_owner(running, start.owner_pid);
-                true
+                Ok(true)
             }
-            Err(e) => {
-                eprintln!("{SERVICE}: the Rust engine did not start ({e}): the Go engine runs this connect");
-                false
-            }
+            Err(e) => fallback(e),
         }
     }
 
@@ -371,7 +397,7 @@ impl HiddifyAdminBg for Admin {
         }
         // before the engine: its start lets nothing out either
         self.0.kill_switch.apply(&start).map_err(Status::failed_precondition)?;
-        if self.0.engine.start_rust_locked(&start).await {
+        if self.0.engine.start_rust_locked(&start).await? {
             return Ok(ok("OK"));
         }
         let module = self.0.engine.load_locked(start.owner_pid).await?;
@@ -391,7 +417,7 @@ impl HiddifyAdminBg for Admin {
         self.0.kill_switch.apply(&start).map_err(Status::failed_precondition)?;
         // the Rust engine applies a change by starting again: in a moment, with nothing of the Go one to keep
         if self.0.engine.rust().is_some() && !start.config_content.is_empty() {
-            if self.0.engine.start_rust_locked(&start).await {
+            if self.0.engine.start_rust_locked(&start).await? {
                 return Ok(ok("OK"));
             }
             let module = self.0.engine.load_locked(start.owner_pid).await?;
@@ -412,7 +438,7 @@ impl HiddifyAdminBg for Admin {
             return Err(Status::invalid_argument("missing tunnel configuration"));
         }
         self.0.kill_switch.apply(&start).map_err(Status::failed_precondition)?;
-        if self.0.engine.start_rust_locked(&start).await {
+        if self.0.engine.start_rust_locked(&start).await? {
             return Ok(ok("OK"));
         }
         let module = self.0.engine.load_locked(start.owner_pid).await?;

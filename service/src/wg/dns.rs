@@ -101,6 +101,15 @@ pub fn empty(query: &[u8]) -> Option<Vec<u8>> {
     reply(query, 0)
 }
 
+/// One A record, the name's fake address (MHR goes by name), for a minute.
+pub fn fake_a(query: &[u8], ip: Ipv4Addr) -> Option<Vec<u8>> {
+    let mut out = reply(query, 0)?;
+    out[6..8].copy_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+    out.extend_from_slice(&ip.octets());
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -147,5 +156,7 @@ mod tests {
         let e = empty(&q).unwrap();
         assert_eq!(e[3] & 0x0f, 0);
         assert!(addresses(&e).is_empty());
+        let fake = fake_a(&q, Ipv4Addr::new(198, 18, 0, 7)).unwrap();
+        assert_eq!(addresses(&fake), vec![("198.18.0.7".parse().unwrap(), 60)]);
     }
 }

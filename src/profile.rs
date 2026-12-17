@@ -49,13 +49,13 @@ fn fragment(link: &Url) -> String {
     link.fragment().map(|f| percent_decode_str(f).decode_utf8_lossy().into_owned()).unwrap_or_default()
 }
 
-/// Downloads a subscription: in the core first, with Chrome's TLS handshake, which some networks let
-/// through when they drop others, the profile's route's way; straight, then here too. Returns the
-/// body and the headers, names in lower case.
-pub async fn download(core: &Core, url: &str, user_agent: &str, route: &str) -> Result<(String, HashMap<String, String>), String> {
+/// Downloads a subscription: with Chrome's TLS handshake first, which some networks let through when
+/// they drop others, the profile's route's way (crate::fetch, as the core's FetchUrl); straight, then
+/// with reqwest's TLS too. Returns the body and the headers, names in lower case.
+pub async fn download(settings: &crate::store::Settings, url: &str, user_agent: &str, route: &str) -> Result<(String, HashMap<String, String>), String> {
     let user_agent = if user_agent.trim().is_empty() { USER_AGENT } else { user_agent.trim() };
-    let core_error = match core.fetch(url, user_agent, route).await {
-        Ok(found) => return Ok(found),
+    let core_error = match crate::fetch::download(settings, url, user_agent, route, Duration::from_secs(30)).await {
+        Ok((body, headers)) => return Ok((String::from_utf8_lossy(&body).into_owned(), headers)),
         Err(e) => e,
     };
     // a route was asked for: going around it would not be the way the user chose
@@ -196,7 +196,7 @@ pub fn local_name(content: &str) -> String {
 /// Reads what the user added: a subscription is downloaded, with the profile's user agent and route;
 /// whatever it is, the core must be able to run it, and its parse is kept as the profile's configs.
 /// `name` is the user's, or empty.
-pub async fn resolve(core: &Core, name: &str, input: &str, user_agent: &str, route: &str) -> Result<Profile, String> {
+pub async fn resolve(core: &Core, settings: &crate::store::Settings, name: &str, input: &str, user_agent: &str, route: &str) -> Result<Profile, String> {
     let name = name.trim();
     if input.trim().is_empty() {
         return Err("Paste a subscription link, share links or a config.".into());
@@ -207,7 +207,7 @@ pub async fn resolve(core: &Core, name: &str, input: &str, user_agent: &str, rou
     };
     let mut profile = Profile { user_agent: user_agent.trim().into(), route: route.into(), ..Default::default() };
     if let Some((url, link_name)) = subscription(input) {
-        let (body, mut headers) = download(core, &url, user_agent, route).await?;
+        let (body, mut headers) = download(settings, &url, user_agent, route).await?;
         // the HTTP headers before the body's own
         for (k, v) in body_headers(&body) {
             headers.entry(k).or_insert(v);

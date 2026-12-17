@@ -53,8 +53,7 @@ fn str_of<'a>(v: &'a Value, k: &str) -> &'a str {
 
 /// The ways to the servers of the settings' Proton profile (config/proton.go ProtonEndpoints), each with
 /// its server's index: server by server, each protocol in order, each port, TCP and Stealth with the TLS
-/// tricks' fragments. Stealth runs in Rust with a fingerprint crate::tls has (Chrome 114 to 155, Firefox
-/// 102 to 148, Auto); with another one it is uTLS's, the Go engine's, and Auto leaves it out.
+/// tricks' fragments. Stealth's TLS is the settings' fingerprint (crate::tls::hello).
 pub fn ways(s: &Value) -> Result<Vec<(usize, Peer)>, String> {
     let p = s.get("proton").cloned().unwrap_or(Value::Null);
     let servers: Vec<&Value> = p.get("servers").and_then(Value::as_array).map(|a| a.iter().collect()).unwrap_or_default();
@@ -65,14 +64,11 @@ pub fn ways(s: &Value) -> Result<Vec<(usize, Peer)>, String> {
     let fingerprint = str_of(s, "tls-fingerprint");
     let tricks = crate::fragment::Tricks::from_settings(s, false)?;
     let hello = crate::tls::hello(fingerprint);
-    let stealth = hello.is_some();
     let protocols: Vec<(&str, Transport)> = match protocol {
-        "" | "auto" if stealth => vec![("wireguard-udp", Transport::Udp), ("wireguard-tcp", Transport::Tcp), ("wireguard-tls", Transport::Tls)],
-        "" | "auto" => vec![("wireguard-udp", Transport::Udp), ("wireguard-tcp", Transport::Tcp)],
+        "" | "auto" => vec![("wireguard-udp", Transport::Udp), ("wireguard-tcp", Transport::Tcp), ("wireguard-tls", Transport::Tls)],
         "wireguard-udp" => vec![("wireguard-udp", Transport::Udp)],
         "wireguard-tcp" => vec![("wireguard-tcp", Transport::Tcp)],
-        "wireguard-tls" if stealth => vec![("wireguard-tls", Transport::Tls)],
-        "wireguard-tls" => return Err(format!("Stealth with the {} fingerprint", if fingerprint.is_empty() { "Auto" } else { fingerprint })),
+        "wireguard-tls" => vec![("wireguard-tls", Transport::Tls)],
         other => return Err(format!("Proton over {other}")),
     };
     let ports = |key: &str| -> Vec<u16> { p.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_u64().map(|x| x as u16)).collect()).unwrap_or_default() };
@@ -113,7 +109,7 @@ pub fn ways(s: &Value) -> Result<Vec<(usize, Peer)>, String> {
                     (Transport::Tls, name) => name.to_string(),
                     _ => String::new(),
                 };
-                let hello = if *transport == Transport::Tls { hello } else { None };
+                let hello = (*transport == Transport::Tls).then_some(hello);
                 let tricks = if *transport == Transport::Udp { Default::default() } else { tricks.clone() };
                 peers.push((index, Peer { host: ip.to_string(), port, public_key: public, transport: *transport, server_name, hello, tricks }));
             }
@@ -134,19 +130,30 @@ pub struct Tested {
 
 /// How long a way has to answer: the connect, the handshake (sent again each second) and the question.
 const WAY_TIME: Duration = Duration::from_secs(4);
-/// ways tested at once
+/// server keys tested at once
 const AT_ONCE: usize = 256;
 /// Proton's resolver in the tunnel, and its address there (DefaultWireGuardConfigurationsFactory)
 const RESOLVER: Ipv4Addr = Ipv4Addr::new(10, 2, 0, 1);
 const TUNNEL_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 2, 0, 2);
 
-/// Tests the servers of the settings' Proton profile (its "proton" options), every way at once: a
-/// WireGuard handshake on it with the settings' noise, then a DNS question to Proton's resolver
-/// through the tunnel; a server's time is its fastest answer. Probes alone misled the core's test (a
-/// middlebox answers TCP connects, a network passes Proton's ping and drops WireGuard): this one asks
-/// through the tunnel. Err: the settings take a test this one does not run (a chain, Stealth with a
-/// fingerprint only uTLS has), the core's; else each server's result and, when
-/// none worked, the first way's failure.
+fn protocol_name(t: Transport) -> &'static str {
+    match t {
+        Transport::Udp => "UDP",
+        Transport::Tcp => "TCP",
+        Transport::Tls => "TLS",
+    }
+}
+
+/// Tests the servers of the settings' Proton profile (its "proton" options): a WireGuard handshake on
+/// each way with the settings' noise, then a DNS question to Proton's resolver through the tunnel; a
+/// server's time is its fastest answer. Probes alone misled the core's test (a middlebox answers TCP
+/// connects, a network passes Proton's ping and drops WireGuard): this one asks through the tunnel.
+/// A server keeps one session and one address per client key, and the list names most physical servers
+/// under several logical ones: two tunnels to one server key at once knock each other out, so the ways
+/// of a server key go one at a time (server keys side by side), a way the same for several servers is
+/// tested once, and a protocol that answered is not tried on the server's other ports.
+/// Err: a chain, whose test is the core's; else each server's result and, when none worked, the first
+/// way's failure.
 pub async fn test(s: &Value) -> Result<(Vec<Tested>, String), String> {
     test_within(s, WAY_TIME).await
 }
@@ -162,71 +169,66 @@ async fn test_within(s: &Value, deadline: Duration) -> Result<(Vec<Tested>, Stri
     let noise = Arc::new(crate::noise::level(str_of(n, "level"), str_of(n, "count"), str_of(n, "size"), str_of(n, "delay"))?);
     let servers = p.get("servers").and_then(Value::as_array).map_or(0, Vec::len);
 
-    // a group: one server's ways over one protocol; its first answer ends the others
-    let mut groups: Vec<Vec<Peer>> = Vec::new();
-    let mut owner: Vec<usize> = Vec::new();
+    // by server key: its ways in order, each once, with the servers it is a way of
+    let mut keys: Vec<([u8; 32], Vec<(Peer, Vec<usize>)>)> = Vec::new();
     for (server, peer) in ways {
-        match groups.last_mut() {
-            Some(g) if owner.last() == Some(&server) && g[0].transport == peer.transport => g.push(peer),
-            _ => {
-                owner.push(server);
-                groups.push(vec![peer]);
-            }
+        let i = keys.iter().position(|k| k.0 == peer.public_key).unwrap_or_else(|| {
+            keys.push((peer.public_key, Vec::new()));
+            keys.len() - 1
+        });
+        let list = &mut keys[i].1;
+        match list.iter_mut().find(|(q, _)| q.host == peer.host && q.port == peer.port && q.transport == peer.transport) {
+            Some((_, owners)) => owners.push(server),
+            None => list.push((peer, vec![server])),
         }
     }
     let slots = Arc::new(tokio::sync::Semaphore::new(AT_ONCE));
     let mut set = tokio::task::JoinSet::new();
-    for (i, group) in groups.into_iter().enumerate() {
+    for (_, list) in keys {
         let (slots, noise) = (slots.clone(), noise.clone());
         set.spawn(async move {
-            let mut ways = tokio::task::JoinSet::new();
-            for peer in group {
-                let (slots, noise) = (slots.clone(), noise.clone());
-                ways.spawn(async move {
-                    let _slot = slots.acquire_owned().await;
-                    let r = tokio::time::timeout(deadline, way(&peer, &private, noise.as_ref().as_ref()))
-                        .await
-                        .unwrap_or_else(|_| Err("no answer to WireGuard's handshake".into()));
-                    (peer, r)
-                });
-            }
+            let _slot = slots.acquire_owned().await;
+            // (server, protocol, time) for each protocol that answered
+            let mut worked: Vec<(usize, Transport, Duration)> = Vec::new();
             let mut failure = None;
-            while let Some(Ok((peer, r))) = ways.join_next().await {
+            for (peer, owners) in list {
+                if owners.iter().all(|o| worked.iter().any(|w| w.0 == *o && w.1 == peer.transport)) {
+                    continue;
+                }
+                let mut shaken = false;
+                let r = tokio::time::timeout(deadline, way(&peer, &private, noise.as_ref().as_ref(), &mut shaken)).await;
                 match r {
-                    Ok(time) => return (i, peer.transport, Ok(time)),
-                    Err(e) => {
-                        let protocol = match peer.transport {
-                            Transport::Udp => "UDP",
-                            Transport::Tcp => "TCP",
-                            Transport::Tls => "TLS",
+                    Ok(Ok(time)) => worked.extend(owners.iter().map(|&o| (o, peer.transport, time))),
+                    failed => {
+                        let e = match failed {
+                            Ok(Err(e)) => e,
+                            _ if shaken => "WireGuard's handshake worked, but no DNS answer came through the tunnel".into(),
+                            _ => "no answer to WireGuard's handshake".into(),
                         };
-                        failure.get_or_insert(format!("{protocol} {}: {e}", SocketAddr::new(peer.host.parse().unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)), peer.port)));
+                        let address = SocketAddr::new(peer.host.parse().unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)), peer.port);
+                        failure.get_or_insert(format!("{} {address}: {e}", protocol_name(peer.transport)));
                     }
                 }
             }
-            (i, Transport::Udp, Err(failure.unwrap_or_default()))
+            (worked, failure)
         });
     }
     let mut tested = vec![Tested::default(); servers];
     let mut first_failure = String::new();
-    while let Some(Ok((i, transport, r))) = set.join_next().await {
-        match r {
-            Ok(time) => {
-                let t = &mut tested[owner[i]];
-                let ms = time.as_millis().max(1) as u32;
-                t.latency_ms = Some(t.latency_ms.map_or(ms, |l| l.min(ms)));
-                t.protocols.push(match transport {
-                    Transport::Udp => "UDP",
-                    Transport::Tcp => "TCP",
-                    Transport::Tls => "TLS",
-                });
-            }
-            Err(e) if first_failure.is_empty() => first_failure = e,
-            Err(_) => {}
+    while let Some(Ok((worked, failure))) = set.join_next().await {
+        if worked.is_empty() && first_failure.is_empty() {
+            first_failure = failure.unwrap_or_default();
+        }
+        for (server, transport, time) in worked {
+            let t = &mut tested[server];
+            let ms = time.as_millis().max(1) as u32;
+            t.latency_ms = Some(t.latency_ms.map_or(ms, |l| l.min(ms)));
+            t.protocols.push(protocol_name(transport));
         }
     }
     for t in &mut tested {
         t.protocols.sort_by_key(|p| ["UDP", "TCP", "TLS"].iter().position(|x| x == p));
+        t.protocols.dedup();
     }
     let none = tested.iter().all(|t| t.latency_ms.is_none());
     Ok((tested, if none { first_failure } else { String::new() }))
@@ -241,8 +243,9 @@ impl Drop for Reading {
     }
 }
 
-/// One way: the time from a DNS question through the tunnel to its answer.
-async fn way(peer: &Peer, private: &[u8; 32], noise: Option<&crate::noise::Noise>) -> Result<Duration, String> {
+/// One way: the time from a DNS question through the tunnel to its answer; `shaken` once WireGuard's
+/// handshake is done.
+async fn way(peer: &Peer, private: &[u8; 32], noise: Option<&crate::noise::Noise>, shaken: &mut bool) -> Result<Duration, String> {
     let address = tokio::net::lookup_host((peer.host.as_str(), peer.port))
         .await
         .ok()
@@ -341,6 +344,7 @@ async fn way(peer: &Peer, private: &[u8; 32], noise: Option<&crate::noise::Noise
                     }
                 }
                 if asked.is_none() && tunn.stats().0.is_some() {
+                    *shaken = true;
                     asked = Some(Instant::now());
                     if let TunnResult::WriteToNetwork(b) = tunn.encapsulate(&query, &mut out) {
                         let b = b.to_vec();
@@ -441,15 +445,20 @@ mod tests {
         Tunn::new(StaticSecret::from(server), PublicKey::from(&StaticSecret::from(client)), None, None, 7, None).unwrap()
     }
 
+    /// The client sockets a test server heard over UDP.
+    type Heard = Arc<std::sync::Mutex<std::collections::HashSet<SocketAddr>>>;
+
     /// A Proton server on 127.0.0.1: WireGuard over UDP, and TunSafe over TCP; its two ports.
-    async fn server(server_key: [u8; 32], client_key: [u8; 32]) -> (u16, u16) {
+    async fn server(server_key: [u8; 32], client_key: [u8; 32]) -> (u16, u16, Heard) {
         let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let ports = (udp.local_addr().unwrap().port(), tcp.local_addr().unwrap().port());
+        let heard = Heard::default();
+        let ports = (udp.local_addr().unwrap().port(), tcp.local_addr().unwrap().port(), heard.clone());
         tokio::spawn(async move {
             let mut tunn = responder(server_key, client_key);
             let mut buf = vec![0u8; 65536];
             while let Ok((n, from)) = udp.recv_from(&mut buf).await {
+                heard.lock().unwrap().insert(from);
                 for p in answer(&mut tunn, &buf[..n]) {
                     let _ = udp.send_to(&p, from).await;
                 }
@@ -479,7 +488,7 @@ mod tests {
     async fn the_test_asks_through_each_servers_tunnel() {
         let (server_key, client_key) = ([1u8; 32], [2u8; 32]);
         let server_public = PublicKey::from(&StaticSecret::from(server_key)).to_bytes();
-        let (udp, tcp) = server(server_key, client_key).await;
+        let (udp, tcp, _) = server(server_key, client_key).await;
         let settings = |servers: Value| {
             json!({"wireguard-noise": {"level": "dht"}, "proton": {
                 "private-key": b64(client_key), "protocol": "auto", "udp-ports": [udp], "tcp-ports": [tcp], "servers": servers}})
@@ -491,8 +500,8 @@ mod tests {
             {"id": "c", "public-key": b64([9u8; 32]), "udp-ip": "127.0.0.1"},
         ]);
         let began = Instant::now();
-        let (tested, error) = test_within(&settings(servers), Duration::from_millis(1500)).await.unwrap();
-        assert!(began.elapsed() < Duration::from_secs(4), "every way at once: {:?}", began.elapsed());
+        let (tested, error) = test_within(&settings(servers), Duration::from_millis(1000)).await.unwrap();
+        assert!(began.elapsed() < Duration::from_secs(4), "server keys side by side: {:?}", began.elapsed());
         assert!(tested[0].latency_ms.is_some_and(|ms| ms < 1000), "{tested:?}");
         assert_eq!(tested[0].protocols, ["UDP", "TCP"]);
         assert_eq!(tested[1..], [Tested::default(), Tested::default()]);
@@ -503,6 +512,21 @@ mod tests {
         let mut chained = settings(json!([]));
         chained["chain-status"] = json!("extra_security");
         assert!(test(&chained).await.is_err(), "a chain's test is the core's");
+    }
+
+    /// Two logical servers on one physical server: one tunnel at a time to its key, the first port
+    /// that answers ends the protocol's others, and both servers get its result.
+    #[tokio::test]
+    async fn one_tunnel_at_a_time_to_a_server_key() {
+        let (server_key, client_key) = ([3u8; 32], [4u8; 32]);
+        let server_public = PublicKey::from(&StaticSecret::from(server_key)).to_bytes();
+        let (udp, _, heard) = server(server_key, client_key).await;
+        let one = json!({"public-key": b64(server_public), "udp-ip": "127.0.0.1"});
+        let settings = json!({"proton": {"private-key": b64(client_key), "protocol": "wireguard-udp", "udp-ports": [udp], "servers": [one, one]}});
+        let (tested, error) = test_within(&settings, Duration::from_millis(1000)).await.unwrap();
+        assert!(error.is_empty(), "{error}");
+        assert!(tested.iter().all(|t| t.latency_ms.is_some() && t.protocols == ["UDP"]), "{tested:?}");
+        assert_eq!(heard.lock().unwrap().len(), 1, "one way, once, for both servers");
     }
 
     #[test]
