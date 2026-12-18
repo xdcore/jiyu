@@ -100,6 +100,29 @@ pub(crate) fn adjust(check: u16, old: &[u8], new: &[u8]) -> u16 {
     fold(checksum(sum, new))
 }
 
+/// ICMP's port unreachable for an IPv4 packet: from its destination back to its source, quoting its
+/// header and first 8 bytes of payload (RFC 792). None for IPv6 or a packet too short.
+// shortcut: IPv4 only, as Jiyu TUN; add ICMPv6's when it takes IPv6
+pub fn port_unreachable(packet: &[u8]) -> Option<Vec<u8>> {
+    if packet.len() < 20 || packet[0] >> 4 != 4 {
+        return None;
+    }
+    let ihl = usize::from(packet[0] & 0x0f) * 4;
+    let quoted = &packet[..(ihl + 8).min(packet.len())];
+    let mut icmp = vec![3, 3, 0, 0, 0, 0, 0, 0];
+    icmp.extend_from_slice(quoted);
+    let sum = fold(checksum(0, &icmp));
+    icmp[2..4].copy_from_slice(&sum.to_be_bytes());
+    let mut ip = vec![0x45, 0, 0, 0, 0, 0, 0x40, 0, 64, 1, 0, 0];
+    ip[2..4].copy_from_slice(&((20 + icmp.len()) as u16).to_be_bytes());
+    ip.extend_from_slice(&packet[16..20]);
+    ip.extend_from_slice(&packet[12..16]);
+    let sum = fold(checksum(0, &ip));
+    ip[10..12].copy_from_slice(&sum.to_be_bytes());
+    ip.extend(icmp);
+    Some(ip)
+}
+
 /// A UDP packet from src to dst with data, both of one family.
 pub fn udp(src: IpAddr, src_port: u16, dst: IpAddr, dst_port: u16, data: &[u8]) -> Option<Vec<u8>> {
     let udp_len = 8 + data.len();
@@ -163,6 +186,16 @@ mod tests {
                 assert_eq!(fold(checksum(0, &packet[..20])), 0);
             }
         }
+    }
+
+    #[test]
+    fn port_unreachable_goes_back() {
+        let sent = udp("172.19.0.1".parse().unwrap(), 5000, "8.8.8.8".parse().unwrap(), 443, b"quic hello").unwrap();
+        let r = port_unreachable(&sent).unwrap();
+        assert_eq!((&r[12..16], &r[16..20], r[9], r[20], r[21]), (&[8, 8, 8, 8][..], &[172, 19, 0, 1][..], 1, 3, 3));
+        assert_eq!(&r[28..], &sent[..28], "the header and 8 bytes quoted");
+        assert_eq!((fold(checksum(0, &r[..20])), fold(checksum(0, &r[20..]))), (0, 0));
+        assert!(port_unreachable(&udp("fd00::1".parse().unwrap(), 1, "fd00::2".parse().unwrap(), 2, b"x").unwrap()).is_none());
     }
 
     #[test]

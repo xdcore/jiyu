@@ -573,6 +573,13 @@ impl Shared {
             match (tcp.rewrite(&mut rewritten), &parsed) {
                 (Some(jiyu_net::tun::Way::Back), _) => self.stats.incoming(&rewritten),
                 (Some(jiyu_net::tun::Way::Out), Some(p)) => self.stats.outgoing(p.flow, packet.len(), p.tcp_end),
+                // UDP refused at once, so QUIC falls back to TCP without waiting
+                (None, Some(p)) if p.flow.protocol == packet::UDP => {
+                    if let Some(refused) = packet::port_unreachable(packet) {
+                        let _ = self.tun.write(&refused).await;
+                    }
+                    return;
+                }
                 _ => return,
             }
             let _ = self.tun.write(&rewritten).await;
@@ -960,7 +967,7 @@ impl Running {
                         _ = stop.changed() => return,
                         _ = tick.tick() => {}
                     }
-                    let message = if shared.masque.is_some() || shared.stack.is_some() { None } else {
+                    let message = if shared.masque.is_some() || shared.fake.is_some() { None } else {
                         let mut tunn = shared.tunn.lock().unwrap();
                         let mut out = vec![0u8; 256];
                         match tunn.update_timers(&mut out) {
@@ -979,7 +986,7 @@ impl Running {
             }));
         }
         // the first handshake now, not at the first packet
-        let first = if shared.masque.is_some() || shared.stack.is_some() { None } else {
+        let first = if shared.masque.is_some() || shared.fake.is_some() { None } else {
             let mut tunn = shared.tunn.lock().unwrap();
             let mut out = vec![0u8; 256];
             match tunn.format_handshake_initiation(&mut out, false) {

@@ -4,6 +4,7 @@ mod configs;
 mod core;
 mod fetch;
 mod logs;
+mod mhr_ca;
 mod profile;
 mod proton;
 mod proton_api;
@@ -395,7 +396,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 // the core's parser decides: what it cannot run is not saved
                 let resolved = match core(&cell).await {
                     Ok(core) => match core.apply(&settings).await {
-                        Ok(()) => profile::resolve(core, &settings, &name, &input, &user_agent, &settings.fetch_mode(&route)).await,
+                        Ok(()) => profile::resolve(core, &settings, &name, &input, &user_agent, &settings.fetch_mode(&route), None).await,
                         Err(e) => Err(e),
                     },
                     Err(e) => Err(e),
@@ -467,7 +468,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 // the same link and the user's name for it; the content is the server's answer now
                 let resolved = match core(&cell).await {
                     Ok(core) => match core.apply(&settings).await {
-                        Ok(()) => profile::resolve(core, &settings, &item.name, &item.url, &item.user_agent, &settings.fetch_mode(&item.route)).await,
+                        Ok(()) => profile::resolve(core, &settings, &item.name, &item.url, &item.user_agent, &settings.fetch_mode(&item.route), Some(&item)).await,
                         Err(e) => Err(e),
                     },
                     Err(e) => Err(e),
@@ -563,6 +564,59 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
                 Err(e) => ui.set_mhr_note(format!("Could not make a key: {e}").into()),
             }
+        }
+    });
+    // MHR's CA: whether the system trusts it, put in or taken out (pkexec waits for the password)
+    let show_ca = |weak: &slint::Weak<AppWindow>, note: Option<String>| {
+        let state = mhr_ca::state();
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            ui.set_mhr_ca(match state {
+                mhr_ca::State::Missing => 0,
+                mhr_ca::State::Untrusted => 1,
+                mhr_ca::State::Trusted => 2,
+            });
+            if let Some(note) = note {
+                ui.set_mhr_ca_note(note.into());
+            }
+        });
+    };
+    ui.on_mhr_ca_open({
+        let weak = ui.as_weak();
+        move || {
+            let weak = weak.clone();
+            std::thread::spawn(move || show_ca(&weak, Some(String::new())));
+        }
+    });
+    ui.on_mhr_ca_install({
+        let weak = ui.as_weak();
+        move || {
+            let weak = weak.clone();
+            std::thread::spawn(move || {
+                let note = match mhr_ca::install() {
+                    Ok((_, note)) => note.map(str::to_string),
+                    Err(e) => Some(format!("Could not install it: {e}")),
+                };
+                show_ca(&weak, note);
+            });
+        }
+    });
+    ui.on_mhr_ca_remove({
+        let weak = ui.as_weak();
+        move || {
+            let weak = weak.clone();
+            std::thread::spawn(move || {
+                let note = mhr_ca::remove().err().map(|e| format!("Could not remove it: {e}"));
+                show_ca(&weak, note);
+            });
+        }
+    });
+    ui.on_mhr_ca_save({
+        let weak = ui.as_weak();
+        move || {
+            weak.unwrap().set_mhr_ca_note(match mhr_ca::save() {
+                Ok(to) => format!("Saved to {}.", to.display()),
+                Err(e) => format!("Could not save it: {e}"),
+            }.into());
         }
     });
     ui.on_mhr_save_script({

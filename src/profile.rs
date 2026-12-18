@@ -195,13 +195,17 @@ pub fn local_name(content: &str) -> String {
 
 /// Reads what the user added: a subscription is downloaded, with the profile's user agent and route;
 /// whatever it is, the core must be able to run it, and its parse is kept as the profile's configs.
-/// `name` is the user's, or empty.
-pub async fn resolve(core: &Core, settings: &crate::store::Settings, name: &str, input: &str, user_agent: &str, route: &str) -> Result<Profile, String> {
+/// `name` is the user's, or empty; `known`, the profile updated: its parse is kept for the same content,
+/// so an update that changed nothing starts no core.
+pub async fn resolve(core: &Core, settings: &crate::store::Settings, name: &str, input: &str, user_agent: &str, route: &str, known: Option<&Profile>) -> Result<Profile, String> {
     let name = name.trim();
     if input.trim().is_empty() {
         return Err("Paste a subscription link, share links or a config.".into());
     }
     let parse = |content: String| async move {
+        if let Some(parsed) = known.and_then(|k| same_parse(k, &content)) {
+            return Ok((content, parsed));
+        }
         let parsed = core.parse(&content).await?;
         serde_json::from_str::<serde_json::Value>(&parsed).map(|p| (content, p)).map_err(|e| e.to_string())
     };
@@ -224,9 +228,22 @@ pub async fn resolve(core: &Core, settings: &crate::store::Settings, name: &str,
     Ok(profile)
 }
 
+/// The profile's parse, when it was made of this very content.
+fn same_parse(known: &Profile, content: &str) -> Option<serde_json::Value> {
+    (known.content == content && !known.parsed.is_null()).then(|| known.parsed.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_same_content_keeps_its_parse() {
+        let known = Profile { content: "vless://a#x".into(), parsed: serde_json::json!({"outbounds": []}), ..Default::default() };
+        assert_eq!(same_parse(&known, "vless://a#x"), Some(serde_json::json!({"outbounds": []})));
+        assert_eq!(same_parse(&known, "vless://b#x"), None);
+        assert_eq!(same_parse(&Profile { parsed: serde_json::Value::Null, ..known }, "vless://a#x"), None);
+    }
 
     #[test]
     fn subscription_links() {

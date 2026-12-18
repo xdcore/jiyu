@@ -1150,6 +1150,13 @@ export component AppWindow inherits Window {
     in property <string> mhr-note;
     callback mhr-new-key();
     callback mhr-save-script(string);
+    // MHR's CA: 0 being made, 1 not trusted by the system, 2 trusted
+    in property <int> mhr-ca;
+    in property <string> mhr-ca-note;
+    callback mhr-ca-open();
+    callback mhr-ca-install();
+    callback mhr-ca-remove();
+    callback mhr-ca-save();
 
     // Argo: its settings (the network, the protocol, the routes and the region as indexes of Rust's lists)
     in-out property <int> argo-network;
@@ -1310,6 +1317,7 @@ export component AppWindow inherits Window {
     changed section => { root.section-opened(); }
     changed page => { root.section-opened(); }
     function section-opened() {
+        if root.page == 1 && root.section == 5 { root.mhr-ca-open(); }
         if root.page == 1 && root.section == 9 { root.argo-open(); }
         if root.page == 1 && root.section == 11 { root.psiphon-open(); }
         if root.page == 1 && root.section == 12 { root.proton-open(); }
@@ -2371,6 +2379,47 @@ export component AppWindow inherits Window {
                 if root.section == 5: Card {
                     Text {
                         text: "MHR is for when only Google is reachable: requests go through your Apps Script. Google (your script) and your Worker see the plain content of what it opens. Here it is a profile's update route.";
+                        color: Theme.muted;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                    Field {
+                        label: "MHR certificate (CA)";
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                text: root.mhr-ca == 2 ? "✓" : root.mhr-ca == 1 ? "✕" : "…";
+                                color: root.mhr-ca == 2 ? Theme.ok : root.mhr-ca == 1 ? Theme.danger : Theme.muted;
+                                font-size: 18px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                text: root.mhr-ca == 2 ? "Trusted by this system." : root.mhr-ca == 1 ? "Not trusted yet: Install it." : "Being made…";
+                                color: Theme.text;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        if root.mhr-ca == 1: Button {
+                            text: "Install";
+                            clicked => { root.mhr-ca-install(); }
+                        }
+                        if root.mhr-ca == 2: Button {
+                            text: "Remove from system";
+                            clicked => { root.mhr-ca-remove(); }
+                        }
+                        Button {
+                            text: "Save certificate";
+                            enabled: root.mhr-ca != 0;
+                            clicked => { root.mhr-ca-save(); }
+                        }
+                    }
+                    Text {
+                        text: root.mhr-ca-note != "" ? root.mhr-ca-note : "Install adds it to the system (asks for your password). Chrome, Brave, Edge and Chromium don't read the system's store: with libnss3-tools installed (sudo apt install libnss3-tools) Install adds it to theirs too; otherwise save the certificate and import it in the browser: Settings > Privacy and security > Security > Manage certificates > Authorities > Import, and trust it for websites. Firefox: Settings > Privacy & Security > Certificates > View Certificates > Authorities > Import, tick 'Trust this CA to identify websites'.";
                         color: Theme.muted;
                         font-size: 12px;
                         wrap: word-wrap;
