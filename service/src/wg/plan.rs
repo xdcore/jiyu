@@ -1,6 +1,6 @@
 //! What a connect runs: the Rust engine when the profile is plain WireGuard (a WireGuard config, or
-//! Proton over UDP, TCP or Stealth with a browser's TLS) in VPN mode with rules on names and addresses only; the Go engine module
-//! for everything else. The values are the core's (config/builder.go, proton.go, wireguard_chain.go,
+//! Proton over UDP, TCP or Stealth with a browser's TLS), WARP, MHR, one VMess outbound or Argo, in VPN
+//! mode with rules on names and addresses only; the Go engine module for everything else. The values are the core's (config/builder.go, proton.go, wireguard_chain.go,
 //! wireguard_noise.go), so a profile runs the same tunnel either way.
 
 use jiyu_net::noise::{self, Noise};
@@ -36,6 +36,8 @@ pub struct Plan {
     pub tricks: jiyu_net::fragment::Tricks,
     /// MHR instead of a tunnel: the apps' TCP taken by the engine's stack, their requests relayed
     pub mhr: Option<Mhr>,
+    /// a layer-4 proxy instead of a tunnel: the apps' TCP and UDP taken by Jiyu TUN, each carried
+    pub proxy: Option<Proxy>,
     /// the TCP connections to the internet open before the start are closed once it is up
     pub terminate_tcp: bool,
 }
@@ -56,8 +58,37 @@ pub struct Mhr {
     pub key: std::path::PathBuf,
 }
 
-/// The TUN's address with MHR: the apps' side of the engine's stack (sing-box's default inet4 address)
+/// What carries the apps' connections one by one (proxy.rs).
+#[derive(Clone, Debug)]
+pub enum Proxy {
+    /// Settings > Argo: its server and user are the sign-in's
+    Argo(jiyu_net::argo::Options),
+    Vmess(Vmess),
+}
+
+/// A VMess config's server, user and way.
+#[derive(Clone)]
+pub struct Vmess {
+    pub server: String,
+    pub port: u16,
+    pub client: jiyu_net::vmess::Client,
+    pub tls: Option<jiyu_net::v2ray::Tls>,
+    pub transport: jiyu_net::v2ray::Transport,
+}
+
+// the server and the user are the config's secrets: never printed
+impl std::fmt::Debug for Vmess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Vmess(tls: {})", self.tls.is_some())
+    }
+}
+
+/// The TUN's address with MHR or a proxy: the apps' side of the engine's stack (sing-box's default inet4 address)
 const MHR_ADDRESS: (&str, u8) = ("172.19.0.1", 30);
+
+/// The TUN's MTU when its connections end in the engine (sing-box's default): its packets never reach the
+/// network, and fewer of them cost less
+const LOCAL_MTU: u16 = 9000;
 
 /// Cloudflare WARP's server key: a WARP config without a fixed address is the WARP scanner's (Go).
 const WARP_KEY: &str = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=";
@@ -135,7 +166,11 @@ pub fn plan(start: &AdminBgStartRequest) -> Result<Plan, String> {
     };
 
     let mut plan = match str_of(&s, "builtin-profile") {
-        "" => wireguard_config(&start.config_content)?,
+        "" => match vmess_config(&start.config_content, &s)? {
+            Some(v) => connections(Some(Proxy::Vmess(v)))?,
+            None => wireguard_config(&start.config_content)?,
+        },
+        "argo" => connections(Some(Proxy::Argo(jiyu_net::argo::Options::from_settings(&s)?)))?,
         "proton" => proton(&s)?,
         "warp" => warp(&s)?,
         "warp_masque" => warp_masque(&s)?,
@@ -143,7 +178,10 @@ pub fn plan(start: &AdminBgStartRequest) -> Result<Plan, String> {
         other => return Err(format!("the {other} profile")),
     };
     plan.name = start.config_name.clone();
-    plan.mtu = fit_mtu(u32::from(plan.mtu));
+    // WireGuard's MTU is for packets that go out: a TUN whose connections end here has its own
+    if plan.mhr.is_none() && plan.proxy.is_none() {
+        plan.mtu = fit_mtu(u32::from(plan.mtu));
+    }
     // the noise goes over UDP only (WireGuard's, or MASQUE's QUIC); behind a stream it does nothing
     let quic = plan.masque.as_ref().is_some_and(|m| m.options.mode != jiyu_net::masque::Mode::H2);
     plan.noise = if plan.peers.iter().all(|p| p.transport != Transport::Udp) && !quic { None } else { noise };
@@ -174,7 +212,79 @@ fn empty_plan() -> Plan {
         tricks: Default::default(),
         terminate_tcp: false,
         mhr: None,
+        proxy: None,
     }
+}
+
+/// The plan of what takes the apps' connections instead of their packets: no tunnel, so no server.
+fn connections(proxy: Option<Proxy>) -> Result<Plan, String> {
+    // the peer is a placeholder no packet goes to
+    let peer = Peer { host: "127.0.0.1".into(), port: 0, public_key: [0; 32], transport: Transport::Tcp, server_name: String::new(), hello: None, tricks: Default::default() };
+    let address = (MHR_ADDRESS.0.parse::<IpAddr>().map_err(|e| e.to_string())?, MHR_ADDRESS.1);
+    Ok(Plan { peers: vec![peer], addresses: vec![address], mtu: LOCAL_MTU, proxy, ..empty_plan() })
+}
+
+/// A profile's config that is one VMess outbound (None: another kind, wireguard_config's to read), of
+/// what the Rust client does: Err, the Go engine's.
+// shortcut: packet_encoding xudp goes as plain UDP, a flow to one address; add XUDP if apps need full cone
+fn vmess_config(content: &str, settings: &Value) -> Result<Option<Vmess>, String> {
+    let Ok(c) = serde_json::from_str::<Value>(content) else { return Ok(None) };
+    let list = |k: &str| c.get(k).and_then(Value::as_array).cloned().unwrap_or_default();
+    let outbounds: Vec<Value> = list("outbounds").into_iter().filter(|o| !matches!(str_of(o, "type"), "direct" | "block" | "dns")).collect();
+    let [o] = outbounds.as_slice() else { return Ok(None) };
+    if str_of(o, "type") != "vmess" || !list("endpoints").is_empty() {
+        return Ok(None);
+    }
+    // an option not known here that is set (not empty, false or 0) is the Go engine's
+    let only = |v: &Value, what: &str, known: &[&str]| -> Result<(), String> {
+        let unset = |v: &Value| matches!(v, Value::Null | Value::Bool(false)) || v == 0 || v == "" || v.as_array().is_some_and(Vec::is_empty) || v.as_object().is_some_and(|o| o.is_empty() || o.get("enabled") == Some(&Value::Bool(false)));
+        match v.as_object().into_iter().flatten().find(|(k, v)| !known.contains(&k.as_str()) && !unset(v)) {
+            Some((k, _)) => Err(format!("{what}'s {k}")),
+            None => Ok(()),
+        }
+    };
+    only(o, "VMess", &["type", "tag", "server", "server_port", "uuid", "security", "authenticated_length", "packet_encoding", "tls", "transport"])?;
+    if str_of(o, "packet_encoding") == "packetaddr" {
+        return Err("VMess's packetaddr".into());
+    }
+    let server = str_of(o, "server").trim().trim_matches(['[', ']']).to_string();
+    let port = o.get("server_port").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok()).unwrap_or(0);
+    if server.is_empty() || port == 0 {
+        return Err("VMess without a server".into());
+    }
+    let null = Value::Null;
+    let (t, w) = (o.get("tls").unwrap_or(&null), o.get("transport").unwrap_or(&null));
+    let tls = if bool_of(t, "enabled") {
+        only(t, "VMess's TLS", &["enabled", "server_name", "insecure", "alpn", "utls"])?;
+        let name = str_of(t, "server_name");
+        Some(jiyu_net::v2ray::Tls {
+            server_name: if name.is_empty() { server.clone() } else { name.into() },
+            insecure: bool_of(t, "insecure"),
+            hello: jiyu_net::tls::hello(str_of(settings, "tls-fingerprint")),
+            tricks: jiyu_net::fragment::Tricks::from_settings(settings, false)?,
+        })
+    } else {
+        None
+    };
+    let text = |v: &Value| v.as_str().or_else(|| v.as_array()?.first()?.as_str()).unwrap_or("").to_string();
+    let transport = match str_of(w, "type") {
+        "" => jiyu_net::v2ray::Transport::Tcp,
+        "ws" => {
+            // early data is the client's choice: without it the server upgrades as well
+            only(w, "WebSocket", &["type", "path", "headers", "max_early_data", "early_data_header_name"])?;
+            let headers: Vec<(String, String)> = w.get("headers").and_then(Value::as_object).into_iter().flatten().map(|(k, v)| (k.clone(), text(v))).collect();
+            let host = headers.iter().find(|h| h.0.eq_ignore_ascii_case("host") && !h.1.is_empty()).map(|h| h.1.clone());
+            let address = if server.contains(':') { format!("[{server}]:{port}") } else { format!("{server}:{port}") };
+            jiyu_net::v2ray::Transport::WebSocket { path: str_of(w, "path").into(), host: host.unwrap_or(address), headers }
+        }
+        "grpc" if tls.is_some() => {
+            only(w, "gRPC", &["type", "service_name", "idle_timeout", "ping_timeout", "permit_without_stream"])?;
+            jiyu_net::v2ray::Transport::Grpc { service: str_of(w, "service_name").into() }
+        }
+        other => return Err(format!("VMess over {other}")),
+    };
+    let client = jiyu_net::vmess::Client::new(str_of(o, "uuid"), str_of(o, "security"), bool_of(o, "authenticated_length"))?;
+    Ok(Some(Vmess { server, port, client, tls, transport }))
 }
 
 /// A profile's config: one WireGuard endpoint, a full tunnel to one peer.
@@ -278,10 +388,7 @@ fn mhr(s: &Value) -> Result<Plan, String> {
     if certificate.is_empty() || key.is_empty() {
         return Err("MHR: no CA yet; open Settings > MHR".into());
     }
-    // no server: the peer is a placeholder no packet goes to
-    let peer = Peer { host: "127.0.0.1".into(), port: 0, public_key: [0; 32], transport: Transport::Tcp, server_name: String::new(), hello: None, tricks: Default::default() };
-    let address = (MHR_ADDRESS.0.parse::<IpAddr>().map_err(|e| e.to_string())?, MHR_ADDRESS.1);
-    Ok(Plan { peers: vec![peer], addresses: vec![address], mtu: 1500, mhr: Some(Mhr { options, certificate: certificate.into(), key: key.into() }), ..empty_plan() })
+    Ok(Plan { mhr: Some(Mhr { options, certificate: certificate.into(), key: key.into() }), ..connections(None)? })
 }
 
 /// Proton's profile (config/proton.go protonEndpoint): its ways, in the order its pick tries them.
@@ -329,6 +436,59 @@ mod tests {
         assert_eq!(p.mtu, 1408);
         assert!(p.noise.is_some());
         assert_eq!(p.remote_dns, "1.1.1.1:53".parse().unwrap());
+    }
+
+    #[test]
+    fn argo_never_needs_go() {
+        let mut s = vpn();
+        s["builtin-profile"] = json!("argo");
+        for protocol in ["A", "B"] {
+            s["argo"] = json!({"network": "public", "protocol": protocol});
+            let p = plan(&start(s.clone(), json!({}))).unwrap();
+            assert!(matches!(&p.proxy, Some(Proxy::Argo(o)) if o.grpc == (protocol == "B")), "{protocol}");
+            assert_eq!((p.addresses, p.noise.is_none()), (vec![("172.19.0.1".parse().unwrap(), 30)], true));
+        }
+        s["argo"] = json!({"network": "falcon", "domain": "my.test"});
+        assert!(plan(&start(s.clone(), json!({}))).is_ok());
+        s["argo"] = json!({"network": "bridge", "bridge": "nonsense"});
+        assert!(plan(&start(s, json!({}))).err().unwrap().starts_with("Argo: "));
+    }
+
+    #[test]
+    fn a_vmess_config_runs_on_rust() {
+        use jiyu_net::v2ray::Transport as Over;
+        // as ray2sing writes a vmess:// link
+        let base = json!({"type": "vmess", "tag": "v", "server": "vm.test", "server_port": 443, "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811", "security": "auto",
+            "authenticated_length": true, "packet_encoding": "xudp", "tls": {"enabled": true, "server_name": "front.test", "alpn": ["h2", "http/1.1"], "utls": {"enabled": true, "fingerprint": "chrome"}},
+            "transport": {"type": "ws", "path": "/w?x=1", "headers": {"Host": ["cdn.test"]}, "max_early_data": 2048}});
+        let with = |f: &dyn Fn(&mut Value)| {
+            let mut o = base.clone();
+            f(&mut o);
+            plan(&start(vpn(), json!({"outbounds": [o, {"type": "direct", "tag": "direct"}]})))
+        };
+        let vmess = |p: Result<Plan, String>| match p.unwrap().proxy {
+            Some(Proxy::Vmess(v)) => v,
+            other => panic!("{other:?}"),
+        };
+        let v = vmess(with(&|_| {}));
+        assert_eq!((v.server.as_str(), v.port, v.tls.unwrap().server_name.as_str()), ("vm.test", 443, "front.test"));
+        assert_eq!(v.transport, Over::WebSocket { path: "/w?x=1".into(), host: "cdn.test".into(), headers: vec![("Host".into(), "cdn.test".into())] });
+        assert_eq!(vmess(with(&|o| o["transport"] = json!({"type": "grpc", "service_name": "s"}))).transport, Over::Grpc { service: "s".into() });
+        let plain = vmess(with(&|o| (o["transport"], o["tls"]) = (json!(null), json!({"enabled": false, "ech": {"enabled": true}}))));
+        assert!(plain.tls.is_none() && plain.transport == Over::Tcp);
+        // what the Rust client lacks is the Go engine's
+        for (why, change) in [
+            ("a transport", &(|o: &mut Value| o["transport"] = json!({"type": "httpupgrade"})) as &dyn Fn(&mut Value)),
+            ("ECH", &|o| o["tls"]["ech"] = json!({"enabled": true})),
+            ("REALITY", &|o| o["tls"]["reality"] = json!({"enabled": true, "public_key": "k"})),
+            ("alterId", &|o| o["alter_id"] = json!(4)),
+            ("mux", &|o| o["multiplex"] = json!({"enabled": true})),
+            ("a detour", &|o| o["detour"] = json!("x")),
+            ("the legacy cipher", &|o| o["security"] = json!("aes-128-cfb")),
+        ] {
+            assert!(with(change).is_err(), "{why}");
+        }
+        assert!(plan(&start(vpn(), json!({"outbounds": [base, base]}))).is_err(), "two to choose of");
     }
 
     #[test]
@@ -395,7 +555,7 @@ mod tests {
         let p = plan(&start(s.clone(), json!({}))).unwrap();
         let m = p.mhr.unwrap();
         assert_eq!((m.options.ids, m.key.to_str().unwrap()), (vec!["AKfy".to_string()], "/home/u/.local/share/jiyu/mhr/ca.key"));
-        assert_eq!((p.addresses, p.mtu, p.noise.is_none(), p.warp.is_none()), (vec![("172.19.0.1".parse().unwrap(), 30)], 1500, true, true));
+        assert_eq!((p.addresses, p.mtu, p.noise.is_none(), p.warp.is_none()), (vec![("172.19.0.1".parse().unwrap(), 30)], 9000, true, true));
         s["builtin-profile"] = json!("warp");
         assert!(plan(&start(s, json!({}))).is_err(), "fake DNS stays Go's for the others");
     }

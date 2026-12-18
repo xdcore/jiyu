@@ -1,0 +1,538 @@
+//! V2Ray's transports under a proxy's protocol, as sing-box makes them (hiddify-sing-box transport/
+//! v2raywebsocket, v2raygrpclite): TCP, with TLS as the browser's hello and the TLS tricks' fragments,
+//! and on that WebSocket, or gRPC's "gun" tunnel, its connections sharing one of HTTP/2.
+
+use crate::fragment::Tricks;
+use crate::mhr::Dial;
+use crate::tls::Hello;
+use bytes::{Buf, Bytes, BytesMut};
+use std::future::Future;
+use std::io;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll, ready};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+
+/// sing-box's DefaultBrowserAgent, where the options have no User-Agent
+pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36";
+/// How long TLS and the transport's own handshake may take
+const HANDSHAKE: Duration = Duration::from_secs(15);
+/// HTTP/2's pings on a gRPC connection, and how long one's answer may take: a connection that a
+/// network change cut is given up, not waited on
+const PING: Duration = Duration::from_secs(20);
+const PONG: Duration = Duration::from_secs(10);
+/// A WebSocket message's data at most
+const MESSAGE: usize = 16 << 10;
+const WINDOW: u32 = 4 << 20;
+
+pub trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
+pub type Stream = Box<dyn Io>;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Transport {
+    Tcp,
+    WebSocket { path: String, host: String, headers: Vec<(String, String)> },
+    Grpc { service: String },
+}
+
+#[derive(Clone)]
+pub struct Tls {
+    pub server_name: String,
+    pub insecure: bool,
+    pub hello: &'static Hello,
+    pub tricks: Tricks,
+}
+
+/// A server and the way to it.
+pub struct Outbound {
+    /// the server's addresses, tried in order
+    pub addresses: Vec<SocketAddr>,
+    pub tls: Option<Tls>,
+    pub transport: Transport,
+    pub dial: Dial,
+    /// gRPC's connection, shared while it has room
+    grpc: tokio::sync::Mutex<Option<Grpc>>,
+}
+
+fn other(e: impl std::fmt::Display) -> io::Error {
+    io::Error::other(e.to_string())
+}
+
+impl Outbound {
+    pub fn new(addresses: Vec<SocketAddr>, tls: Option<Tls>, transport: Transport, dial: Dial) -> Outbound {
+        Outbound { addresses, tls, transport, dial, grpc: Default::default() }
+    }
+
+    /// A new stream to the server.
+    pub async fn open(&self) -> io::Result<Stream> {
+        tokio::time::timeout(HANDSHAKE, async {
+            match &self.transport {
+                Transport::Tcp => self.base(None).await,
+                Transport::WebSocket { path, host, headers } => Ok(Box::new(WebSocket::connect(self.base(Some(b"\x08http/1.1")).await?, path, host, headers).await?) as Stream),
+                Transport::Grpc { service } => self.gun(service).await,
+            }
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the server did not answer"))?
+    }
+
+    /// TCP, with TLS when the server has it.
+    async fn base(&self, alpn: Option<&[u8]>) -> io::Result<Stream> {
+        let mut failed = other("the server has no address");
+        for &address in &self.addresses {
+            let tcp = match (self.dial)(address).await {
+                Ok(tcp) => tcp,
+                Err(e) => {
+                    failed = e;
+                    continue;
+                }
+            };
+            let Some(tls) = &self.tls else { return Ok(Box::new(tcp)) };
+            match crate::tls::connect_alpn(tls.tricks.wrap(tcp), &tls.server_name, tls.hello, tls.insecure, alpn).await {
+                Ok(stream) => return Ok(Box::new(stream)),
+                Err(e) => failed = e,
+            }
+        }
+        Err(failed)
+    }
+
+    async fn gun(&self, service: &str) -> io::Result<Stream> {
+        let mut shared = self.grpc.lock().await;
+        if let Some(grpc) = shared.as_ref()
+            && let Some(sender) = grpc.ready().await
+        {
+            return self.call(sender, grpc.open.clone(), service);
+        }
+        let grpc = Grpc::connect(self.base(Some(b"\x02h2")).await?).await?;
+        let sender = grpc.ready().await.ok_or_else(|| other("gRPC: the server closed the connection"))?;
+        let stream = self.call(sender, grpc.open.clone(), service);
+        *shared = Some(grpc);
+        stream
+    }
+
+    fn call(&self, mut sender: h2::client::SendRequest<Bytes>, open: Arc<()>, service: &str) -> io::Result<Stream> {
+        let port = self.addresses.first().map_or(443, SocketAddr::port);
+        // Go's ParseSocksaddrHostPort(name, port).String(): the port always there
+        let host = self.tls.as_ref().map_or_else(|| self.addresses.first().map(ToString::to_string).unwrap_or_default(), |t| format!("{}:{port}", t.server_name));
+        let request = http::Request::post(format!("https://{host}{}", grpc_path(service)))
+            .header("content-type", "application/grpc")
+            .header("user-agent", "grpc-go/1.48.0")
+            .header("te", "trailers")
+            .body(())
+            .map_err(other)?;
+        let (answer, send) = sender.send_request(request, false).map_err(other)?;
+        Ok(Box::new(Gun { answer: Some(answer), receive: None, send, data: BytesMut::new(), left: 0, _open: open }))
+    }
+}
+
+/// sing-box's grpcname.Path: "/service/Tun", its name escaped; a name that starts with "/" is Xray's
+/// whole path, its last part the stream's name.
+fn grpc_path(service: &str) -> String {
+    let escape = |s: &str| -> String {
+        s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~$&+=:@".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+    };
+    let Some(custom) = service.strip_prefix('/') else { return format!("/{}/Tun", escape(service)) };
+    let (names, stream) = custom.rsplit_once('/').unwrap_or(("", custom));
+    let names: Vec<String> = names.split('/').map(escape).collect();
+    format!("/{}/{}", names.join("/"), escape(stream.split('|').next().unwrap_or("")))
+}
+
+/// An HTTP/2 connection that gRPC's streams share.
+struct Grpc {
+    sender: h2::client::SendRequest<Bytes>,
+    /// one held by each open stream
+    open: Arc<()>,
+}
+
+impl Grpc {
+    async fn connect(io: Stream) -> io::Result<Grpc> {
+        let (sender, mut conn) = h2::client::Builder::new()
+            .initial_window_size(WINDOW)
+            .initial_connection_window_size(WINDOW * 4)
+            .enable_push(false)
+            .handshake(io)
+            .await
+            .map_err(other)?;
+        let mut pings = conn.ping_pong().ok_or_else(|| other("gRPC: no pings"))?;
+        tokio::spawn(async move {
+            let alive = async {
+                loop {
+                    tokio::time::sleep(PING).await;
+                    if !matches!(tokio::time::timeout(PONG, pings.ping(h2::Ping::opaque())).await, Ok(Ok(_))) {
+                        return;
+                    }
+                }
+            };
+            // the connection ends with its last stream and sender, or with no answer to a ping
+            tokio::select! { _ = conn => {}, _ = alive => {} }
+        });
+        Ok(Grpc { sender, open: Arc::new(()) })
+    }
+
+    /// The connection, while it lives and has room for one more stream.
+    async fn ready(&self) -> Option<h2::client::SendRequest<Bytes>> {
+        if Arc::strong_count(&self.open) > self.sender.current_max_send_streams() {
+            return None;
+        }
+        tokio::time::timeout(Duration::from_secs(5), self.sender.clone().ready()).await.ok()?.ok()
+    }
+}
+
+/// gRPC's "gun": each message a length-prefixed protobuf with the data in its field 1.
+struct Gun {
+    answer: Option<h2::client::ResponseFuture>,
+    receive: Option<h2::RecvStream>,
+    send: h2::SendStream<Bytes>,
+    data: BytesMut,
+    /// what is left of the message being read
+    left: usize,
+    _open: Arc<()>,
+}
+
+/// A message's header in `data`, taken off it: its data's length. None: not all there yet.
+fn gun_header(data: &mut BytesMut) -> io::Result<Option<usize>> {
+    let (mut length, mut shift) = (0usize, 0);
+    if data.len() < 5 {
+        return Ok(None);
+    }
+    // an empty message has not even the field (gRPC's own library, as Xray's server)
+    if data[1..5] == [0; 4] {
+        data.advance(5);
+        return Ok(Some(0));
+    }
+    if data.get(5).is_some_and(|&tag| tag != 0x0a) {
+        return Err(other("gRPC: a message of another kind"));
+    }
+    // 5 bytes of gRPC's, the field's tag, then a varint
+    for (i, &b) in data.iter().enumerate().skip(6) {
+        if shift > 28 {
+            return Err(other("gRPC: a message too long"));
+        }
+        length |= usize::from(b & 0x7f) << shift;
+        shift += 7;
+        if b & 0x80 == 0 {
+            data.advance(i + 1);
+            return Ok(Some(length));
+        }
+    }
+    Ok(None)
+}
+
+impl AsyncRead for Gun {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let s = self.get_mut();
+        if let Some(answer) = &mut s.answer {
+            let response = ready!(Pin::new(answer).poll(cx)).map_err(other)?;
+            s.answer = None;
+            if response.status() != 200 {
+                return Poll::Ready(Err(other(format!("gRPC: the server answered HTTP {}", response.status()))));
+            }
+            s.receive = Some(response.into_body());
+        }
+        loop {
+            if s.left > 0 && !s.data.is_empty() {
+                let n = s.left.min(s.data.len()).min(buf.remaining());
+                buf.put_slice(&s.data[..n]);
+                s.data.advance(n);
+                s.left -= n;
+                return Poll::Ready(Ok(()));
+            }
+            if s.left == 0
+                && let Some(length) = gun_header(&mut s.data)?
+            {
+                s.left = length;
+                continue;
+            }
+            let Some(receive) = &mut s.receive else { return Poll::Ready(Ok(())) };
+            match ready!(receive.poll_data(cx)) {
+                Some(data) => {
+                    let data = data.map_err(other)?;
+                    let _ = receive.flow_control().release_capacity(data.len());
+                    s.data.extend_from_slice(&data);
+                }
+                None => {
+                    s.receive = None;
+                    return Poll::Ready(Ok(()));
+                }
+            }
+        }
+    }
+}
+
+impl AsyncWrite for Gun {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let s = self.get_mut();
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let data = &buf[..buf.len().min(MESSAGE)];
+        let mut varint = Vec::with_capacity(3);
+        let mut n = data.len();
+        while n >= 0x80 {
+            varint.push(n as u8 | 0x80);
+            n >>= 7;
+        }
+        varint.push(n as u8);
+        let size = 6 + varint.len() + data.len();
+        // h2 holds what the window does not take yet: one message over it at most
+        s.send.reserve_capacity(size);
+        while s.send.capacity() == 0 {
+            match ready!(s.send.poll_capacity(cx)) {
+                Some(capacity) => capacity.map_err(other)?,
+                None => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+            };
+        }
+        let mut message = BytesMut::with_capacity(size);
+        message.extend_from_slice(&[0]);
+        message.extend_from_slice(&((size - 5) as u32).to_be_bytes());
+        message.extend_from_slice(&[0x0a]);
+        message.extend_from_slice(&varint);
+        message.extend_from_slice(data);
+        s.send.send_data(message.freeze(), false).map_err(other)?;
+        Poll::Ready(Ok(data.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(self.get_mut().send.send_data(Bytes::new(), true).map_err(other))
+    }
+}
+
+/// A WebSocket's client side: binary messages, masked, pings answered.
+pub struct WebSocket<S> {
+    io: S,
+    read: BytesMut,
+    /// what is left of the message being read
+    left: u64,
+    out: BytesMut,
+    closed: bool,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
+    /// The upgrade at `path` under `host`, with `headers` (Host among them is `host`'s, User-Agent a
+    /// browser's when there is none).
+    pub async fn connect(mut io: S, path: &str, host: &str, headers: &[(String, String)]) -> io::Result<WebSocket<S>> {
+        use base64::Engine as _;
+        let mut key = [0u8; 16];
+        getrandom::fill(&mut key).map_err(other)?;
+        let key = base64::engine::general_purpose::STANDARD.encode(key);
+        let slash = if path.starts_with('/') { "" } else { "/" };
+        let mut request = format!("GET {slash}{path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n");
+        if !headers.iter().any(|h| h.0.eq_ignore_ascii_case("user-agent")) {
+            request += &format!("User-Agent: {USER_AGENT}\r\n");
+        }
+        for (name, value) in headers.iter().filter(|h| !h.0.eq_ignore_ascii_case("host")) {
+            request += &format!("{name}: {value}\r\n");
+        }
+        request += "\r\n";
+        // a path or header with a line break in it would be another request
+        if request.matches("\r\n").count() != request.matches(['\r', '\n']).count() / 2 || path.contains(['\r', '\n', ' ']) || headers.iter().any(|h| h.0.contains(['\r', '\n']) || h.1.contains(['\r', '\n'])) {
+            return Err(other("WebSocket: a bad path or header"));
+        }
+        io.write_all(request.as_bytes()).await?;
+        io.flush().await?;
+        let mut read = BytesMut::with_capacity(4096);
+        let end = loop {
+            if let Some(i) = read.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i + 4;
+            }
+            if read.len() > 64 << 10 {
+                return Err(other("WebSocket: an answer too long"));
+            }
+            if io.read_buf(&mut read).await? == 0 {
+                return Err(other("WebSocket: the server closed the connection"));
+            }
+        };
+        let head = read.split_to(end);
+        let head = String::from_utf8_lossy(&head);
+        let status = head.lines().next().unwrap_or("");
+        if status.split(' ').nth(1) != Some("101") {
+            return Err(other(format!("WebSocket: the server answered {status}")));
+        }
+        let mut sha1 = btls::hash::Hasher::new(btls::hash::MessageDigest::sha1()).map_err(other)?;
+        sha1.update(format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes()).map_err(other)?;
+        let wanted = base64::engine::general_purpose::STANDARD.encode(sha1.finish().map_err(other)?);
+        if !head.lines().filter_map(|l| l.split_once(':')).any(|(n, v)| n.eq_ignore_ascii_case("sec-websocket-accept") && v.trim() == wanted) {
+            return Err(other("WebSocket: the server's answer is not to this request"));
+        }
+        Ok(WebSocket { io, read, left: 0, out: BytesMut::new(), closed: false })
+    }
+
+    /// A message of one frame, put where it goes out next.
+    fn frame(&mut self, opcode: u8, data: &[u8]) {
+        let mut mask = [0u8; 4];
+        let _ = getrandom::fill(&mut mask);
+        self.out.extend_from_slice(&[0x80 | opcode]);
+        match data.len() {
+            n @ 0..=125 => self.out.extend_from_slice(&[0x80 | n as u8]),
+            n => {
+                self.out.extend_from_slice(&[0x80 | 126]);
+                self.out.extend_from_slice(&(n as u16).to_be_bytes());
+            }
+        }
+        self.out.extend_from_slice(&mask);
+        let start = self.out.len();
+        self.out.extend_from_slice(data);
+        for (i, b) in self.out[start..].iter_mut().enumerate() {
+            *b ^= mask[i % 4];
+        }
+    }
+
+    fn drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while !self.out.is_empty() {
+            let n = ready!(Pin::new(&mut self.io).poll_write(cx, &self.out))?;
+            if n == 0 {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            }
+            self.out.advance(n);
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WebSocket<S> {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let s = self.get_mut();
+        loop {
+            if s.left > 0 && !s.read.is_empty() {
+                let n = usize::try_from(s.left).unwrap_or(usize::MAX).min(s.read.len()).min(buf.remaining());
+                buf.put_slice(&s.read[..n]);
+                s.read.advance(n);
+                s.left -= n as u64;
+                return Poll::Ready(Ok(()));
+            }
+            if s.closed {
+                return Poll::Ready(Ok(()));
+            }
+            // a frame's header, once all of it is there
+            if s.left == 0 && s.read.len() >= 2 {
+                let (opcode, short) = (s.read[0] & 0x0f, s.read[1] & 0x7f);
+                if s.read[1] & 0x80 != 0 {
+                    return Poll::Ready(Err(other("WebSocket: a masked frame from the server")));
+                }
+                let header = match short {
+                    126 => 4,
+                    127 => 10,
+                    _ => 2,
+                };
+                if s.read.len() >= header {
+                    let length = match short {
+                        126 => u64::from(u16::from_be_bytes([s.read[2], s.read[3]])),
+                        127 => u64::from_be_bytes(s.read[2..10].try_into().unwrap()),
+                        n => u64::from(n),
+                    };
+                    if opcode < 8 {
+                        s.read.advance(header);
+                        s.left = length;
+                        continue;
+                    }
+                    if length > 125 {
+                        return Poll::Ready(Err(other("WebSocket: a control frame too long")));
+                    }
+                    let whole = header + length as usize;
+                    if s.read.len() >= whole {
+                        let frame = s.read.split_to(whole);
+                        match opcode {
+                            8 => s.closed = true,
+                            9 => {
+                                s.frame(10, &frame[header..]);
+                                // what does not go now goes with the next message
+                                let _ = s.drain(cx)?;
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
+                }
+            }
+            s.read.reserve(MESSAGE);
+            let n = ready!(tokio_read(Pin::new(&mut s.io), cx, &mut s.read))?;
+            if n == 0 {
+                s.closed = true;
+                if s.left > 0 {
+                    return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+                }
+            }
+        }
+    }
+}
+
+/// One read into `to`'s spare room.
+fn tokio_read<S: AsyncRead>(io: Pin<&mut S>, cx: &mut Context<'_>, to: &mut BytesMut) -> Poll<io::Result<usize>> {
+    let mut space = [std::mem::MaybeUninit::uninit(); MESSAGE];
+    let mut buf = ReadBuf::uninit(&mut space);
+    ready!(io.poll_read(cx, &mut buf))?;
+    to.extend_from_slice(buf.filled());
+    Poll::Ready(Ok(buf.filled().len()))
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WebSocket<S> {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let s = self.get_mut();
+        ready!(s.drain(cx))?;
+        let data = &buf[..buf.len().min(MESSAGE)];
+        if !data.is_empty() {
+            s.frame(2, data);
+        }
+        // sent now as far as it goes; the rest before the next message, or at the flush
+        let _ = s.drain(cx)?;
+        Poll::Ready(Ok(data.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let s = self.get_mut();
+        ready!(s.drain(cx))?;
+        Pin::new(&mut s.io).poll_flush(cx)
+    }
+
+    /// Flushed, not closed: a WebSocket closes both ways at once, and the answer may still come.
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_flush(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grpc_paths_are_sing_boxs() {
+        assert_eq!(grpc_path("GunService"), "/GunService/Tun");
+        assert_eq!(grpc_path("a b/c"), "/a%20b%2Fc/Tun");
+        assert_eq!(grpc_path("/my/path/Name|Multi"), "/my/path/Name");
+        assert_eq!(grpc_path("/Name"), "//Name");
+    }
+
+    #[test]
+    fn gun_headers_come_in_pieces() {
+        let mut data = BytesMut::from(&[0, 0, 0, 0, 0, 0, 0, 0, 1, 3, 0x0a, 0x80][..]);
+        assert_eq!(gun_header(&mut data).unwrap(), Some(0), "an empty message");
+        assert_eq!(gun_header(&mut data).unwrap(), None);
+        data.extend_from_slice(&[0x02, 9]);
+        assert_eq!((gun_header(&mut data).unwrap(), &data[..]), (Some(256), &[9][..]));
+    }
+
+    #[tokio::test]
+    async fn a_websocket_reads_fragments_and_answers_pings() {
+        let (client, mut server) = tokio::io::duplex(1 << 16);
+        let mut ws = WebSocket { io: client, read: BytesMut::new(), left: 0, out: BytesMut::new(), closed: false };
+        // "he" + a ping "p" + "llo", then a close
+        server.write_all(&[0x02, 2, b'h', b'e', 0x89, 1, b'p', 0x80, 3, b'l', b'l', b'o', 0x88, 0]).await.unwrap();
+        let mut got = Vec::new();
+        ws.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"hello");
+        ws.write_all(&[7u8; 300]).await.unwrap();
+        let mut pong = [0u8; 7];
+        server.read_exact(&mut pong).await.unwrap();
+        assert_eq!((pong[0], pong[1], pong[6] ^ pong[2]), (0x8a, 0x81, b'p'));
+        let mut message = [0u8; 8 + 300];
+        server.read_exact(&mut message).await.unwrap();
+        assert_eq!((&message[..4], message[8 + 299] ^ message[4 + 3]), (&[0x82, 0xfe, 1, 44][..], 7));
+    }
+}

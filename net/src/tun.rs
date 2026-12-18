@@ -200,7 +200,26 @@ pub struct UdpFlow {
 }
 
 impl UdpFlow {
+    /// The flow's way back to its app.
+    pub fn reply(&self) -> Reply {
+        Reply { src: self.src, dst: self.dst, to_tun: self.to_tun.clone() }
+    }
+
     /// A reply to the flow's app: false once the TUN is gone.
+    pub fn send(&self, data: &[u8]) -> bool {
+        self.reply().send(data)
+    }
+}
+
+/// Sends a flow's replies, apart from what takes its datagrams.
+pub struct Reply {
+    src: SocketAddr,
+    dst: SocketAddr,
+    to_tun: mpsc::UnboundedSender<Vec<u8>>,
+}
+
+impl Reply {
+    /// False once the TUN is gone.
     pub fn send(&self, data: &[u8]) -> bool {
         packet::udp(self.dst.ip(), self.dst.port(), self.src.ip(), self.src.port(), data).is_some_and(|p| self.to_tun.send(p).is_ok())
     }

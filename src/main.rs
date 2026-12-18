@@ -231,7 +231,7 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     rule_callbacks(&ui, &settings, &current, &failures);
-    argo_callbacks(&ui, &settings, &argo_state, &core_cell);
+    argo_callbacks(&ui, &settings, &argo_state);
     psiphon_callbacks(&ui, &settings, &psiphon_state, &core_cell);
     proton_callbacks(&ui, &settings, &proton_state, &core_cell);
     refresh_proton(&ui, &proton_state, &settings);
@@ -306,7 +306,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     let run = st.run + 1;
                     *st = argo::State { run, ..Default::default() };
                 }
-                argo_load(&weak, &settings, &argo_state, &cell, false);
+                argo_load(&weak, &settings, &argo_state, false);
             }
         }
     });
@@ -1307,44 +1307,44 @@ fn read_settings(ui: &AppWindow, s: &mut store::Settings) {
     tricks::take(&mut t.segment_max_split, &ui.get_trick_segment_max_split(), "split");
 }
 
-/// The Argo page's servers: got, tested and picked through the core (argo.rs).
-fn argo_callbacks(ui: &AppWindow, settings: &Arc<Mutex<store::Settings>>, state: &ArgoState, cell: &CoreCell) {
-    let all = || (ui.as_weak(), settings.clone(), state.clone(), cell.clone());
+/// The Argo page's servers: got, tested and picked (argo.rs).
+fn argo_callbacks(ui: &AppWindow, settings: &Arc<Mutex<store::Settings>>, state: &ArgoState) {
+    let all = || (ui.as_weak(), settings.clone(), state.clone());
     ui.on_argo_open({
-        let (weak, settings, state, cell) = all();
+        let (weak, settings, state) = all();
         move || {
             // the list there is, or a new one when there is none
             let idle = { let s = state.lock().unwrap(); s.servers.is_empty() && !s.busy() };
             if idle {
-                argo_load(&weak, &settings, &state, &cell, false);
+                argo_load(&weak, &settings, &state, false);
             }
         }
     });
     ui.on_argo_get_list({
-        let (weak, settings, state, cell) = all();
+        let (weak, settings, state) = all();
         move || {
             if !state.lock().unwrap().busy() {
-                argo_load(&weak, &settings, &state, &cell, true);
+                argo_load(&weak, &settings, &state, true);
             }
         }
     });
     ui.on_argo_test_all({
-        let (weak, settings, state, cell) = all();
-        move || argo_test(&weak, &settings, &state, &cell, None)
+        let (weak, settings, state) = all();
+        move || argo_test(&weak, &settings, &state, None)
     });
     ui.on_argo_test({
-        let (weak, settings, state, cell) = all();
-        move |name| argo_test(&weak, &settings, &state, &cell, Some(vec![name.to_string()]))
+        let (weak, settings, state) = all();
+        move |name| argo_test(&weak, &settings, &state, Some(vec![name.to_string()]))
     });
     ui.on_argo_stop({
-        let (weak, settings, state, _) = all();
+        let (weak, settings, state) = all();
         move || {
             state.lock().unwrap().stop();
             refresh_argo(&weak.unwrap(), &state, &settings);
         }
     });
     ui.on_argo_pick({
-        let (weak, settings, state, _) = all();
+        let (weak, settings, state) = all();
         move |name| {
             let ui = weak.unwrap();
             {
@@ -1358,7 +1358,7 @@ fn argo_callbacks(ui: &AppWindow, settings: &Arc<Mutex<store::Settings>>, state:
         }
     });
     ui.on_argo_filter({
-        let (weak, settings, state, _) = all();
+        let (weak, settings, state) = all();
         move || refresh_argo(&weak.unwrap(), &state, &settings)
     });
     ui.on_open_url(|url| open_url(&url));
@@ -1733,7 +1733,7 @@ fn refresh_argo_later(weak: &Weak<AppWindow>, state: &ArgoState, settings: &Arc<
 
 /// Lists the servers of the list file for the region; with download, or with no file, gets the list
 /// from Argo first.
-fn argo_load(weak: &Weak<AppWindow>, settings: &Arc<Mutex<store::Settings>>, state: &ArgoState, cell: &CoreCell, download: bool) {
+fn argo_load(weak: &Weak<AppWindow>, settings: &Arc<Mutex<store::Settings>>, state: &ArgoState, download: bool) {
     {
         let mut s = state.lock().unwrap();
         s.loading = true;
@@ -1741,14 +1741,13 @@ fn argo_load(weak: &Weak<AppWindow>, settings: &Arc<Mutex<store::Settings>>, sta
     }
     refresh_argo_later(weak, state, settings);
     let now = settings.lock().unwrap().clone();
-    let (weak, settings, state, cell) = (weak.clone(), settings.clone(), state.clone(), cell.clone());
+    let (weak, settings, state) = (weak.clone(), settings.clone(), state.clone());
     tokio::spawn(async move {
         let result = async {
-            let core = core(&cell).await?;
             if download || !argo::list_file().exists() {
-                argo::get_list(core, &now).await?;
+                argo::get_list(&now).await?;
             }
-            argo::read_list(core, &now.region).await
+            argo::read_list(&now.region)
         }
         .await;
         {
@@ -1765,8 +1764,8 @@ fn argo_load(weak: &Weak<AppWindow>, settings: &Arc<Mutex<store::Settings>>, sta
 }
 
 /// Tests only those servers, or all of them anew: each signs in and sends requests through a tunnel of
-/// its own in the core; results show as they come, six at a time.
-fn argo_test(weak: &Weak<AppWindow>, settings: &Arc<Mutex<store::Settings>>, state: &ArgoState, cell: &CoreCell, only: Option<Vec<String>>) {
+/// its own; results show as they come, six at a time.
+fn argo_test(weak: &Weak<AppWindow>, settings: &Arc<Mutex<store::Settings>>, state: &ArgoState, only: Option<Vec<String>>) {
     let (run, servers) = {
         let mut s = state.lock().unwrap();
         if s.busy() || s.servers.is_empty() {
@@ -1777,17 +1776,10 @@ fn argo_test(weak: &Weak<AppWindow>, settings: &Arc<Mutex<store::Settings>>, sta
     refresh_argo_later(weak, state, settings);
     let now = settings.lock().unwrap().clone();
     let queue = Arc::new(Mutex::new(std::collections::VecDeque::from(servers)));
-    let (weak, settings, state, cell) = (weak.clone(), settings.clone(), state.clone(), cell.clone());
+    let (weak, settings, state) = (weak.clone(), settings.clone(), state.clone());
     tokio::spawn(async move {
-        let prepared = async {
-            let core = core(&cell).await?;
-            // the test runs with the settings this core was given last: the protocol, the fetch route
-            core.apply(&now).await?;
-            std::fs::read_to_string(argo::list_file()).map_err(|e| format!("Argo's server list: {e}"))
-        }
-        .await;
-        let config = match prepared {
-            Ok(config) => Arc::new(config),
+        let tester = match argo::Tester::new(&now) {
+            Ok(tester) => Arc::new(tester),
             Err(e) => {
                 let mut s = state.lock().unwrap();
                 if s.run == run {
@@ -1801,20 +1793,15 @@ fn argo_test(weak: &Weak<AppWindow>, settings: &Arc<Mutex<store::Settings>>, sta
         // with more at once a filtered network fails servers that work
         let workers: Vec<_> = (0..6)
             .map(|_| {
-                let (weak, settings, state, cell, queue, config, region) =
-                    (weak.clone(), settings.clone(), state.clone(), cell.clone(), queue.clone(), config.clone(), now.region.clone());
+                let (weak, settings, state, queue, tester) = (weak.clone(), settings.clone(), state.clone(), queue.clone(), tester.clone());
                 tokio::spawn(async move {
-                    let Ok(core) = core(&cell).await else { return };
                     loop {
                         if state.lock().unwrap().run != run {
                             return;
                         }
                         let Some(server) = queue.lock().unwrap().pop_front() else { return };
-                        let (results, error) = match core.argo_servers(&config, &region, vec![server.clone()]).await {
-                            Ok(r) => r,
-                            Err(e) => (vec![(server.clone(), -1)], e),
-                        };
-                        state.lock().unwrap().result(run, &server, &results, &error);
+                        let (ms, error) = tester.test(&server).await;
+                        state.lock().unwrap().result(run, &server, &[(server.clone(), ms)], &error);
                         refresh_argo_later(&weak, &state, &settings);
                     }
                 })

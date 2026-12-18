@@ -108,7 +108,7 @@ where
     send_on(io, false, uri, host, method, headers, body).await
 }
 
-async fn send_on<S>(io: S, h2: bool, uri: &http::Uri, host: &str, method: &str, headers: &[(&str, String)], body: Option<Vec<u8>>) -> Result<Answer, String>
+pub(crate) async fn send_on<S>(io: S, h2: bool, uri: &http::Uri, host: &str, method: &str, headers: &[(&str, String)], body: Option<Vec<u8>>) -> Result<Answer, String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {

@@ -1,10 +1,11 @@
-//! The Rust engine: WireGuard (and Proton's WireGuard over TCP) run in the service itself, with no Go
-//! module, for the profiles plan::plan takes; everything else runs on the Go engine module.
+//! The Rust engine: WireGuard (and Proton's WireGuard over TCP), WARP, MHR, VMess and Argo run in the
+//! service itself, with no Go module, for the profiles plan::plan takes; everything else runs on the Go engine module.
 
 pub mod api;
 pub mod dns;
 pub mod net;
 pub mod plan;
+pub mod proxy;
 pub mod rules;
 pub mod terminate;
 pub mod tun;

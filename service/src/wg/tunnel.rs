@@ -10,6 +10,7 @@ use jiyu_net::packet::{self, Flow};
 use jiyu_net::tunsafe;
 use super::plan::{Peer, Plan, Transport};
 use super::rules::{self, Action, Rule};
+use super::proxy::Carrier;
 use super::tun::Tun;
 use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
@@ -128,6 +129,9 @@ struct Shared {
     /// its packets go to the engine's own stack; its names get fake addresses
     kernel: Option<jiyu_net::tun::Tcp>,
     stack: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+    /// a layer-4 proxy: the TUN's TCP goes as MHR's, its UDP by flow
+    proxy: Option<Arc<Carrier>>,
+    udp: Option<jiyu_net::tun::Udp>,
     fake: Option<Mutex<Fake>>,
 }
 
@@ -147,7 +151,7 @@ async fn serve_mhr<S>(
             taken = accepted.recv() => match taken { Some(t) => t, None => return },
         };
         // the name its address was looked up as, for an app that sends none
-        let name = taker.stats.names.lock().unwrap().get(&to.ip()).cloned().unwrap_or_else(|| to.ip().to_string());
+        let name = taker.name_of(to);
         let (relay, authority, log) = (relay.clone(), authority.clone(), taker.clone());
         tokio::spawn(async move {
             if let Err(e) = jiyu_net::mhr::serve(relay, authority, stream, to.port(), name.clone()).await {
@@ -225,6 +229,7 @@ pub struct Running {
     pub name: String,
     stop: watch::Sender<bool>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    proxy: Option<Arc<Carrier>>,
     /// true once the engine has stopped (by stop, or by an error of its own)
     pub ended: watch::Receiver<bool>,
     ended_tx: Arc<watch::Sender<bool>>,
@@ -266,7 +271,7 @@ pub(crate) fn marked_udp(peer: SocketAddr) -> std::io::Result<tokio::net::UdpSoc
 }
 
 /// A UDP socket that bypasses the TUN, not connected: QUIC's, a lookup's.
-fn marked_std_udp(peer: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+pub(super) fn marked_std_udp(peer: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
     let bind: SocketAddr = if peer.is_ipv4() { "0.0.0.0:0".parse().unwrap() } else { "[::]:0".parse().unwrap() };
     let socket = std::net::UdpSocket::bind(bind)?;
     set_mark(socket.as_raw_fd())?;
@@ -274,7 +279,7 @@ fn marked_std_udp(peer: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
     Ok(socket)
 }
 
-async fn marked_tcp(peer: SocketAddr) -> std::io::Result<tokio::net::TcpStream> {
+pub(super) async fn marked_tcp(peer: SocketAddr) -> std::io::Result<tokio::net::TcpStream> {
     let socket = if peer.is_ipv4() { tokio::net::TcpSocket::new_v4()? } else { tokio::net::TcpSocket::new_v6()? };
     set_mark(socket.as_raw_fd())?;
     socket.set_nodelay(true)?;
@@ -354,7 +359,59 @@ async fn proton_pick(peers: &[Peer]) -> Peer {
     peers[0].clone()
 }
 
+type MhrParts = (Arc<jiyu_net::mhr::Relay>, Arc<jiyu_net::mhr::Authority>, SocketAddr);
+
+/// The task that takes the apps' connections from `accepted`.
+fn spawn_taker<S>(
+    shared: &Arc<Shared>,
+    stop: &watch::Receiver<bool>,
+    accepted: tokio::sync::mpsc::UnboundedReceiver<(S, SocketAddr, SocketAddr)>,
+    mhr: &Option<MhrParts>,
+    proxy: &Option<Arc<Carrier>>,
+) -> tokio::task::JoinHandle<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (shared, stop, mhr, proxy) = (shared.clone(), stop.clone(), mhr.clone(), proxy.clone());
+    tokio::spawn(async move {
+        match (mhr, proxy) {
+            (Some((relay, authority, _)), _) => serve_mhr(shared, stop, accepted, relay, authority).await,
+            (_, Some(proxy)) => carry(shared, stop, proxy, accepted).await,
+            _ => {}
+        }
+    })
+}
+
+/// A proxy: each connection taken, carried.
+async fn carry<S>(taker: Arc<Shared>, mut stop: watch::Receiver<bool>, proxy: Arc<Carrier>, mut accepted: tokio::sync::mpsc::UnboundedReceiver<(S, SocketAddr, SocketAddr)>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    loop {
+        let (stream, _, to) = tokio::select! {
+            _ = stop.changed() => return,
+            taken = accepted.recv() => match taken { Some(t) => t, None => return },
+        };
+        let (proxy, log) = (proxy.clone(), taker.clone());
+        tokio::spawn(async move {
+            if let Err(e) = proxy.tcp(stream, to).await {
+                log.say(1, format!("{}: {e}", log.name_of(to)));
+            }
+        });
+    }
+}
+
 impl Shared {
+    /// Whether the packets go into WireGuard, with its handshakes and timers.
+    fn wireguard(&self) -> bool {
+        self.masque.is_none() && self.fake.is_none() && self.proxy.is_none()
+    }
+
+    /// The name an address was looked up as, else the address.
+    fn name_of(&self, to: SocketAddr) -> String {
+        self.stats.names.lock().unwrap().get(&to.ip()).cloned().unwrap_or_else(|| to.ip().to_string())
+    }
+
     fn say(&self, level: i32, text: String) {
         eprintln!("{}: {text}", crate::SERVICE);
         let _ = self.log.send(Line { level, text });
@@ -567,7 +624,16 @@ impl Shared {
                 return;
             }
         }
-        // the kernel's TCP: back into the TUN, rewritten; MHR carries nothing else
+        // a proxy's UDP: its flow's (the local network's multicast and broadcast have no server to go to)
+        if let (Some(udp), Some(p)) = (&self.udp, &parsed)
+            && !p.flow.dst.is_multicast()
+            && p.flow.dst != IpAddr::V4(std::net::Ipv4Addr::BROADCAST)
+            && udp.take(packet)
+        {
+            self.stats.outgoing(p.flow, packet.len(), p.tcp_end);
+            return;
+        }
+        // the kernel's TCP: back into the TUN, rewritten; nothing else is carried
         if let Some(tcp) = &self.kernel {
             let mut rewritten = packet.to_vec();
             match (tcp.rewrite(&mut rewritten), &parsed) {
@@ -636,7 +702,10 @@ impl Shared {
                     dns::TYPE_A => dns::fake_a(&query, self.fake.as_ref().unwrap().lock().unwrap().of(&question.name)),
                     _ => dns::empty(&query),
                 },
-                Action::Proxy => exchange(self.remote_dns, &query, false).await,
+                Action::Proxy => match &self.proxy {
+                    Some(proxy) => proxy.resolve(&query).await,
+                    None => exchange(self.remote_dns, &query, false).await,
+                },
             }
         };
         let Some(answer) = answer else { return };
@@ -747,6 +816,11 @@ impl Running {
             }
             None => None,
         };
+        // a proxy's server, Argo's signed in to: no TUN until it answers
+        let proxy = match &plan.proxy {
+            Some(p) => Some(Carrier::start(p, plan.remote_dns, plan.direct_dns).await?),
+            None => None,
+        };
         let (log, _) = broadcast::channel(256);
         let keys = (StaticSecret::from(plan.private_key), PublicKey::from(peer.public_key), plan.preshared, plan.keepalive);
         let tunn = new_tunn(&keys)?;
@@ -779,13 +853,10 @@ impl Running {
             IpAddr::V4(v4) => Some(*v4),
             IpAddr::V6(_) => None,
         });
-        let (mut kernel, mut stack_in, mut stack, mut taken) = (None, None, None, None);
-        if let Some((relay, authority, front)) = mhr {
+        let (mut kernel, mut stack_in, mut stack, mut by_kernel, mut by_stack) = (None, None, None, None, None);
+        if mhr.is_some() || proxy.is_some() {
             match tun_v4.map(jiyu_net::tun::Tcp::bind) {
-                Some(Ok((tcp, accepted))) => {
-                    kernel = Some(tcp);
-                    taken = Some((accepted, relay, authority, front));
-                }
+                Some(Ok((tcp, accepted))) => (kernel, by_kernel) = (Some(tcp), Some(accepted)),
                 bound => {
                     if let Some(Err(e)) = bound {
                         eprintln!("{}: Jiyu TUN's listener: {e}; the engine's own stack takes the TCP", crate::SERVICE);
@@ -793,12 +864,19 @@ impl Running {
                     let (to_stack, from_tun) = tokio::sync::mpsc::unbounded_channel();
                     let (to_tun, from_stack) = tokio::sync::mpsc::unbounded_channel();
                     let (s, accepted) = jiyu_net::stack::Stack::inbound(plan.mtu, to_tun, from_tun);
-                    stack_in = Some(to_stack);
-                    stack = Some((s, from_stack, accepted, relay, authority, front));
+                    (stack_in, stack, by_stack) = (Some(to_stack), Some((s, from_stack)), Some(accepted));
                 }
             }
         }
-        let mhr_on = kernel.is_some() || stack_in.is_some();
+        // a proxy's UDP: its flows, and their replies on the way back
+        let (udp, flows) = match proxy {
+            Some(_) => {
+                let (to_tun, replies) = tokio::sync::mpsc::unbounded_channel();
+                let (udp, flows) = jiyu_net::tun::Udp::new(to_tun);
+                (Some(udp), Some((flows, replies)))
+            }
+            None => (None, None),
+        };
         let shared = Arc::new(Shared {
             tunn: Mutex::new(tunn),
             tun,
@@ -828,7 +906,9 @@ impl Running {
             stop: stop_rx.clone(),
             incoming,
             masque: masque.as_ref().map(|m| m.0.clone()),
-            fake: mhr_on.then(Mutex::default),
+            fake: mhr.as_ref().map(|_| Mutex::default()),
+            proxy: proxy.clone(),
+            udp,
             kernel,
             stack: stack_in,
         });
@@ -839,9 +919,10 @@ impl Running {
             None if peer.transport == Transport::Udp => "UDP".into(),
             None => "TCP".into(),
         };
-        if mhr_on {
+        if !shared.wireguard() && shared.masque.is_none() {
+            let what = proxy.as_ref().map_or_else(|| "MHR".to_string(), |p| p.name());
             let over = if shared.kernel.is_some() { "the kernel's TCP" } else { "the engine's own stack" };
-            shared.say(2, format!("Rust engine: MHR over {over}, MTU {}, {} rules", plan.mtu, shared.rules.len()));
+            shared.say(2, format!("Rust engine: {what}, {over}, MTU {}, {} rules", plan.mtu, shared.rules.len()));
         } else {
             shared.say(2, format!("Rust engine: WireGuard to {address} over {transport}, MTU {}, {} rules", plan.mtu, shared.rules.len()));
         }
@@ -898,15 +979,20 @@ impl Running {
                 }
             }));
         }
-        if let Some((accepted, relay, authority, front)) = taken {
-            shared.connected.store(true, Ordering::SeqCst);
+        if let Some((_, _, front)) = &mhr {
             shared.say(2, format!("MHR: the Google front {front} answered in {} ms", shared.began.elapsed().as_millis()));
-            tasks.push(tokio::spawn(serve_mhr(shared.clone(), stop_rx.clone(), accepted, relay, authority)));
         }
-        // MHR on the engine's own stack: its packets into the TUN; each connection it takes served by the relay
-        if let Some((stack, mut from_stack, accepted, relay, authority, front)) = stack {
+        if !shared.wireguard() {
             shared.connected.store(true, Ordering::SeqCst);
-            shared.say(2, format!("MHR: the Google front {front} answered in {} ms", shared.began.elapsed().as_millis()));
+        }
+        // what was taken of the apps' TCP, served by MHR's relay or carried by the proxy
+        match (by_kernel, by_stack) {
+            (Some(accepted), _) => tasks.push(spawn_taker(&shared, &stop_rx, accepted, &mhr, &proxy)),
+            (_, Some(accepted)) => tasks.push(spawn_taker(&shared, &stop_rx, accepted, &mhr, &proxy)),
+            _ => {}
+        }
+        // the engine's own stack: its packets into the TUN
+        if let Some((stack, mut from_stack)) = stack {
             let (out, mut stop) = (shared.clone(), stop_rx.clone());
             tasks.push(tokio::spawn(async move {
                 // the stack lives as long as this task
@@ -924,7 +1010,31 @@ impl Running {
                     }
                 }
             }));
-            tasks.push(tokio::spawn(serve_mhr(shared.clone(), stop_rx.clone(), accepted, relay, authority)));
+        }
+        if let (Some(proxy), Some((mut flows, mut replies))) = (proxy.clone(), flows) {
+            let (shared, mut stop) = (shared.clone(), stop_rx.clone());
+            let keeper = (proxy.clone(), shared.clone());
+            tasks.push(tokio::spawn(async move { keeper.0.keep(move |level, text| keeper.1.say(level, text)).await }));
+            tasks.push(tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = stop.changed() => return,
+                        Some(flow) = flows.recv() => {
+                            let (proxy, log) = (proxy.clone(), shared.clone());
+                            tokio::spawn(async move {
+                                let to = flow.dst;
+                                if let Err(e) = proxy.udp(flow).await {
+                                    log.say(1, format!("UDP {}: {e}", log.name_of(to)));
+                                }
+                            });
+                        }
+                        Some(reply) = replies.recv() => {
+                            shared.stats.incoming(&reply);
+                            let _ = shared.tun.write(&reply).await;
+                        }
+                    }
+                }
+            }));
         }
         // the server's messages
         {
@@ -967,7 +1077,7 @@ impl Running {
                         _ = stop.changed() => return,
                         _ = tick.tick() => {}
                     }
-                    let message = if shared.masque.is_some() || shared.fake.is_some() { None } else {
+                    let message = if !shared.wireguard() { None } else {
                         let mut tunn = shared.tunn.lock().unwrap();
                         let mut out = vec![0u8; 256];
                         match tunn.update_timers(&mut out) {
@@ -986,7 +1096,7 @@ impl Running {
             }));
         }
         // the first handshake now, not at the first packet
-        let first = if shared.masque.is_some() || shared.fake.is_some() { None } else {
+        let first = if !shared.wireguard() { None } else {
             let mut tunn = shared.tunn.lock().unwrap();
             let mut out = vec![0u8; 256];
             match tunn.format_handshake_initiation(&mut out, false) {
@@ -997,11 +1107,14 @@ impl Running {
         if let Some(message) = first {
             shared.send_wg(message).await;
         }
-        Ok(Running { stats, log, name: plan.name, stop, tasks, ended, ended_tx, runtime: Mutex::new(None) })
+        Ok(Running { stats, log, name: plan.name, stop, tasks, proxy, ended, ended_tx, runtime: Mutex::new(None) })
     }
 
     /// Stops the engine and undoes its routing.
     pub async fn stop(&self) {
+        if let Some(proxy) = &self.proxy {
+            proxy.goodbye().await;
+        }
         let _ = self.stop.send(true);
         for task in &self.tasks {
             task.abort();

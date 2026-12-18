@@ -15,6 +15,40 @@ pub enum Way<'a> {
     Mhr(&'a crate::mhr::Relay),
 }
 
+/// A fetch route of the core's settings, open: "" or direct, fragment, warp, warp_masque, mhr.
+pub enum Route {
+    Direct(crate::fragment::Tricks),
+    Warp(crate::stack::Stack),
+    Mhr(std::sync::Arc<crate::mhr::Relay>),
+}
+
+impl Route {
+    /// `warp` is the file with the process's WARP device.
+    pub async fn open(core: &serde_json::Value, mode: &str, warp: &std::path::Path) -> Result<Route, String> {
+        Ok(match mode {
+            "" | "direct" => Route::Direct(Default::default()),
+            "fragment" => Route::Direct(crate::fragment::Tricks::from_settings(core, true)?),
+            "warp" | "warp_masque" => {
+                let mut store = crate::warp_link::Store::open(warp.to_path_buf());
+                let opening = crate::warp_link::open(core, mode == "warp_masque", &mut store);
+                Route::Warp(tokio::time::timeout(Duration::from_secs(60), opening).await.map_err(|_| "WARP: no tunnel in 60 s".to_string())??)
+            }
+            "mhr" => Route::Mhr(crate::mhr::Relay::new(crate::mhr::Options::from_settings(core)?, crate::mhr::plain_dial())),
+            other => return Err(format!("the fetch route {other}")),
+        })
+    }
+
+    /// GETs `url` over the route, in Chrome's TLS (MHR's front scan is added to `timeout`).
+    pub async fn get(&self, url: &str, headers: &[(&str, String)], timeout: Duration) -> Result<Answer, String> {
+        let hello = crate::tls::hello("chrome");
+        match self {
+            Route::Direct(tricks) => get(&Way::Direct { hello, tricks }, url, headers, timeout).await,
+            Route::Warp(stack) => get(&Way::Over { stack, hello }, url, headers, timeout).await,
+            Route::Mhr(relay) => get(&Way::Mhr(relay), url, headers, timeout + Duration::from_secs(30)).await,
+        }
+    }
+}
+
 /// `url`'s parts: the URI, whether it is https, its host and port.
 fn parts(url: &str) -> Result<(http::Uri, bool, String, u16), String> {
     let uri: http::Uri = url.parse().map_err(|e| format!("{url}: {e}"))?;

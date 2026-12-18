@@ -1,9 +1,8 @@
 //! The built-in profiles, WARP, Psiphon and Argo: locked profiles the core builds from the settings
-//! (the current app's BuiltinProfile), and Argo's public servers, got and tested through the core
-//! (its argo_servers_notifier.dart).
+//! (the current app's BuiltinProfile), and Argo's public servers, got and tested here (jiyu_net::argo).
 
-use crate::core::Core;
 use crate::store::{self, Settings};
+use jiyu_net::argo::Remote;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -40,10 +39,7 @@ pub fn with_list(mut settings: Settings, tests: &Tests) -> Settings {
     settings
 }
 
-/// Argo's server list, as Argo signed it: the core takes this address for "from any of its mirrors"
-/// (hiddify-core argo.ConfigMirrors[0]) and checks the signature.
-pub const LIST_URL: &str = "https://raw.githubusercontent.com/legend-wizard/browse/refs/heads/main/data6.br";
-
+/// Argo's server list, as Argo signed it.
 pub fn list_file() -> PathBuf {
     store::data_dir().join("argo_server_list")
 }
@@ -168,29 +164,54 @@ pub fn got_text(got: SystemTime, now: SystemTime) -> String {
     }
 }
 
-/// Lists the public servers of the list file for the region; none when there is no file.
-pub async fn read_list(core: &Core, region: &str) -> Result<Option<(Vec<String>, SystemTime)>, String> {
+/// The public servers of the list file for the region; none when there is no file.
+pub fn read_list(region: &str) -> Result<Option<(Vec<String>, SystemTime)>, String> {
     let path = list_file();
-    let Ok(config) = std::fs::read_to_string(&path) else { return Ok(None) };
+    let Ok(text) = std::fs::read_to_string(&path) else { return Ok(None) };
     let got_at = std::fs::metadata(&path).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
-    let (results, error) = core.argo_servers(&config, region, vec![]).await?;
-    if !error.is_empty() {
-        return Err(error);
-    }
-    Ok(Some((results.into_iter().map(|r| r.0).collect(), got_at)))
+    let servers = Remote::parse(&text)?.servers(region);
+    Ok(Some((servers.into_iter().map(|s| s.server).collect(), got_at)))
 }
 
-/// Gets the list from Argo again, over the settings' fetch route, into the list file.
-pub async fn get_list(core: &Core, settings: &Settings) -> Result<(), String> {
-    // the fetch routes are those of the settings the core was given last
-    core.apply(settings).await?;
-    // a WARP tunnel needs up to 40 s to come up first
-    let (body, _) = core.fetch_bytes(LIST_URL, "", &settings.argo.fetch_route, 100_000).await?;
-    let text = String::from_utf8(body).map_err(|_| "Argo's server list is not text".to_string())?;
-    std::fs::create_dir_all(store::data_dir()).map_err(|e| e.to_string())?;
-    // written aside and renamed: a half-written list would fail its signature at every connect
-    let tmp = list_file().with_extension("tmp");
-    std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, list_file())).map_err(|e| e.to_string())
+/// Gets the list from Argo again, from any of its mirrors over the settings' fetch route, into the list
+/// file: never an older one than there is.
+pub async fn get_list(settings: &Settings) -> Result<(), String> {
+    let core = core_settings(settings)?;
+    let kept = std::fs::read_to_string(list_file()).ok().and_then(|t| Remote::parse(&t).ok()).map_or(0, |r| r.serial);
+    let route = settings.fetch_mode(&settings.argo.fetch_route);
+    jiyu_net::argo::fetch(&core, &route, &store::data_dir().join("warp.json"), kept, &list_file()).await.map(|_| ())
+}
+
+fn core_settings(settings: &Settings) -> Result<serde_json::Value, String> {
+    serde_json::from_str(&settings.core_json(false)).map_err(|e| e.to_string())
+}
+
+/// A test of the list's servers, each signed in to as a connect does it, then asked through a tunnel of
+/// its own.
+pub struct Tester {
+    options: jiyu_net::argo::Options,
+    reach: jiyu_net::argo::Reach,
+    remote: Remote,
+    url: String,
+}
+
+impl Tester {
+    pub fn new(settings: &Settings) -> Result<Tester, String> {
+        let mut settings = settings.clone();
+        // the public servers are tested whichever network connects
+        settings.argo.network = "public".into();
+        let core = core_settings(&settings)?;
+        let text = std::fs::read_to_string(list_file()).map_err(|e| format!("Argo's server list: {e}"))?;
+        Ok(Tester { options: jiyu_net::argo::Options::from_settings(&core)?, reach: jiyu_net::argo::Reach::past_tunnel(&core), remote: Remote::parse(&text)?, url: settings.url_test })
+    }
+
+    /// The server's delay in ms, -1 when it did not work, and why.
+    pub async fn test(&self, server: &str) -> (i32, String) {
+        match jiyu_net::argo::delay(&self.options, &self.reach, &self.remote, server, &self.url).await {
+            Ok(delay) => (i32::try_from(delay.as_millis()).unwrap_or(i32::MAX).max(1), String::new()),
+            Err(e) => (-1, e),
+        }
+    }
 }
 
 #[cfg(test)]

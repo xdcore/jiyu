@@ -120,6 +120,8 @@ impl Engine {
         self.stop_rust().await;
         let mut plan = match crate::wg::plan::plan(start) {
             Ok(plan) => plan,
+            // what Argo's settings lack is the user's to set, whichever engine
+            Err(why) if why.starts_with("Argo: ") => return Err(Status::unavailable(why)),
             Err(why) => {
                 eprintln!("{SERVICE}: the Go engine runs this connect: {why}");
                 return Ok(false);
@@ -127,6 +129,7 @@ impl Engine {
         };
         self.unload_locked().await;
         let (warp, mhr) = (plan.warp.is_some(), plan.mhr.is_some());
+        let argo = matches!(plan.proxy, Some(crate::wg::plan::Proxy::Argo(_)));
         let fallback = |e: String| {
             if warp {
                 eprintln!("{SERVICE}: WARP did not start: {e}");
@@ -135,6 +138,10 @@ impl Engine {
             if mhr {
                 eprintln!("{SERVICE}: MHR did not start: {e}");
                 return Err(Status::unavailable(if e.starts_with("MHR") { e } else { format!("MHR: {e}") }));
+            }
+            if argo {
+                eprintln!("{SERVICE}: Argo did not start: {e}");
+                return Err(Status::unavailable(if e.starts_with("Argo") { e } else { format!("Argo: {e}") }));
             }
             eprintln!("{SERVICE}: the Rust engine did not start ({e}): the Go engine runs this connect");
             Ok(false)

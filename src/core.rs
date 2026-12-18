@@ -20,8 +20,7 @@ use crate::store::Settings;
 use adminbgservice::AdminBgStartRequest;
 use adminbgservice::hiddify_admin_bg_client::HiddifyAdminBgClient;
 use hcore::core_client::CoreClient;
-use hcore::{ChangeHiddifySettingsRequest, FetchUrlRequest, ParseRequest, SetSystemProxyEnabledRequest};
-use std::collections::HashMap;
+use hcore::{ChangeHiddifySettingsRequest, ParseRequest, SetSystemProxyEnabledRequest};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -308,33 +307,6 @@ impl Core {
             return Ok(content.to_string());
         }
         self.parse(content).await
-    }
-
-    /// Downloads a URL in the core (Argo's list, which the core reads itself): the body as it came and
-    /// the headers, names in lower case, within timeout_ms. route is a fetch route: "" straight,
-    /// fragment, warp or mhr (the settings' options).
-    pub async fn fetch_bytes(&self, url: &str, user_agent: &str, route: &str, timeout_ms: i32) -> Result<(Vec<u8>, HashMap<String, String>), String> {
-        let request = FetchUrlRequest { url: url.into(), user_agent: user_agent.into(), timeout_ms, route: route.into() };
-        let (mut client, _busy) = self.client().await?;
-        let res = client.fetch_url(request).await.map_err(|e| e.message().to_string())?.into_inner();
-        if res.error != hcore::FetchUrlError::None as i32 {
-            return Err(if res.error_detail.is_empty() { "the download failed".into() } else { res.error_detail });
-        }
-        if !(200..300).contains(&res.status_code) {
-            return Err(format!("the server answered HTTP {}", res.status_code));
-        }
-        let headers = res.headers.into_iter().map(|h| (h.name.to_lowercase(), h.value)).collect();
-        Ok((res.body, headers))
-    }
-
-    /// Argo's public servers of the region in its signed list config, by name; with test, only those,
-    /// each with its delay in ms through a tunnel of its own (-1 when it did not work). The test runs
-    /// with the settings this core was given last. Also the error the core reports.
-    pub async fn argo_servers(&self, config: &str, region: &str, test: Vec<String>) -> Result<(Vec<(String, i32)>, String), String> {
-        let request = hcore::ArgoServersRequest { config: config.into(), region: region.into(), test };
-        let (mut client, _busy) = self.client().await?;
-        let res = client.argo_servers(request).await.map_err(|e| e.message().to_string())?.into_inner();
-        Ok((res.results.into_iter().map(|r| (r.id, r.latency_ms)).collect(), res.error))
     }
 
     /// One server of Psiphon's lists, by IP: its delay in ms through a Psiphon pinned to it, built in

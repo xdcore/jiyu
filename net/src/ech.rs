@@ -77,6 +77,46 @@ pub fn from_answer(msg: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
+/// The IPv4 addresses of `name`, asked of `server` over `socket` (made by the caller, as lookup's): not
+/// the system's resolver, which may be a tunnel's or a filter's.
+pub async fn addresses(name: &str, socket: tokio::net::UdpSocket, server: SocketAddr) -> Result<Vec<std::net::IpAddr>, String> {
+    let mut id = [0u8; 2];
+    let _ = getrandom::fill(&mut id);
+    let mut q = query(name, u16::from_be_bytes(id));
+    let at = q.len() - 3;
+    q[at] = 1; // an A query
+    let mut buf = vec![0u8; 4096];
+    for _ in 0..2 {
+        socket.send_to(&q, server).await.map_err(|e| format!("DNS {server}: {e}"))?;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
+        while let Ok(Ok((n, from))) = tokio::time::timeout_at(deadline, socket.recv_from(&mut buf)).await {
+            if from == server && n >= 12 && buf[..2] == id {
+                let found = a_records(&buf[..n]).unwrap_or_default();
+                return if found.is_empty() { Err("the DNS gives no address".into()) } else { Ok(found) };
+            }
+        }
+    }
+    Err(format!("no answer from DNS {server}"))
+}
+
+/// The A records of an answer.
+fn a_records(msg: &[u8]) -> Option<Vec<std::net::IpAddr>> {
+    let (mut at, mut found) = (12, Vec::new());
+    for _ in 0..u16_at(msg, 4)? {
+        at = skip_name(msg, at)? + 4;
+    }
+    for _ in 0..u16_at(msg, 6)? {
+        at = skip_name(msg, at)?;
+        let (kind, len) = (u16_at(msg, at)?, usize::from(u16_at(msg, at + 8)?));
+        let data = msg.get(at + 10..at + 10 + len)?;
+        if let (1, Ok(ip)) = (kind, <[u8; 4]>::try_from(data)) {
+            found.push(std::net::IpAddr::from(ip));
+        }
+        at += 10 + len;
+    }
+    Some(found)
+}
+
 /// `name`'s ECH config, asked of `server` over `socket` (made by the caller: marked past a tunnel).
 pub async fn lookup(name: &str, socket: tokio::net::UdpSocket, server: SocketAddr) -> Result<Vec<u8>, String> {
     let mut id = [0u8; 2];
@@ -109,6 +149,17 @@ mod tests {
         assert_eq!(parse(&format!("-----BEGIN ECH CONFIGS-----\n{}\n{}\n-----END ECH CONFIGS-----\n", &b64[..4], &b64[4..])), Some(list));
         assert_eq!(parse("AAAA"), None, "a length that is not the list's");
         assert_eq!(parse("not base64!"), None);
+    }
+
+    #[test]
+    fn a_records_past_a_cname() {
+        let mut m = query("a.test", 7);
+        m[2] = 0x81;
+        m[7] = 2;
+        m.extend([0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, 4, 1, b'b', 0xc0, 14]);
+        m.extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 7]);
+        assert_eq!(a_records(&m), Some(vec!["192.0.2.7".parse().unwrap()]));
+        assert_eq!(a_records(&m[..m.len() - 1]), None, "cut short");
     }
 
     #[test]
