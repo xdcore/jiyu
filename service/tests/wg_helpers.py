@@ -5,6 +5,8 @@
                                 with CERT and KEY in TLS (Proton's Stealth), the client's SNI logged
   sink ADDRESS PORT             an HTTP server that takes uploads and answers how many bytes came and
                                 their CRC-32
+  oneport ADDRESS WEB SINK      a client: two connections at once from the same port, to the web server and
+                                to the sink, each answered by its own
 """
 import socket
 import ssl
@@ -160,5 +162,26 @@ def sink(address, port):
         threading.Thread(target=take, args=(server.accept()[0],), daemon=True).start()
 
 
+def one_port(address, web_port, sink_port):
+    web, other = (socket.socket(socket.AF_INET, socket.SOCK_STREAM) for _ in range(2))
+    for s in (web, other):
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.settimeout(8)
+    ports = (int(web_port), int(sink_port))
+    web.bind(("0.0.0.0", 0))
+    other.bind(web.getsockname())
+    web.connect((address, ports[0]))
+    other.connect((address, ports[1]))
+    other.sendall(b"PUT /check HTTP/1.1\r\nContent-Length: 2\r\n\r\nhi")
+    web.sendall(b"GET /hello HTTP/1.0\r\n\r\n")
+    # not their ends: sing-box's gRPC server does not tell a site's close
+    for s, answer in (web, b"\r\n\r\nhello\n"), (other, b"\r\n\r\n2 %d" % zlib.crc32(b"hi")):
+        got = b""
+        while not got.endswith(answer):
+            part = s.recv(65536)
+            assert part, got
+            got += part
+
+
 if __name__ == "__main__":
-    {"dns": lambda a: dns(a[0], a[1:]), "relay": lambda a: relay(*a), "sink": lambda a: sink(*a)}[sys.argv[1]](sys.argv[2:])
+    {"dns": lambda a: dns(a[0], a[1:]), "relay": lambda a: relay(*a), "sink": lambda a: sink(*a), "oneport": lambda a: one_port(*a)}[sys.argv[1]](sys.argv[2:])

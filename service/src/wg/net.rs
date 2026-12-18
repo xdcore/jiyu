@@ -118,10 +118,11 @@ pub fn up(addresses: &[(IpAddr, u8)], mtu: u16, rules: &[Rule], netlink: &mut Ne
     }
     // wg-quick's: the tunnel's replies take its mark back (connection tracking), so reverse path
     // filtering checks them against the main table; nothing from outside reaches the TUN's addresses
+    // (over the loopback the sites' answers do, from connections `redirect` took)
     let mut spoof = String::new();
     for (ip, _) in addresses {
         let family = if ip.is_ipv4() { "ip" } else { "ip6" };
-        spoof += &format!("\t\tiifname != \"{TUN}\" {family} daddr {ip} fib saddr type != local drop\n");
+        spoof += &format!("\t\tiifname != {{ \"lo\", \"{TUN}\" }} {family} daddr {ip} fib saddr type != local drop\n");
     }
     nft(&format!(
         "table inet {NFT_TABLE}\ndelete table inet {NFT_TABLE}\ntable inet {NFT_TABLE} {{\n\tchain preraw {{\n\t\ttype filter hook prerouting priority raw; policy accept;\n{spoof}\t}}\n\tchain premangle {{\n\t\ttype filter hook prerouting priority mangle; policy accept;\n\t\tct mark {MARK:#x} meta mark set ct mark\n\t}}\n\tchain postmangle {{\n\t\ttype filter hook postrouting priority mangle; policy accept;\n\t\tmeta mark {MARK:#x} ct mark set meta mark\n\t}}\n}}\n"
@@ -133,6 +134,14 @@ pub fn up(addresses: &[(IpAddr, u8)], mtu: u16, rules: &[Rule], netlink: &mut Ne
         let _ = run("resolvectl", &["default-route", TUN, "true"]);
     }
     Ok(v6)
+}
+
+/// The IPv4 TCP of this host's own sockets that the routes send into the TUN, to `port` of the loopback
+/// instead; before any other table's NAT (sing-tun's priority). It goes with up's table.
+pub(super) fn redirect(port: u16) -> Result<(), String> {
+    nft(&format!(
+        "table inet {NFT_TABLE} {{\n\tchain apps {{\n\t\ttype nat hook output priority -148; policy accept;\n\t\toifname \"{TUN}\" meta nfproto ipv4 meta l4proto tcp redirect to :{port}\n\t}}\n}}\n"
+    ))
 }
 
 impl V6 {

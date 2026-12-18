@@ -8,6 +8,7 @@ mod nap;
 pub mod net;
 pub mod plan;
 pub mod proxy;
+mod redirect;
 pub mod rules;
 pub mod terminate;
 pub mod tun;

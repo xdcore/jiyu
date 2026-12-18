@@ -14,6 +14,7 @@ use super::plan::{Peer, Plan, Transport};
 use super::rules::{self, Action, Rule};
 use super::proxy::Carrier;
 use super::lanes::{self, Lanes};
+use super::redirect;
 use super::tun::{self, Tun, partial_checksum};
 use super::udp;
 use boringtun::noise::{Tunn, TunnResult};
@@ -68,7 +69,12 @@ pub struct Stats {
 }
 
 impl Stats {
-    fn outgoing(&self, flow: Flow, bytes: usize, ended: bool) {
+    /// A connection taken with no packet seen, anew should its addresses have been another's.
+    pub(super) fn began(&self, flow: Flow) {
+        self.flows.lock().unwrap().insert(flow, FlowStat { seen: Some(Instant::now()), ..Default::default() });
+    }
+
+    pub(super) fn outgoing(&self, flow: Flow, bytes: usize, ended: bool) {
         self.up.fetch_add(bytes as u64, Ordering::Relaxed);
         let mut flows = self.flows.lock().unwrap();
         let stat = flows.entry(flow).or_default();
@@ -83,14 +89,21 @@ impl Stats {
 
     /// A packet of `bytes`, at least its headers in `packet`.
     fn arrived(&self, packet: &[u8], bytes: u64) {
-        self.down.fetch_add(bytes, Ordering::Relaxed);
-        let Some(p) = packet::parse(packet) else { return };
+        let Some(p) = packet::parse(packet) else {
+            self.down.fetch_add(bytes, Ordering::Relaxed);
+            return;
+        };
         let f = p.flow;
-        let key = Flow { protocol: f.protocol, src: f.dst, src_port: f.dst_port, dst: f.src, dst_port: f.src_port };
-        if let Some(stat) = self.flows.lock().unwrap().get_mut(&key) {
+        self.received(Flow { protocol: f.protocol, src: f.dst, src_port: f.dst_port, dst: f.src, dst_port: f.src_port }, bytes, p.tcp_end);
+    }
+
+    /// Bytes that came for `flow`, its app the source.
+    pub(super) fn received(&self, flow: Flow, bytes: u64, ended: bool) {
+        self.down.fetch_add(bytes, Ordering::Relaxed);
+        if let Some(stat) = self.flows.lock().unwrap().get_mut(&flow) {
             stat.down += bytes;
             stat.seen = Some(Instant::now());
-            stat.ended |= p.tcp_end;
+            stat.ended |= ended;
         }
     }
 }
@@ -1202,6 +1215,13 @@ impl Running {
                 }
             }
         }
+        // this host's own apps' TCP past the TUN, which then has only what the host forwards; where it cannot
+        // be had, the TUN has it all
+        let redirected = if takes_tcp {
+            redirect::start(stats.clone()).map_err(|e| eprintln!("{}: the loopback: {e}; the TUN takes the TCP", crate::SERVICE)).ok()
+        } else {
+            None
+        };
         // a proxy's UDP: its flows, and their replies on the way back
         let (udp, flows) = match proxy {
             Some(_) => {
@@ -1260,7 +1280,11 @@ impl Running {
         };
         if !shared.wireguard() && shared.masque.is_none() {
             let what = proxy.as_ref().map_or_else(|| "MHR".to_string(), |p| p.name());
-            let over = if shared.kernel.is_some() { "the kernel's TCP" } else { "the engine's own stack" };
+            let over = match (&redirected, &shared.kernel) {
+                (Some(_), _) => "the kernel's TCP on the loopback",
+                (_, Some(_)) => "the kernel's TCP",
+                _ => "the engine's own stack",
+            };
             shared.say(2, format!("Rust engine: {what}, {over}, MTU {}, {} rules", plan.mtu, shared.rules.len()));
         } else {
             shared.say(2, format!("Rust engine: WireGuard to {address} over {transport}, MTU {}, {} rules", plan.mtu, shared.rules.len()));
@@ -1333,6 +1357,9 @@ impl Running {
             shared.connected.store(true, Ordering::SeqCst);
         }
         // what was taken of the apps' TCP, served by MHR's relay or carried by the proxy
+        if let Some((accept, accepted)) = redirected {
+            tasks.extend([accept, spawn_taker(&shared, &stop_rx, accepted, &mhr, &proxy)]);
+        }
         match (by_kernel, by_stack) {
             (Some(accepted), _) => tasks.push(spawn_taker(&shared, &stop_rx, accepted, &mhr, &proxy)),
             (_, Some(accepted)) => tasks.push(spawn_taker(&shared, &stop_rx, accepted, &mhr, &proxy)),

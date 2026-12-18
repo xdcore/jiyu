@@ -63,6 +63,19 @@ $S python3 -I -m http.server --bind 203.0.113.80 -d "$work/www" 8080 2>"$work/ht
 bg="$bg $!"
 $S python3 -I "$helpers" sink 203.0.113.80 8081 &
 bg="$bg $!"
+# a container of this host's: its packets are forwarded, not sent by a socket here
+unshare -n sleep 300 &
+guest=$!
+bg="$bg $guest"
+sleep 0.2
+ip link add g0 type veth peer name g1 netns "$guest"
+ip addr add 10.98.0.1/24 dev g0
+ip link set g0 up
+echo 1 >/proc/sys/net/ipv4/ip_forward
+G="nsenter -t $guest -n"
+$G ip addr add 10.98.0.2/24 dev g1
+$G ip link set g1 up
+$G ip route add default via 10.98.0.1
 uuid=b831381d-6324-4d53-ad4f-8cda48b30811
 user="\"users\":[{\"uuid\":\"$uuid\",\"alterId\":0}]"
 tls() { echo "\"tls\":{\"enabled\":true,\"alpn\":[\"$1\"],\"certificate_path\":\"$work/tls.crt\",\"key_path\":\"$work/tls.key\"}"; }
@@ -115,7 +128,9 @@ for way in ${WAYS:-tcp ws grpc}; do
   $probe start
   check "web through the proxy" '[ "$(curl -s -m 8 http://203.0.113.80:8080/hello)" = hello ]'
   if [ "$mode" = rust ]; then
-    check "on the Rust engine, the kernel's TCP" "grep 'Rust engine: VMess over' '$work/service.log' | tail -1 | grep -q \"the kernel's TCP\""
+    check "on the Rust engine, the kernel's TCP" "grep 'Rust engine: VMess over' '$work/service.log' | tail -1 | grep -q \"the kernel's TCP on the loopback\""
+    check "a container's, through the TUN, whole" "$G curl -s -m 30 http://203.0.113.80:8080/random | cmp - '$work/www/random'"
+    check "two connections from one port, to two sites" "python3 -I '$helpers' oneport 203.0.113.80 8080 8081"
     check "DNS through the proxy" '[ "$(dig +short +tries=1 +time=5 @172.19.0.53 site.test)" = 203.0.113.80 ]'
     check "twelve lookups at once" '[ "$(for i in 1 2 3 4 5 6 7 8 9 10 11 12; do dig +short +tries=1 +time=5 @172.19.0.53 site.test & done; wait)" = "$(yes 203.0.113.80 | head -12)" ]'
     check "an app's own UDP, its reply from the address asked" '[ "$(dig +short +tries=1 +time=5 @203.0.113.53 site.test)" = 203.0.113.80 ]'
@@ -134,6 +149,7 @@ for way in ${WAYS:-tcp ws grpc}; do
     kill $dl 2>/dev/null || true
     check "Traffic: the program, its pid and the name" "grep -q 'connection: curl pid $dl site.test proxy' '$work/streams.log'"
     whole "eighteen files of 100 MB down, six at once, and nine up, whole" 203.0.113.80 6 3
+    check "nothing of it through the TUN" "awk '/tun-jiyu:/ {b = \$2 + \$10} END {exit !(b && b < 10000000)}' /proc/net/dev"
     check "on more than one thread" "grep -q 'threads: 2' '$work/service.log'"
   fi
   numbers

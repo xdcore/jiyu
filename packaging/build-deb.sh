@@ -8,7 +8,8 @@ set -eu
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
 
-version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+# Cargo takes three numbers: its 0.9.7-1 is 0.9.7.1
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1 | tr - .)
 name="jiyu_${version}_amd64"
 root="target/deb/$name"
 
