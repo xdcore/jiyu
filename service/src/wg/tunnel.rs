@@ -124,9 +124,37 @@ struct Shared {
     incoming: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
     /// WARP over MASQUE: the TUN's packets go to its stream instead of WireGuard
     masque: Option<Arc<MasqueLink>>,
-    /// MHR: the TUN's packets go to the engine's own stack, its names get fake addresses
+    /// MHR: the TUN's TCP is the kernel's, rewritten to the engine's listener (Jiyu TUN), else
+    /// its packets go to the engine's own stack; its names get fake addresses
+    kernel: Option<jiyu_net::tun::Tcp>,
     stack: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
     fake: Option<Mutex<Fake>>,
+}
+
+/// MHR: each connection taken, served by the relay, by the name its address was looked up as.
+async fn serve_mhr<S>(
+    taker: Arc<Shared>,
+    mut stop: watch::Receiver<bool>,
+    mut accepted: tokio::sync::mpsc::UnboundedReceiver<(S, SocketAddr, SocketAddr)>,
+    relay: Arc<jiyu_net::mhr::Relay>,
+    authority: Arc<jiyu_net::mhr::Authority>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    loop {
+        let (stream, _, to) = tokio::select! {
+            _ = stop.changed() => return,
+            taken = accepted.recv() => match taken { Some(t) => t, None => return },
+        };
+        // the name its address was looked up as, for an app that sends none
+        let name = taker.stats.names.lock().unwrap().get(&to.ip()).cloned().unwrap_or_else(|| to.ip().to_string());
+        let (relay, authority, log) = (relay.clone(), authority.clone(), taker.clone());
+        tokio::spawn(async move {
+            if let Err(e) = jiyu_net::mhr::serve(relay, authority, stream, to.port(), name.clone()).await {
+                log.say(1, format!("MHR: {name}: {e}"));
+            }
+        });
+    }
 }
 
 /// The fake addresses MHR's names get (198.18.0.0/15, as sing-box's fake IP), one per name.
@@ -527,7 +555,8 @@ impl Shared {
 
     /// A packet from the TUN: a lookup to the engine's DNS answered here, anything else to the server.
     async fn outgoing(self: &Arc<Self>, packet: &[u8]) {
-        if let Some(p) = packet::parse(packet) {
+        let parsed = packet::parse(packet);
+        if let Some(p) = &parsed {
             if p.flow.protocol == packet::UDP && p.flow.dst == DNS_IP && p.flow.dst_port == 53 {
                 let (shared, query, flow) = (self.clone(), p.payload.to_vec(), p.flow);
                 tokio::spawn(async move { shared.lookup(query, flow).await });
@@ -537,6 +566,19 @@ impl Shared {
             if p.flow.dst.is_ipv6() && !self.v6.tunnel {
                 return;
             }
+        }
+        // the kernel's TCP: back into the TUN, rewritten; MHR carries nothing else
+        if let Some(tcp) = &self.kernel {
+            let mut rewritten = packet.to_vec();
+            match (tcp.rewrite(&mut rewritten), &parsed) {
+                (Some(jiyu_net::tun::Way::Back), _) => self.stats.incoming(&rewritten),
+                (Some(jiyu_net::tun::Way::Out), Some(p)) => self.stats.outgoing(p.flow, packet.len(), p.tcp_end),
+                _ => return,
+            }
+            let _ = self.tun.write(&rewritten).await;
+            return;
+        }
+        if let Some(p) = &parsed {
             self.stats.outgoing(p.flow, packet.len(), p.tcp_end);
         }
         if let Some(stack) = &self.stack {
@@ -724,16 +766,32 @@ impl Running {
         let (ended_tx, ended) = watch::channel(false);
         let stats = Arc::new(Stats::default());
         let (incoming, mut incoming_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-        // MHR: the stack the TUN's packets go to, and what it sends back and takes
-        let (stack_in, stack) = match mhr {
-            Some((relay, authority, front)) => {
-                let (to_stack, from_tun) = tokio::sync::mpsc::unbounded_channel();
-                let (to_tun, from_stack) = tokio::sync::mpsc::unbounded_channel();
-                let (stack, accepted) = jiyu_net::stack::Stack::inbound(plan.mtu, to_tun, from_tun);
-                (Some(to_stack), Some((stack, from_stack, accepted, relay, authority, front)))
+        // MHR: the kernel's TCP on a listener of the engine's, else the stack the TUN's packets go to,
+        // and what it sends back and takes
+        let tun_v4 = plan.addresses.iter().find_map(|(ip, _)| match ip {
+            IpAddr::V4(v4) => Some(*v4),
+            IpAddr::V6(_) => None,
+        });
+        let (mut kernel, mut stack_in, mut stack, mut taken) = (None, None, None, None);
+        if let Some((relay, authority, front)) = mhr {
+            match tun_v4.map(jiyu_net::tun::Tcp::bind) {
+                Some(Ok((tcp, accepted))) => {
+                    kernel = Some(tcp);
+                    taken = Some((accepted, relay, authority, front));
+                }
+                bound => {
+                    if let Some(Err(e)) = bound {
+                        eprintln!("{}: Jiyu TUN's listener: {e}; the engine's own stack takes the TCP", crate::SERVICE);
+                    }
+                    let (to_stack, from_tun) = tokio::sync::mpsc::unbounded_channel();
+                    let (to_tun, from_stack) = tokio::sync::mpsc::unbounded_channel();
+                    let (s, accepted) = jiyu_net::stack::Stack::inbound(plan.mtu, to_tun, from_tun);
+                    stack_in = Some(to_stack);
+                    stack = Some((s, from_stack, accepted, relay, authority, front));
+                }
             }
-            None => (None, None),
-        };
+        }
+        let mhr_on = kernel.is_some() || stack_in.is_some();
         let shared = Arc::new(Shared {
             tunn: Mutex::new(tunn),
             tun,
@@ -763,7 +821,8 @@ impl Running {
             stop: stop_rx.clone(),
             incoming,
             masque: masque.as_ref().map(|m| m.0.clone()),
-            fake: stack_in.as_ref().map(|_| Mutex::default()),
+            fake: mhr_on.then(Mutex::default),
+            kernel,
             stack: stack_in,
         });
         let transport = match peer.hello {
@@ -773,8 +832,9 @@ impl Running {
             None if peer.transport == Transport::Udp => "UDP".into(),
             None => "TCP".into(),
         };
-        if stack.is_some() {
-            shared.say(2, format!("Rust engine: MHR, MTU {}, {} rules", plan.mtu, shared.rules.len()));
+        if mhr_on {
+            let over = if shared.kernel.is_some() { "the kernel's TCP" } else { "the engine's own stack" };
+            shared.say(2, format!("Rust engine: MHR over {over}, MTU {}, {} rules", plan.mtu, shared.rules.len()));
         } else {
             shared.say(2, format!("Rust engine: WireGuard to {address} over {transport}, MTU {}, {} rules", plan.mtu, shared.rules.len()));
         }
@@ -831,8 +891,13 @@ impl Running {
                 }
             }));
         }
-        // MHR: the stack's packets into the TUN; each connection it takes served by the relay
-        if let Some((stack, mut from_stack, mut accepted, relay, authority, front)) = stack {
+        if let Some((accepted, relay, authority, front)) = taken {
+            shared.connected.store(true, Ordering::SeqCst);
+            shared.say(2, format!("MHR: the Google front {front} answered in {} ms", shared.began.elapsed().as_millis()));
+            tasks.push(tokio::spawn(serve_mhr(shared.clone(), stop_rx.clone(), accepted, relay, authority)));
+        }
+        // MHR on the engine's own stack: its packets into the TUN; each connection it takes served by the relay
+        if let Some((stack, mut from_stack, accepted, relay, authority, front)) = stack {
             shared.connected.store(true, Ordering::SeqCst);
             shared.say(2, format!("MHR: the Google front {front} answered in {} ms", shared.began.elapsed().as_millis()));
             let (out, mut stop) = (shared.clone(), stop_rx.clone());
@@ -852,23 +917,7 @@ impl Running {
                     }
                 }
             }));
-            let (taker, mut stop) = (shared.clone(), stop_rx.clone());
-            tasks.push(tokio::spawn(async move {
-                loop {
-                    let (stream, _, to) = tokio::select! {
-                        _ = stop.changed() => return,
-                        taken = accepted.recv() => match taken { Some(t) => t, None => return },
-                    };
-                    // the name its address was looked up as, for an app that sends none
-                    let name = taker.stats.names.lock().unwrap().get(&to.ip()).cloned().unwrap_or_else(|| to.ip().to_string());
-                    let (relay, authority, log) = (relay.clone(), authority.clone(), taker.clone());
-                    tokio::spawn(async move {
-                        if let Err(e) = jiyu_net::mhr::serve(relay, authority, stream, to.port(), name.clone()).await {
-                            log.say(1, format!("MHR: {name}: {e}"));
-                        }
-                    });
-                }
-            }));
+            tasks.push(tokio::spawn(serve_mhr(shared.clone(), stop_rx.clone(), accepted, relay, authority)));
         }
         // the server's messages
         {

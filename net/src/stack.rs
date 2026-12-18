@@ -1,7 +1,7 @@
 //! A user-space TCP/IP stack (smoltcp) on packets: on a tunnel that carries IP packets (WARP's WireGuard
 //! or MASQUE), for a process with no TUN of its own, TCP connections and DNS lookups through the tunnel
 //! (Jiyu's fetches over WARP); and inbound, on a TUN, every TCP connection its apps open, to any address,
-//! taken here (the engine's MHR, and the layer-4 proxies to come).
+//! taken here where Jiyu TUN (`tun.rs`, the kernel's TCP) has no listener.
 
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};

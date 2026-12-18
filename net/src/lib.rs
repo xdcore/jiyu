@@ -14,6 +14,7 @@ pub mod quic;
 pub mod srp;
 pub mod stack;
 pub mod tls;
+pub mod tun;
 pub mod tunsafe;
 pub mod warp;
 pub mod warp_link;

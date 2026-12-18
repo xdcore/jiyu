@@ -91,6 +91,15 @@ fn fold(mut sum: u32) -> u16 {
     !(sum as u16)
 }
 
+/// A checksum after `old` (16-bit words) became `new` in what it covers (RFC 1624).
+pub(crate) fn adjust(check: u16, old: &[u8], new: &[u8]) -> u16 {
+    let mut sum = u32::from(!check);
+    for c in old.chunks_exact(2) {
+        sum += u32::from(!u16::from_be_bytes([c[0], c[1]]));
+    }
+    fold(checksum(sum, new))
+}
+
 /// A UDP packet from src to dst with data, both of one family.
 pub fn udp(src: IpAddr, src_port: u16, dst: IpAddr, dst_port: u16, data: &[u8]) -> Option<Vec<u8>> {
     let udp_len = 8 + data.len();
