@@ -72,7 +72,8 @@ def configure(device, options):
     allowed = b""
     for network in given["allowed-ips"].split(","):
         ip, bits = network.split("/")
-        allowed += attr(NESTED, attr(1, struct.pack("=H", socket.AF_INET)) + attr(2, socket.inet_aton(ip)) + attr(3, bytes([int(bits)])))
+        family = socket.AF_INET6 if ":" in ip else socket.AF_INET
+        allowed += attr(NESTED, attr(1, struct.pack("=H", family)) + attr(2, socket.inet_pton(family, ip)) + attr(3, bytes([int(bits)])))
     peer = attr(1, base64.b64decode(given["peer"])) + attr(NESTED | 9, allowed)
     with open(given["private-key"]) as f:
         key = base64.b64decode(f.read())

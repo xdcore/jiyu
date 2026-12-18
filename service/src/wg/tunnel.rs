@@ -6,22 +6,27 @@
 use super::dns;
 use super::net::{self, DNS_IP, MARK, Netlink, RouteKind, TABLE, TUN};
 use jiyu_net::noise::Noise;
+use jiyu_net::offload::{self, Joiner, VIRTIO};
 use jiyu_net::packet::{self, Flow};
 use jiyu_net::tun::Way;
 use jiyu_net::tunsafe;
 use super::plan::{Peer, Plan, Transport};
 use super::rules::{self, Action, Rule};
 use super::proxy::Carrier;
+use super::lanes::{self, Lanes};
 use super::tun::{self, Tun, partial_checksum};
+use super::udp;
 use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::IoSlice;
 use std::net::{IpAddr, SocketAddr};
+use std::ops::Range;
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWriteExt, Interest};
 use tokio::sync::{broadcast, watch};
 
 /// The handshake rebind (the fork's h_handshake_rebind.go): after this many unanswered initiations
@@ -73,12 +78,17 @@ impl Stats {
     }
 
     fn incoming(&self, packet: &[u8]) {
-        self.down.fetch_add(packet.len() as u64, Ordering::Relaxed);
+        self.arrived(packet, packet.len() as u64);
+    }
+
+    /// A packet of `bytes`, at least its headers in `packet`.
+    fn arrived(&self, packet: &[u8], bytes: u64) {
+        self.down.fetch_add(bytes, Ordering::Relaxed);
         let Some(p) = packet::parse(packet) else { return };
         let f = p.flow;
         let key = Flow { protocol: f.protocol, src: f.dst, src_port: f.dst_port, dst: f.src, dst_port: f.src_port };
         if let Some(stat) = self.flows.lock().unwrap().get_mut(&key) {
-            stat.down += packet.len() as u64;
+            stat.down += bytes;
             stat.seen = Some(Instant::now());
             stat.ended |= p.tcp_end;
         }
@@ -92,15 +102,140 @@ enum Link {
     Stream(tokio::sync::Mutex<Option<(tunsafe::Writer, tunsafe::Send)>>),
 }
 
+/// What the TUN gave since the last send: the tunnel's messages (MASQUE: packets), one after another.
+#[derive(Default)]
+struct Departures {
+    data: Vec<u8>,
+    used: usize,
+    messages: Vec<Range<usize>>,
+    /// a handshake's message, which goes its own way
+    handshake: Option<Vec<u8>>,
+    /// where a big packet's are made
+    room: Vec<u8>,
+}
+
+/// Of an upload, not a download's ACKs: worth another thread, once there are many in a quarter of a second
+const BIG: usize = 32 << 10;
+const MUCH: u64 = 16 << 20;
+/// Enough of them for a send: more wait for the next
+const DEPARTURES: usize = 128 << 10;
+
+impl Departures {
+    /// The next message, made by `make` in a buffer of `size` bytes; it says how long it is.
+    fn put(&mut self, size: usize, make: impl FnOnce(&mut [u8]) -> usize) {
+        // only ever longer: what was used is written over, not cleared
+        if self.data.len() < self.used + size {
+            self.data.resize((self.used + size).next_power_of_two(), 0);
+        }
+        let length = make(&mut self.data[self.used..self.used + size]);
+        if length > 0 {
+            self.messages.push(self.used..self.used + length);
+            self.used += length;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.used = 0;
+        self.messages.clear();
+    }
+}
+
+/// Packets from the server on their way to the TUN, joined there.
+struct Arrivals {
+    data: Vec<u8>,
+    used: usize,
+    joiner: Joiner,
+}
+
+/// The packets joined at a time: they stay in the processor's cache
+const ARRIVALS: usize = 256 << 10;
+
+impl Arrivals {
+    fn new() -> Arrivals {
+        Arrivals { data: vec![0; ARRIVALS], used: 0, joiner: Joiner::default() }
+    }
+
+    fn fits(&self, size: usize) -> bool {
+        self.used + size <= self.data.len()
+    }
+
+    /// The packet now at the buffer's first free `length` bytes.
+    fn add(&mut self, length: usize) {
+        self.joiner.add(&self.data, self.used..self.used + length);
+        self.used += length;
+    }
+}
+
+/// The second half of an upload, its sends, done by another lane when there is one: the batches go there and
+/// come back to be filled again, in their order.
+struct Stage {
+    there: tokio::sync::mpsc::Sender<Departures>,
+    /// the second lane's end
+    work: Mutex<Option<tokio::sync::mpsc::Receiver<Departures>>>,
+    back: tokio::sync::mpsc::UnboundedSender<Departures>,
+    /// the first lane's: those back, and how many are away
+    empty: tokio::sync::Mutex<(tokio::sync::mpsc::UnboundedReceiver<Departures>, usize)>,
+}
+
+/// The batches away at most: the second lane has one to work on and one that waits
+const WAITING: usize = 2;
+
+impl Stage {
+    fn new() -> Stage {
+        let (there, work) = tokio::sync::mpsc::channel(WAITING);
+        let (back, empty) = tokio::sync::mpsc::unbounded_channel();
+        Stage { there, work: Mutex::new(Some(work)), back, empty: tokio::sync::Mutex::new((empty, 0)) }
+    }
+
+    /// Hands `batch` over, an empty one taking its place, when there is a second lane (`two`). None: it is
+    /// the caller's to send, all before it sent.
+    async fn hand(&self, batch: &mut Departures, two: bool) -> Option<()> {
+        let mut state = self.empty.lock().await;
+        let (empty, away) = &mut *state;
+        let mut spare = None;
+        while *away > if two { WAITING } else { 0 } {
+            spare = Some(empty.recv().await?);
+            *away -= 1;
+        }
+        if !two {
+            return None;
+        }
+        if spare.is_none()
+            && let Ok(back) = empty.try_recv()
+        {
+            (spare, *away) = (Some(back), *away - 1);
+        }
+        match self.there.send(std::mem::replace(batch, spare.unwrap_or_default())).await {
+            Ok(()) => *away += 1,
+            Err(e) => {
+                *batch = e.0;
+                return None;
+            }
+        }
+        Some(())
+    }
+}
+
 struct Shared {
     tunn: Mutex<Tunn>,
-    tun: Tun,
+    /// the TUN's queues, one a lane
+    tun: Vec<Arc<Tun>>,
+    /// the threads: more than the first only while they are needed
+    lanes: Arc<Lanes>,
+    /// what the first lane hands to the second, while there are two: an upload's batches to send
+    to_send: Stage,
+    /// the bytes of those big enough for it, since the last look
+    big: AtomicU64,
+    /// the lanes whose queues are read
+    pumped: Mutex<HashSet<usize>>,
     peer: SocketAddr,
     transport: Transport,
     server_name: String,
     hello: Option<&'static jiyu_net::tls::Hello>,
     tricks: jiyu_net::fragment::Tricks,
     link: tokio::sync::RwLock<Arc<Link>>,
+    /// the socket's sends of many messages as one work
+    gso: AtomicBool,
     // the link's generation: a reader of an older one stops
     generation: AtomicU64,
     noise: Option<Noise>,
@@ -130,7 +265,7 @@ struct Shared {
     masque: Option<Arc<MasqueLink>>,
     /// MHR: the TUN's TCP is the kernel's, rewritten to the engine's listener (Jiyu TUN) on a TUN apart,
     /// else its packets go to the engine's own stack; its names get fake addresses
-    kernel: Option<(jiyu_net::tun::Tcp, Tun)>,
+    kernel: Option<(jiyu_net::tun::Tcp, Vec<Arc<Tun>>)>,
     stack: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
     /// a layer-4 proxy: the TUN's TCP goes as MHR's, its UDP by flow
     proxy: Option<Arc<Carrier>>,
@@ -233,13 +368,14 @@ pub struct Running {
     /// true once the engine has stopped (by stop, or by an error of its own)
     pub ended: watch::Receiver<bool>,
     ended_tx: Arc<watch::Sender<bool>>,
-    // the tunnel's own threads, only while it runs: the service's one thread stays free, and the
-    // server's packets and the TUN's go side by side
+    // the tunnel's own threads, only while it runs: the service's one stays free
     runtime: Mutex<Option<tokio::runtime::Runtime>>,
+    lanes: Arc<Lanes>,
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
+        self.lanes.close();
         // a runtime dropped in an async context panics; this one lets its tasks go without waiting
         if let Some(runtime) = self.runtime.get_mut().unwrap().take() {
             runtime.shutdown_background();
@@ -388,16 +524,26 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     loop {
-        let (stream, _, to) = tokio::select! {
+        let (stream, from, to) = tokio::select! {
             _ = stop.changed() => return,
             taken = accepted.recv() => match taken { Some(t) => t, None => return },
         };
         let (proxy, log) = (proxy.clone(), taker.clone());
-        tokio::spawn(async move {
+        let lane = taker.kernel.as_ref().map(|(tcp, _)| tcp.lane(from, to)).unwrap_or_default();
+        taker.lanes.run(lane, async move {
             if let Err(e) = proxy.tcp(stream, to).await {
                 log.say(1, format!("{}: {e}", log.name_of(to)));
             }
         });
+    }
+}
+
+/// A packet as a TUN gave it, into `lane`'s queue of another, which then gets its connection's; into the
+/// first should that one be put aside just now.
+fn write_to(queues: &[Arc<Tun>], lane: usize, raw: &[u8]) {
+    let parts = [IoSlice::new(raw)];
+    if queues.get(lane).is_none_or(|queue| queue.write_parts(&parts).is_err()) && lane > 0 {
+        let _ = queues[0].write_parts(&parts);
     }
 }
 
@@ -450,26 +596,180 @@ impl Shared {
     }
 
     async fn send_raw(self: &Arc<Self>, packet: &[u8]) -> std::io::Result<()> {
+        self.send_many(packet, std::slice::from_ref(&(0..packet.len()))).await
+    }
+
+    /// Sends the messages, ranges of `data` one after another, in as few system calls as they allow.
+    async fn send_many(self: &Arc<Self>, data: &[u8], messages: &[Range<usize>]) -> std::io::Result<()> {
         let link = self.link.read().await.clone();
         match &*link {
-            Link::Udp(socket) => socket.send(packet).await.map(|_| ()),
+            Link::Udp(socket) => {
+                let mut left = messages;
+                while let Some(first) = left.first() {
+                    let count = if self.gso.load(Ordering::Relaxed) { udp::run(left.iter().map(Range::len)) } else { 1 };
+                    let part = &data[first.start..left[count - 1].end];
+                    match socket.async_io(Interest::WRITABLE, || udp::send(socket.as_raw_fd(), part, first.len())).await {
+                        // once more, one by one
+                        Err(e) if count > 1 && udp::no_gso(&e) => {
+                            self.gso.store(false, Ordering::Relaxed);
+                            continue;
+                        }
+                        sent => sent?,
+                    }
+                    left = &left[count..];
+                }
+                Ok(())
+            }
             Link::Stream(writer) => {
                 let mut writer = writer.lock().await;
                 if writer.is_none() {
                     *writer = Some((self.dial_tcp().await?, tunsafe::Send::default()));
                 }
-                if packet.len() > (1 << 14) - 1 {
-                    return Err(std::io::Error::other("a packet too long for TunSafe's frame"));
-                }
                 let (stream, framer) = writer.as_mut().unwrap();
-                let frame = framer.frame(packet);
-                let result = stream.write_all(&frame).await;
+                let mut frames = Vec::with_capacity(messages.iter().map(|m| m.len() + 2).sum());
+                for message in messages {
+                    if message.len() > (1 << 14) - 1 {
+                        return Err(std::io::Error::other("a packet too long for TunSafe's frame"));
+                    }
+                    framer.frame_into(&data[message.clone()], &mut frames);
+                }
+                let result = stream.write_all(&frames).await;
                 if result.is_err() {
                     *writer = None; // dialed again at the next packet
                 }
                 result
             }
         }
+    }
+
+    /// Sends what the TUN gave, or has the second lane send it while the first is full of an upload's
+    /// encryption. A download stays on one: in two halves its packets came in smaller batches, for more CPU
+    /// time and no more speed.
+    async fn dispatch(self: &Arc<Self>, batch: &mut Departures) {
+        if batch.messages.is_empty() && batch.handshake.is_none() {
+            return;
+        }
+        let big = self.wireguard() && batch.used >= BIG;
+        if big {
+            self.big.fetch_add(batch.used as u64, Ordering::Relaxed);
+        }
+        if self.to_send.hand(batch, big && self.lanes.active() > 1).await.is_none() {
+            self.depart(batch).await;
+        }
+    }
+
+    /// The threads looked at: another readied before the connections go there, one given up after they left.
+    fn balance(self: &Arc<Self>) {
+        let before = self.lanes.active();
+        let upload = self.big.swap(0, Ordering::Relaxed) >= MUCH;
+        let Some(now) = self.lanes.tick(upload, |lane| self.open_lane(lane)) else { return };
+        if let Some((_, listeners)) = self.kernel.as_ref().filter(|_| now < before) {
+            for queue in [&self.tun[now], &listeners[now]] {
+                let _ = queue.in_use(false);
+            }
+        }
+        self.say(1, format!("threads: {now}"));
+    }
+
+    /// A lane's work, beside the connections moved there.
+    fn open_lane(self: &Arc<Self>, lane: usize) {
+        let handle = self.lanes.handle(lane);
+        if let Some((_, listeners)) = &self.kernel {
+            for queue in [&self.tun[lane], &listeners[lane]] {
+                let _ = queue.in_use(true);
+            }
+            // those of a lane there was before still wait for their queues
+            if !self.pumped.lock().unwrap().insert(lane) {
+                return;
+            }
+            let (a, b) = (self.clone(), self.clone());
+            handle.spawn(async move { a.pump(lane).await });
+            handle.spawn(async move { b.replies(lane).await });
+        }
+        if let Some(mut work) = self.to_send.work.lock().unwrap().take() {
+            let shared = self.clone();
+            handle.spawn(async move {
+                while let Some(mut batch) = work.recv().await {
+                    shared.depart(&mut batch).await;
+                    let _ = shared.to_send.back.send(batch);
+                }
+            });
+        }
+    }
+
+    /// The packets of the TUN's queue of `lane`, until the engine stops; an error ends only the first's.
+    async fn pump(self: &Arc<Self>, lane: usize) -> Option<std::io::Error> {
+        let (mut buf, mut batch) = (vec![0u8; 65536 + VIRTIO], Departures::default());
+        let mut stop = self.stop.clone();
+        let tun = match self.tun[lane].reader(lane > 0) {
+            Ok(tun) => tun,
+            Err(e) => return Some(e),
+        };
+        loop {
+            let mut next = tokio::select! {
+                _ = stop.changed() => return None,
+                r = tun.read(&mut buf) => match r {
+                    Ok(n) => Some(n),
+                    Err(e) => return Some(e),
+                }
+            };
+            while let Some(n) = next {
+                if n >= VIRTIO {
+                    self.outgoing(&mut buf[..n], &mut batch);
+                }
+                next = if batch.used < DEPARTURES { tun.read_now(&mut buf) } else { None };
+            }
+            self.dispatch(&mut batch).await;
+        }
+    }
+
+    /// The replies of the listener's queue of `lane`, back to their apps.
+    async fn replies(self: &Arc<Self>, lane: usize) -> Option<std::io::Error> {
+        let (tcp, listeners) = self.kernel.as_ref()?;
+        let mut buf = vec![0u8; 65536 + VIRTIO];
+        let mut stop = self.stop.clone();
+        let tun = match listeners[lane].reader(lane > 0) {
+            Ok(tun) => tun,
+            Err(e) => return Some(e),
+        };
+        loop {
+            let n = tokio::select! {
+                _ = stop.changed() => return None,
+                r = tun.read(&mut buf) => match r {
+                    Ok(n) if n < VIRTIO => continue,
+                    Ok(n) => n,
+                    Err(e) => return Some(e),
+                }
+            };
+            let (header, packet) = buf[..n].split_at_mut(VIRTIO);
+            if let Some(lane) = tcp.rewrite(packet, partial_checksum(header), Way::Back) {
+                self.stats.incoming(packet);
+                write_to(&self.tun, lane, &buf[..n]);
+            }
+        }
+    }
+
+    /// Sends what the TUN gave.
+    async fn depart(self: &Arc<Self>, batch: &mut Departures) {
+        if let Some(message) = batch.handshake.take() {
+            self.send_wg(message).await;
+        }
+        if batch.messages.is_empty() {
+            return;
+        }
+        if let Some(masque) = &self.masque {
+            let mut send = masque.send.lock().await;
+            for packet in &batch.messages {
+                // a broken stream: dropped until the reader has dialed again
+                let Some(stream) = send.as_mut() else { break };
+                if stream.send(&batch.data[packet.clone()]).await.is_err() {
+                    *send = None;
+                }
+            }
+        } else if let Err(e) = self.send_many(&batch.data, &batch.messages).await {
+            self.say(1, format!("WireGuard: send: {e}"));
+        }
+        batch.clear();
     }
 
     /// The stream link's writer, with its reader: TCP, or a browser's TLS on it for Stealth.
@@ -546,54 +846,69 @@ impl Shared {
         tokio::spawn(async move {
             let link = self.link.read().await.clone();
             let Link::Udp(socket) = &*link else { return };
-            let mut buf = vec![0u8; 65536];
+            udp::ready(socket.as_raw_fd());
+            let (mut inbox, mut room) = (udp::Inbox::new(), Arrivals::new());
             let mut stop = self.stop.clone();
             loop {
                 tokio::select! {
                     _ = stop.changed() => return,
-                    r = socket.recv(&mut buf) => match r {
-                        Ok(n) => {
-                            if self.generation.load(Ordering::SeqCst) != generation {
-                                return;
-                            }
-                            if self.incoming.send(buf[..n].to_vec()).is_err() {
-                                return;
-                            }
-                        }
-                        Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
-                    }
+                    r = socket.readable() => if r.is_err() { return },
+                }
+                let mut read = false;
+                let r = socket.try_io(Interest::READABLE, || {
+                    let more = inbox.receive(socket.as_raw_fd())?;
+                    read = true;
+                    // all taken: to tokio as well, which then waits without asking the kernel again
+                    if more { Ok(()) } else { Err(std::io::ErrorKind::WouldBlock.into()) }
+                });
+                if self.generation.load(Ordering::SeqCst) != generation {
+                    return;
+                }
+                if read {
+                    self.receive(inbox.messages(), &mut room).await;
+                } else if r.is_err_and(|e| e.kind() != std::io::ErrorKind::WouldBlock) {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             }
         });
     }
 
-    /// A message from the server: decrypted into the TUN, and what WireGuard answers sent back. out
-    /// is the one task's buffer, kept from message to message.
-    async fn receive(self: &Arc<Self>, mut message: Vec<u8>, out: &mut [u8]) {
-        if message.is_empty() {
-            return;
-        }
-        if self.reserved.is_some() && message.len() >= 4 && (1..=4).contains(&message[0]) {
-            message[1..4].fill(0);
-        }
-        let response = message[0] == 2;
-        let (mut to_network, mut to_tun) = (Vec::new(), Vec::new());
-        {
-            let mut tunn = self.tunn.lock().unwrap();
-            let mut input: &[u8] = &message;
-            loop {
-                match tunn.decapsulate(None, input, out) {
-                    TunnResult::WriteToNetwork(b) => {
-                        to_network.push(b.to_vec());
-                        input = &[]; // the queued packets, until Done
+    /// Messages from the server: decrypted into the TUN, and what WireGuard answers sent back.
+    async fn receive<'a>(self: &Arc<Self>, messages: impl Iterator<Item = &'a mut [u8]>, room: &mut Arrivals) {
+        let (mut to_network, mut response) = (Vec::new(), false);
+        let mut messages = messages.peekable();
+        while messages.peek().is_some() {
+            {
+                let mut tunn = self.tunn.lock().unwrap();
+                // a handshake's answer is made there too
+                while let Some(message) = messages.next_if(|m| room.fits(m.len() + 256)) {
+                    if message.is_empty() {
+                        continue;
                     }
-                    TunnResult::WriteToTunnelV4(b, _) | TunnResult::WriteToTunnelV6(b, _) => {
-                        to_tun.push(b.to_vec());
-                        break;
+                    if self.reserved.is_some() && message.len() >= 4 && (1..=4).contains(&message[0]) {
+                        message[1..4].fill(0);
                     }
-                    TunnResult::Err(_) | TunnResult::Done => break,
+                    response |= message[0] == 2;
+                    let mut input: &[u8] = message;
+                    loop {
+                        let used = room.used;
+                        match tunn.decapsulate(None, input, &mut room.data[used..]) {
+                            TunnResult::WriteToNetwork(b) => {
+                                to_network.push(b.to_vec());
+                                input = &[]; // the queued packets, until Done
+                            }
+                            // the packet is at the buffer's start
+                            TunnResult::WriteToTunnelV4(b, _) | TunnResult::WriteToTunnelV6(b, _) => {
+                                let length = b.len();
+                                room.add(length);
+                                break;
+                            }
+                            TunnResult::Err(_) | TunnResult::Done => break,
+                        }
+                    }
                 }
             }
+            self.arrive(room);
         }
         if response {
             self.unanswered.store(0, Ordering::SeqCst);
@@ -604,15 +919,25 @@ impl Shared {
         for message in to_network {
             self.send_wg(message).await;
         }
-        for packet in to_tun {
-            self.stats.incoming(&packet);
-            let _ = self.tun.write(&packet).await;
-        }
     }
 
-    /// A packet from the TUN: a lookup to the engine's DNS answered here, anything else to the server.
-    async fn outgoing(self: &Arc<Self>, raw: &mut [u8]) {
-        let (header, packet) = raw.split_at_mut(self.tun.header);
+    /// Packets from the server into the TUN, those of a connection that follow each other as one.
+    fn arrive(&self, room: &mut Arrivals) {
+        room.joiner.finish(&mut room.data);
+        for joined in &room.joiner.joined {
+            let mut parts = vec![IoSlice::new(&joined.virtio)];
+            parts.extend(room.joiner.pieces(joined).map(|r| IoSlice::new(&room.data[r])));
+            self.stats.arrived(&parts[1], joined.length as u64);
+            let _ = self.tun[0].write_parts(&parts);
+        }
+        room.joiner.clear();
+        room.used = 0;
+    }
+
+    /// A packet from the TUN: a lookup to the engine's DNS answered here, anything else to the server, with
+    /// the batch it is put in.
+    fn outgoing(self: &Arc<Self>, raw: &mut [u8], batch: &mut Departures) {
+        let (header, packet) = raw.split_at_mut(VIRTIO);
         let packet = &mut *packet;
         let parsed = packet::parse(packet);
         if let Some(p) = &parsed {
@@ -639,47 +964,57 @@ impl Shared {
         if let Some((tcp, listeners)) = &self.kernel {
             let seen = parsed.map(|p| (p.flow, p.tcp_end));
             match (tcp.rewrite(packet, partial_checksum(header), Way::Out), seen) {
-                (Some(()), Some((flow, end))) => self.stats.outgoing(flow, packet.len(), end),
+                (Some(lane), Some((flow, end))) => {
+                    self.stats.outgoing(flow, packet.len(), end);
+                    write_to(listeners, lane, raw);
+                }
                 // UDP refused at once, so QUIC falls back to TCP without waiting
                 (None, Some((flow, _))) if flow.protocol == packet::UDP => {
                     if let Some(refused) = packet::port_unreachable(packet) {
-                        let _ = self.tun.write(&refused).await;
+                        let _ = self.tun[0].write(&refused);
                     }
-                    return;
                 }
-                _ => return,
+                _ => {}
             }
-            let _ = listeners.write_back(raw).await;
             return;
         }
         if let Some(p) = &parsed {
             self.stats.outgoing(p.flow, packet.len(), p.tcp_end);
         }
+        let mut room = std::mem::take(&mut batch.room);
         if let Some(stack) = &self.stack {
-            let _ = stack.send(packet.to_vec());
-            return;
-        }
-        if let Some(masque) = &self.masque {
-            let mut send = masque.send.lock().await;
-            // a broken stream: dropped until the reader has dialed again
-            if let Some(stream) = send.as_mut()
-                && stream.send(packet).await.is_err()
-            {
-                *send = None;
-            }
-            return;
-        }
-        let message = {
+            offload::split(header, packet, &mut room, |packet| {
+                let _ = stack.send(packet.to_vec());
+            });
+        } else if self.masque.is_some() {
+            offload::split(header, packet, &mut room, |packet| {
+                batch.put(packet.len(), |out| {
+                    out.copy_from_slice(packet);
+                    packet.len()
+                });
+            });
+        } else {
             let mut tunn = self.tunn.lock().unwrap();
-            let mut out = vec![0u8; packet.len() + 256];
-            match tunn.encapsulate(packet, &mut out) {
-                TunnResult::WriteToNetwork(b) => Some(b.to_vec()),
-                _ => None,
-            }
-        };
-        if let Some(message) = message {
-            self.send_wg(message).await;
+            let mut handshake = None;
+            offload::split(header, packet, &mut room, |packet| {
+                batch.put(packet.len() + 256, |out| match tunn.encapsulate(packet, out) {
+                    TunnResult::WriteToNetwork(message) if message[0] == 4 => {
+                        if let Some(r) = self.reserved {
+                            message[1..4].copy_from_slice(&r);
+                        }
+                        message.len()
+                    }
+                    // no session yet: the packet waits in the tunnel for one
+                    TunnResult::WriteToNetwork(message) => {
+                        handshake = Some(message.to_vec());
+                        0
+                    }
+                    _ => 0,
+                });
+            });
+            batch.handshake = handshake.or(batch.handshake.take());
         }
+        batch.room = room;
     }
 
     /// A lookup: refused when a rule blocks the name, asked of the direct DNS when one sends it
@@ -743,21 +1078,21 @@ impl Shared {
             crate::killswitch::allow_direct(&direct);
         }
         if let Some(reply) = packet::udp(flow.dst, flow.dst_port, flow.src, flow.src_port, &answer) {
-            let _ = self.tun.write(&reply).await;
+            let _ = self.tun[0].write(&reply);
         }
     }
 }
 
 impl Running {
     pub async fn start(plan: Plan) -> Result<Running, String> {
-        // where connections end here (a proxy's, MHR's) they and the TUN's packets take turns on one thread:
-        // what comes meanwhile goes on in fewer, bigger packets, for less CPU time than two threads that
-        // wake each other for each. WireGuard's packets stay one by one: two threads, a quarter faster
-        // at their limit, cost the same on a line of 200 Mbit/s
-        let workers = if plan.proxy.is_some() || plan.mhr.is_some() { 1 } else { 2 };
-        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(workers).thread_name("jiyu-wg").enable_all().build().map_err(|e| format!("the engine's threads: {e}"))?;
+        // one thread, where what comes while it works goes on in fewer, bigger batches, for less CPU time than
+        // two that wake each other for each; another only once it is full (lanes). MASQUE's HTTP/2 and QUIC
+        // have tasks of their own beside the TUN's: two
+        // shortcut: MASQUE does not nap nor grow; measure it and make it one lane if its CPU time matters
+        let masque = plan.masque.is_some();
+        let (runtime, clock) = lanes::runtime(if masque { 2 } else { 1 }, !masque).map_err(|e| format!("the engine's threads: {e}"))?;
         let mut threads = Threads(Some(runtime));
-        let started = threads.0.as_ref().map(|r| r.spawn(Self::start_on(plan))).expect("the runtime").await;
+        let started = threads.0.as_ref().map(|r| r.spawn(Self::start_on(plan, clock))).expect("the runtime").await;
         match started {
             Ok(Ok(running)) => {
                 *running.runtime.lock().unwrap() = threads.0.take();
@@ -769,7 +1104,7 @@ impl Running {
     }
 
     /// The start, on the engine's own runtime: its sockets, TUN and tasks are that runtime's.
-    async fn start_on(plan: Plan) -> Result<Running, String> {
+    async fn start_on(plan: Plan, clock: lanes::Clock) -> Result<Running, String> {
         if !net::resolved_runs() {
             return Err("systemd-resolved is not running".into());
         }
@@ -815,7 +1150,12 @@ impl Running {
         // a TUN left by an engine that died
         net::down();
         let takes_tcp = mhr.is_some() || proxy.is_some();
-        let tun = Tun::open(TUN, takes_tcp).map_err(|e| format!("TUN: {e}"))?;
+        // a proxy's connections on up to three threads (a fourth was 8% more speed for 17% more CPU time);
+        // WireGuard's one tunnel in two halves; MHR's scripts answer far below what one thread does
+        let wireguard = !takes_tcp && plan.masque.is_none();
+        let lanes = Lanes::new(clock, if proxy.is_some() { 3 } else if wireguard { 2 } else { 1 });
+        let queues = if takes_tcp { lanes.most() } else { 1 };
+        let tun = Tun::open(TUN, queues).map_err(|e| format!("TUN: {e}"))?;
         let mut netlink = Netlink::open()?;
         let v6 = match net::up(&plan.addresses, plan.mtu, &plan.rules, &mut netlink) {
             Ok(v6) => v6,
@@ -845,17 +1185,12 @@ impl Running {
         let (mut kernel, mut stack_in, mut stack, mut by_kernel, mut by_stack) = (None, None, None, None, None);
         if takes_tcp {
             let apart = tun_v4.map(|ip| {
-                let (listeners, listener) = tun::apart(ip, plan.mtu)?;
+                let (listeners, listener) = tun::apart(ip, plan.mtu, queues)?;
                 let (tcp, accepted) = jiyu_net::tun::Tcp::new(listener).map_err(|e| e.to_string())?;
                 Ok::<_, String>(((tcp, listeners), accepted))
             });
             match apart {
-                Some(Ok((tcp, accepted))) => {
-                    if let Err(e) = tun.offload() {
-                        eprintln!("{}: the TUN's offloads: {e}", crate::SERVICE);
-                    }
-                    (kernel, by_kernel) = (Some(tcp), Some(accepted));
-                }
+                Some(Ok((tcp, accepted))) => (kernel, by_kernel) = (Some(tcp), Some(accepted)),
                 failed => {
                     if let Some(Err(e)) = failed {
                         eprintln!("{}: Jiyu TUN: {e}; the engine's own stack takes the TCP", crate::SERVICE);
@@ -879,12 +1214,17 @@ impl Running {
         let shared = Arc::new(Shared {
             tunn: Mutex::new(tunn),
             tun,
+            lanes: lanes.clone(),
+            to_send: Stage::new(),
+            big: AtomicU64::new(0),
+            pumped: Mutex::default(),
             peer: address,
             transport: peer.transport,
             server_name: peer.server_name.clone(),
             hello: peer.hello,
             tricks: peer.tricks.clone(),
             link: tokio::sync::RwLock::new(Arc::new(link)),
+            gso: AtomicBool::new(true),
             generation: AtomicU64::new(0),
             noise: plan.noise.clone(),
             reserved: plan.reserved,
@@ -937,15 +1277,23 @@ impl Running {
             shared.say(2, format!("MASQUE: connected over {over} in {} ms", shared.began.elapsed().as_millis()));
             tasks.push(tokio::spawn(async move {
                 let delay = link.plan.options.reconnect_delay;
+                let mut room = Arrivals::new();
                 loop {
                     loop {
                         tokio::select! {
                             _ = stop.changed() => return,
                             packets = receive.receive() => match packets {
-                                Some(packets) => for packet in packets {
-                                    shared.stats.incoming(&packet);
-                                    let _ = shared.tun.write(&packet).await;
-                                },
+                                Some(packets) => {
+                                    for packet in packets.iter().filter(|p| p.len() <= ARRIVALS) {
+                                        if !room.fits(packet.len()) {
+                                            shared.arrive(&mut room);
+                                        }
+                                        let used = room.used;
+                                        room.data[used..used + packet.len()].copy_from_slice(packet);
+                                        room.add(packet.len());
+                                    }
+                                    shared.arrive(&mut room);
+                                }
                                 None => break,
                             }
                         }
@@ -992,24 +1340,10 @@ impl Running {
         }
         // the listener's replies, back to their apps
         if shared.kernel.is_some() {
-            let (shared, mut stop) = (shared.clone(), stop_rx.clone());
+            let shared = shared.clone();
             tasks.push(tokio::spawn(async move {
-                let Some((tcp, listeners)) = &shared.kernel else { return };
-                let mut buf = vec![0u8; 65536 + listeners.header];
-                loop {
-                    let n = tokio::select! {
-                        _ = stop.changed() => return,
-                        r = listeners.read(&mut buf) => match r {
-                            Ok(n) if n < listeners.header => continue,
-                            Ok(n) => n,
-                            Err(e) => return shared.say(4, format!("Jiyu TUN: {e}")),
-                        }
-                    };
-                    let (header, packet) = buf[..n].split_at_mut(listeners.header);
-                    if tcp.rewrite(packet, partial_checksum(header), Way::Back).is_some() {
-                        shared.stats.incoming(packet);
-                        let _ = shared.tun.write_back(&buf[..n]).await;
-                    }
+                if let Some(e) = shared.replies(0).await {
+                    shared.say(4, format!("Jiyu TUN: {e}"));
                 }
             }));
         }
@@ -1025,7 +1359,7 @@ impl Running {
                         packet = from_stack.recv() => match packet {
                             Some(packet) => {
                                 out.stats.incoming(&packet);
-                                let _ = out.tun.write(&packet).await;
+                                let _ = out.tun[0].write(&packet);
                             }
                             None => return,
                         }
@@ -1043,7 +1377,7 @@ impl Running {
                         _ = stop.changed() => return,
                         Some(flow) = flows.recv() => {
                             let (proxy, log) = (proxy.clone(), shared.clone());
-                            tokio::spawn(async move {
+                            shared.lanes.run(Arc::default(), async move {
                                 let to = flow.dst;
                                 if let Err(e) = proxy.udp(flow).await {
                                     log.say(1, format!("UDP {}: {e}", log.name_of(to)));
@@ -1052,7 +1386,7 @@ impl Running {
                         }
                         Some(reply) = replies.recv() => {
                             shared.stats.incoming(&reply);
-                            let _ = shared.tun.write(&reply).await;
+                            let _ = shared.tun[0].write(&reply);
                         }
                     }
                 }
@@ -1062,30 +1396,23 @@ impl Running {
         {
             let shared = shared.clone();
             tasks.push(tokio::spawn(async move {
-                let mut out = vec![0u8; 65536 + 64];
-                while let Some(message) = incoming_rx.recv().await {
-                    shared.receive(message, &mut out).await;
+                // none on UDP, whose reader takes its messages itself: no room for them then
+                let Some(first) = incoming_rx.recv().await else { return };
+                let (mut messages, mut room) = (vec![first], Arrivals::new());
+                while !messages.is_empty() {
+                    shared.receive(messages.iter_mut().map(Vec::as_mut_slice), &mut room).await;
+                    messages.clear();
+                    incoming_rx.recv_many(&mut messages, 64).await;
                 }
             }));
         }
         // the TUN's packets
         {
-            let (shared, mut stop, ended_tx) = (shared.clone(), stop_rx.clone(), ended_tx.clone());
+            let (shared, ended_tx) = (shared.clone(), ended_tx.clone());
             tasks.push(tokio::spawn(async move {
-                let mut buf = vec![0u8; 65536 + shared.tun.header];
-                loop {
-                    tokio::select! {
-                        _ = stop.changed() => return,
-                        r = shared.tun.read(&mut buf) => match r {
-                            Ok(n) if n < shared.tun.header => {}
-                            Ok(n) => shared.outgoing(&mut buf[..n]).await,
-                            Err(e) => {
-                                shared.say(4, format!("TUN: {e}"));
-                                let _ = ended_tx.send(true);
-                                return;
-                            }
-                        }
-                    }
+                if let Some(e) = shared.pump(0).await {
+                    shared.say(4, format!("TUN: {e}"));
+                    let _ = ended_tx.send(true);
                 }
             }));
         }
@@ -1111,6 +1438,7 @@ impl Running {
                     if let Some(message) = message {
                         shared.send_wg(message).await;
                     }
+                    shared.balance();
                     n += 1;
                     if n % 8 == 0 {
                         expire_flows(&shared.stats);
@@ -1130,7 +1458,7 @@ impl Running {
         if let Some(message) = first {
             shared.send_wg(message).await;
         }
-        Ok(Running { stats, log, name: plan.name, stop, tasks, proxy, ended, ended_tx, runtime: Mutex::new(None) })
+        Ok(Running { stats, log, name: plan.name, stop, tasks, proxy, ended, ended_tx, runtime: Mutex::new(None), lanes })
     }
 
     /// Stops the engine and undoes its routing.
@@ -1159,4 +1487,37 @@ fn expire_flows(stats: &Stats) {
         idle < limit
     });
     stats.blocked.lock().unwrap().retain(|(_, t)| now - *t < Duration::from_secs(30));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Batches sent by two lanes, then one, then two again: never one before another.
+    #[tokio::test]
+    async fn sends_keep_their_order() {
+        let stage = Arc::new(Stage::new());
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let mut work = stage.work.lock().unwrap().take().unwrap();
+        let (second, log) = (stage.clone(), sent.clone());
+        tokio::spawn(async move {
+            while let Some(mut batch) = work.recv().await {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                log.lock().unwrap().push(batch.used);
+                batch.clear();
+                let _ = second.back.send(batch);
+            }
+        });
+        let mut batch = Departures::default();
+        for i in 1..=60 {
+            batch.used = i;
+            if stage.hand(&mut batch, i % 7 < 5).await.is_none() {
+                sent.lock().unwrap().push(batch.used);
+                batch.clear();
+            }
+            assert_eq!(batch.used, 0, "an empty one in its place");
+        }
+        stage.hand(&mut batch, false).await;
+        assert_eq!(*sent.lock().unwrap(), (1..=60).collect::<Vec<_>>());
+    }
 }

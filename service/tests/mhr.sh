@@ -7,6 +7,7 @@ set -eu
 if [ "${MHR_TEST_INNER:-}" != 1 ]; then
   cd "$(dirname "$0")/../.."
   export PATH="$HOME/.cargo/bin:$PATH"
+  . service/tests/cores.sh
   cargo build -q -p jiyu-service --bins --example probe
   cargo build -q --release -p jiyu-net --example mhr_front
   export root="$PWD" work="$(mktemp -d)"

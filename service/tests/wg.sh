@@ -11,6 +11,7 @@ set -eu
 if [ "${WG_TEST_INNER:-}" != 1 ]; then
   cd "$(dirname "$0")/../.."
   export PATH="$HOME/.cargo/bin:$PATH"
+  . service/tests/cores.sh
   cargo build -q -p jiyu-service --bins --example probe
   cargo build -q -p jiyu-net --example masque_edge
   command -v wg >/dev/null || WG="${WG:-python3 -I $PWD/service/tests/wg_tool.py}"
@@ -52,10 +53,12 @@ $S ip link set v1 up
 $S ip addr add 203.0.113.80/32 dev lo
 $S ip addr add 203.0.113.53/32 dev lo
 $S ip link add wg0 type wireguard
-$S $WG set wg0 private-key "$work/server.key" listen-port 51820 peer "$($WG pubkey <"$work/client.key")" allowed-ips 10.8.0.2/32,10.2.0.2/32
+$S $WG set wg0 private-key "$work/server.key" listen-port 51820 peer "$($WG pubkey <"$work/client.key")" allowed-ips 10.8.0.2/32,10.2.0.2/32,2a07:b944::2:2/128
 $S ip addr add 10.8.0.1/24 dev wg0
 $S ip link set wg0 up
 $S ip route add 10.2.0.2/32 dev wg0
+$S ip -6 addr add 2001:db8:80::80/128 dev lo
+$S ip -6 route add 2a07:b944::2:2/128 dev wg0
 # packets to WireGuard's port that are no WireGuard message: the noise
 $S nft -f - <<'EOF'
 table inet t {
@@ -75,10 +78,12 @@ bg="$bg $!"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=relay -days 1 -keyout "$work/tls.key" -out "$work/tls.crt" 2>/dev/null
 $S python3 -I "$helpers" relay 10.99.0.1 8443 51820 "$work/tls.crt" "$work/tls.key" 2>"$work/tls-relay.log" &
 bg="$bg $!"
-$S python3 -I "$helpers" sink 203.0.113.80 8081 &
-bg="$bg $!"
-$S python3 -I -m http.server --bind 203.0.113.80 -d "$work/www" 8080 2>"$work/http.log" >/dev/null &
-bg="$bg $!"
+for site in 203.0.113.80 2001:db8:80::80; do
+  $S python3 -I "$helpers" sink $site 8081 &
+  bg="$bg $!"
+  $S python3 -I -m http.server --bind $site -d "$work/www" 8080 2>>"$work/http.log" >/dev/null &
+  bg="$bg $!"
+done
 
 # the service
 export JIYU_SERVICE_DATA="$work/data" HIDDIFY_ADMIN_BG_DATA="$work/data" JIYU_SERVICE_RUN="$work/run"
@@ -140,6 +145,7 @@ if [ "$mode" = rust ]; then
   check "Traffic: a blocked lookup" "grep -q 'blocked.test block' '$work/streams.log'"
   check "totals" "grep -q 'total up [1-9]' '$work/streams.log'"
 fi
+[ "$mode" = rust ] && whole "files of 100 MB, three at once, down and up, whole" 203.0.113.80 3 3
 numbers
 echo "service rss connected kB: $(rss)"
 $probe stop
@@ -158,6 +164,7 @@ if [ "$mode" = rust ] && [ -z "${ONLY:-}" ]; then
   check "the server saw Proton's address" "grep -q '^10.2.0.2' '$work/http.log'"
   check "upload as type 2 (no data header)" "grep -q 'type 2' '$work/relay.log'"
   check "IPv6 into the TUN: Proton's tunnel has it" 'ip -6 route get 2001:db8::1 | grep -q "dev tun-jiyu"'
+  whole "files of 100 MB over IPv6, down and up, whole" "[2001:db8:80::80]" 1 1
   echo "download MB/s over TCP: $(speed down)"
   $probe stop
 
@@ -169,6 +176,7 @@ if [ "$mode" = rust ] && [ -z "${ONLY:-}" ]; then
   check "one of Proton's server names" "grep -q '^sni [a-z]' '$work/tls-relay.log'"
   check "TLS 1.3" "grep -q '^tls TLSv1.3' '$work/tls-relay.log'"
   check "upload as type 2 in TLS" "grep -q 'type 2' '$work/tls-relay.log'"
+  whole "files of 100 MB through Stealth, down and up, whole" 203.0.113.80 1 1
   echo "download MB/s over Stealth: $(speed down)"
   $probe stop
 

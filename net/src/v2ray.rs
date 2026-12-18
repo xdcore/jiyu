@@ -6,6 +6,7 @@ use crate::fragment::Tricks;
 use crate::mhr::Dial;
 use crate::tls::Hello;
 use bytes::{Buf, Bytes, BytesMut};
+use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
@@ -58,8 +59,8 @@ pub struct Outbound {
     pub tls: Option<Tls>,
     pub transport: Transport,
     pub dial: Dial,
-    /// gRPC's connection, shared while it has room
-    grpc: tokio::sync::Mutex<Option<Grpc>>,
+    /// gRPC's connections, one a runtime (a thread of its taker's), shared while it has room
+    grpc: std::sync::Mutex<HashMap<tokio::runtime::Id, Arc<tokio::sync::Mutex<Option<Grpc>>>>>,
 }
 
 fn other(e: impl std::fmt::Display) -> io::Error {
@@ -95,6 +96,7 @@ impl Outbound {
                     continue;
                 }
             };
+            let tcp = crate::roam::Roaming::new(tcp);
             let Some(tls) = &self.tls else {
                 // what reads TCP bare has a buffer of its own
                 return Ok(if self.transport == Transport::Tcp { Box::new(tcp) } else { Box::new(BufReader::with_capacity(BATCH, tcp)) });
@@ -109,7 +111,8 @@ impl Outbound {
     }
 
     async fn gun(&self, service: &str) -> io::Result<Stream> {
-        let mut shared = self.grpc.lock().await;
+        let shared = self.grpc.lock().unwrap().entry(tokio::runtime::Handle::current().id()).or_default().clone();
+        let mut shared = shared.lock().await;
         if let Some(grpc) = shared.as_ref()
             && let Some(sender) = grpc.ready().await
         {

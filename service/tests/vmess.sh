@@ -9,6 +9,7 @@ set -eu
 if [ "${VMESS_TEST_INNER:-}" != 1 ]; then
   cd "$(dirname "$0")/../.."
   export PATH="$HOME/.cargo/bin:$PATH"
+  . service/tests/cores.sh
   cargo build -q -p jiyu-service --bins --example probe
   export root="$PWD" mode="${1:-rust}" work="$(mktemp -d)"
   trap 'rm -rf "$work"' EXIT
@@ -132,6 +133,8 @@ for way in ${WAYS:-tcp ws grpc}; do
     $probe streams >"$work/streams.log" || true
     kill $dl 2>/dev/null || true
     check "Traffic: the program, its pid and the name" "grep -q 'connection: curl pid $dl site.test proxy' '$work/streams.log'"
+    whole "eighteen files of 100 MB down, six at once, and nine up, whole" 203.0.113.80 6 3
+    check "on more than one thread" "grep -q 'threads: 2' '$work/service.log'"
   fi
   numbers
   $probe stop

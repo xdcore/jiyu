@@ -1,27 +1,37 @@
-//! The TUN device: IP packets in and out. Where the kernel does the apps' TCP (Jiyu TUN) each comes with
-//! a virtio header: TCP's data in packets of up to 64 KB, its checksum left out, as between two sockets
-//! of one machine.
+//! The TUN device: IP packets in and out, each with a virtio header: TCP's data comes and goes in packets
+//! of up to 64 KB, its checksum left out, as between two sockets of one machine (`jiyu_net::offload`).
 
 use super::net::{TUN, run};
+use jiyu_net::offload::VIRTIO;
+use std::io::IoSlice;
 use std::net::{Ipv4Addr, TcpListener};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use tokio::io::unix::AsyncFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::Arc;
+use tokio::io::{Interest, unix::AsyncFd};
 
+/// One queue of a TUN: the kernel gives a connection's packets to the queue its last reply was written to.
 pub struct Tun {
-    fd: AsyncFd<OwnedFd>,
-    /// the virtio header's length before each packet read, 0: none
-    pub header: usize,
+    fd: OwnedFd,
+}
+
+impl AsRawFd for Tun {
+    fn as_raw_fd(&self) -> RawFd {
+        self.fd.as_raw_fd()
+    }
 }
 
 const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
 const IFF_TUN: libc::c_short = 0x0001;
 const IFF_NO_PI: libc::c_short = 0x1000;
 const IFF_VNET_HDR: libc::c_short = 0x4000;
+const IFF_MULTI_QUEUE: libc::c_short = 0x0100;
+const IFF_ATTACH_QUEUE: libc::c_short = 0x0200;
+const IFF_DETACH_QUEUE: libc::c_short = 0x0400;
 const TUNSETOFFLOAD: libc::c_ulong = 0x4004_54d0;
+const TUNSETQUEUE: libc::c_ulong = 0x4004_54d9;
 const TUN_F_CSUM: libc::c_ulong = 0x01;
 const TUN_F_TSO4: libc::c_ulong = 0x02;
-/// struct virtio_net_hdr
-const VIRTIO: usize = 10;
+const TUN_F_TSO6: libc::c_ulong = 0x04;
 
 /// Whether a packet's virtio header says its transport checksum is only its pseudo header's sum
 /// (VIRTIO_NET_HDR_F_NEEDS_CSUM).
@@ -29,8 +39,9 @@ pub fn partial_checksum(header: &[u8]) -> bool {
     header.first().is_some_and(|flags| flags & 1 != 0)
 }
 
-/// The TUN named `name` (made, or taken over when one is left) in this thread's network namespace.
-fn device(name: &str, virtio: bool) -> std::io::Result<OwnedFd> {
+/// The TUN named `name` (made, or taken over when one is left) in this thread's network namespace, or one
+/// more queue of it (`many`: each of them says so).
+fn device(name: &str, many: bool) -> std::io::Result<OwnedFd> {
     if name.len() >= 16 {
         return Err(std::io::Error::other("a TUN name of 16 bytes or more"));
     }
@@ -44,7 +55,7 @@ fn device(name: &str, virtio: bool) -> std::io::Result<OwnedFd> {
     // struct ifreq: the name, then the flags
     let mut ifreq = [0u8; 40];
     ifreq[..name.len()].copy_from_slice(name.as_bytes());
-    ifreq[16..18].copy_from_slice(&(IFF_TUN | IFF_NO_PI | if virtio { IFF_VNET_HDR } else { 0 }).to_ne_bytes());
+    ifreq[16..18].copy_from_slice(&(IFF_TUN | IFF_NO_PI | IFF_VNET_HDR | if many { IFF_MULTI_QUEUE } else { 0 }).to_ne_bytes());
     // SAFETY: TUNSETIFF reads and writes a struct ifreq, 40 bytes here
     if unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETIFF, ifreq.as_mut_ptr()) } < 0 {
         return Err(std::io::Error::last_os_error());
@@ -52,90 +63,112 @@ fn device(name: &str, virtio: bool) -> std::io::Result<OwnedFd> {
     Ok(fd)
 }
 
+/// A TUN's `queues`, the first in use, the others put aside.
+fn queues(name: &str, queues: usize) -> std::io::Result<Vec<Arc<Tun>>> {
+    let mut made = Vec::new();
+    for i in 0..queues {
+        let tun = Tun::on(device(name, queues > 1)?);
+        if i > 0 {
+            tun.in_use(false)?;
+        }
+        made.push(Arc::new(tun));
+    }
+    Ok(made)
+}
+
 /// Where the kernel does the apps' TCP: a TUN at `address` (its /30), with the virtio header, and a
 /// listener there, in a network namespace of their own. On the host's own TUN the host's firewall (ufw,
 /// firewalld) drops these connections as ones from outside. The namespace goes with the two.
-pub fn apart(address: Ipv4Addr, mtu: u16) -> Result<(Tun, TcpListener), String> {
+pub fn apart(address: Ipv4Addr, mtu: u16, many: usize) -> Result<(Vec<Arc<Tun>>, TcpListener), String> {
     let made = std::thread::spawn(move || {
         // SAFETY: only this thread leaves the host's network, and it ends here
         if unsafe { libc::unshare(libc::CLONE_NEWNET) } < 0 {
             return Err(format!("a network namespace: {}", std::io::Error::last_os_error()));
         }
-        let fd = device(TUN, true).map_err(|e| format!("its TUN: {e}"))?;
+        let tun = queues(TUN, many).map_err(|e| format!("its TUN: {e}"))?;
         run("ip", &["addr", "add", &format!("{address}/30"), "dev", TUN])?;
         run("ip", &["link", "set", "dev", TUN, "mtu", &mtu.to_string(), "up"])?;
         let listener = TcpListener::bind((address, 0)).map_err(|e| format!("its listener: {e}"))?;
-        Ok((fd, listener))
+        Ok((tun, listener))
     });
-    let (fd, listener) = made.join().map_err(|_| "its thread".to_string())??;
-    let tun = Tun::on(fd, true).map_err(|e| format!("its TUN: {e}"))?;
-    tun.offload().map_err(|e| format!("its TUN's offloads: {e}"))?;
-    Ok((tun, listener))
+    made.join().map_err(|_| "its thread".to_string())?
 }
 
 impl Tun {
-    /// Opens the TUN named name (made, or taken over when one is left); `virtio`: with the header.
-    pub fn open(name: &str, virtio: bool) -> std::io::Result<Tun> {
-        Tun::on(device(name, virtio)?, virtio)
+    /// Opens the TUN named name (made, or taken over when one is left) with so many queues, the first in use.
+    pub fn open(name: &str, many: usize) -> std::io::Result<Vec<Arc<Tun>>> {
+        queues(name, many)
     }
 
-    fn on(fd: OwnedFd, virtio: bool) -> std::io::Result<Tun> {
-        // SAFETY: an OwnedFd stays open, the same fd, until the AsyncFd drops it
-        let fd = unsafe { AsyncFd::register(fd) }.map_err(|e| std::io::Error::other(e.to_string()))?;
-        Ok(Tun { fd, header: if virtio { VIRTIO } else { 0 } })
-    }
-
-    /// Lets the kernel give TCP's packets whole, up to 64 KB, with their checksums left out: for a TUN
-    /// with the header whose TCP goes into another TUN. Refused, they come as from any TUN.
-    pub fn offload(&self) -> std::io::Result<()> {
+    fn on(fd: OwnedFd) -> Tun {
+        // TCP's packets whole, up to 64 KB, with their checksums left out. Refused, they come as from any TUN
         // SAFETY: TUNSETOFFLOAD takes its flags by value
-        if unsafe { libc::ioctl(self.fd.as_raw_fd(), TUNSETOFFLOAD, TUN_F_CSUM | TUN_F_TSO4) } < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+        if unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETOFFLOAD, TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6) } < 0 {
+            eprintln!("{}: the TUN's offloads: {}", crate::SERVICE, std::io::Error::last_os_error());
+        }
+        Tun { fd }
     }
 
-    /// A packet, its header before it.
-    pub async fn read(&self, buf: &mut [u8]) -> std::io::Result<usize> {
-        loop {
-            let mut guard = self.fd.readable().await?;
-            // SAFETY: read into buf, at most its length
-            match guard.try_io(|fd| {
-                let n = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
-                if n < 0 { Err(std::io::Error::last_os_error()) } else { Ok(n as usize) }
-            }) {
-                Ok(result) => return result,
-                Err(_would_block) => continue,
-            }
-        }
+    /// Puts a queue in use, or aside: the kernel then gives it nothing.
+    pub fn in_use(&self, used: bool) -> std::io::Result<()> {
+        let mut ifreq = [0u8; 40];
+        ifreq[16..18].copy_from_slice(&if used { IFF_ATTACH_QUEUE } else { IFF_DETACH_QUEUE }.to_ne_bytes());
+        // SAFETY: TUNSETQUEUE reads a struct ifreq, 40 bytes here
+        if unsafe { libc::ioctl(self.fd.as_raw_fd(), TUNSETQUEUE, ifreq.as_mut_ptr()) } < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+    }
+
+    /// Its reader, of the runtime this is called on. `spare`: one that waits while its queue is put aside.
+    pub fn reader(self: &Arc<Self>, spare: bool) -> std::io::Result<Reader> {
+        // SAFETY: the Arc keeps the Tun's fd open, the same one, until the AsyncFd drops it
+        let tun = unsafe { AsyncFd::register_with_interest(self.clone(), Interest::READABLE) }.map_err(|e| std::io::Error::other(e.to_string()))?;
+        Ok(Reader { tun, spare })
     }
 
     /// A packet of the engine's own, whole and with its checksums.
-    pub async fn write(&self, packet: &[u8]) -> std::io::Result<()> {
-        self.write_parts(&[0; VIRTIO][..self.header], packet).await
+    pub fn write(&self, packet: &[u8]) -> std::io::Result<()> {
+        self.write_parts(&[IoSlice::new(&[0; VIRTIO]), IoSlice::new(packet)])
     }
 
-    /// A packet as `read` gave it, header and all.
-    pub async fn write_back(&self, packet: &[u8]) -> std::io::Result<()> {
-        self.write_parts(&[], packet).await
+    /// A packet in parts, its virtio header the first. A TUN takes it at once, or not at all.
+    pub fn write_parts(&self, parts: &[IoSlice]) -> std::io::Result<()> {
+        // SAFETY: an IoSlice is an iovec; they live through the call
+        let n = unsafe { libc::writev(self.fd.as_raw_fd(), parts.as_ptr().cast(), parts.len() as _) };
+        if n < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+    }
+}
+
+pub struct Reader {
+    tun: AsyncFd<Arc<Tun>>,
+    spare: bool,
+}
+
+impl Reader {
+    /// A packet, its virtio header before it.
+    pub async fn read(&self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.tun.async_io(Interest::READABLE, |tun| self.take(tun, buf)).await
     }
 
-    async fn write_parts(&self, header: &[u8], packet: &[u8]) -> std::io::Result<()> {
-        loop {
-            let mut guard = self.fd.writable().await?;
-            let parts = [std::io::IoSlice::new(header), std::io::IoSlice::new(packet)];
-            // SAFETY: IoSlice is an iovec; these two live through the call
-            match guard.try_io(|fd| {
-                let n = unsafe { libc::writev(fd.as_raw_fd(), parts.as_ptr().cast(), 2) };
-                if n < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
-            }) {
-                Ok(result) => return result,
-                Err(_would_block) => continue,
-            }
+    /// The next packet, when there is one already.
+    pub fn read_now(&self, buf: &mut [u8]) -> Option<usize> {
+        self.tun.try_io(Interest::READABLE, |tun| self.take(tun, buf)).ok()
+    }
+
+    fn take(&self, tun: &Tun, buf: &mut [u8]) -> std::io::Result<usize> {
+        // SAFETY: read into buf, at most its length
+        let n = unsafe { libc::read(tun.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+        if n >= 0 {
+            return Ok(n as usize);
+        }
+        match std::io::Error::last_os_error() {
+            e if self.spare && e.raw_os_error() == Some(libc::EBADFD) => Err(std::io::ErrorKind::WouldBlock.into()),
+            e => Err(e),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Tun, partial_checksum};
+    use super::{Tun, VIRTIO, partial_checksum};
     use jiyu_net::tun::{Tcp, Udp, Way};
     use std::process::Command;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -145,18 +178,19 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn real_tun_kernel_tcp_and_our_udp() {
-        let tun = std::sync::Arc::new(Tun::open("jiyutest0", true).unwrap());
-        tun.offload().unwrap();
+        let tun = Tun::open("jiyutest0", 2).unwrap().remove(0);
         let ip = |args: &str| assert!(Command::new("ip").args(args.split(' ')).status().unwrap().success(), "ip {args}");
         ip("addr add 172.19.0.1/30 dev jiyutest0");
         ip("link set jiyutest0 up");
         ip("route add 10.9.0.0/24 dev jiyutest0");
-        let (listeners, listener) = super::apart("172.19.0.1".parse().unwrap(), 1500).unwrap();
+        let (listeners, listener) = super::apart("172.19.0.1".parse().unwrap(), 1500, 2).unwrap();
+        let listeners = &listeners[0];
+        let replying = listeners.reader(false).unwrap();
+        let (reader, listeners) = (tun.reader(false).unwrap(), listeners.clone());
         assert!(std::net::TcpStream::connect_timeout(&listener.local_addr().unwrap(), std::time::Duration::from_secs(1)).is_err(), "the host reaches the listener");
         let (tcp, mut accepted) = Tcp::new(listener).unwrap();
         let (to_tun, mut replies) = tokio::sync::mpsc::unbounded_channel();
         let (udp, mut flows) = Udp::new(to_tun);
-        let reader = tun.clone();
         let most = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let largest = most.clone();
         let pump = tokio::spawn(async move {
@@ -165,25 +199,25 @@ mod tests {
                 tokio::select! {
                     n = reader.read(&mut buf) => {
                         let raw = &mut buf[..n.unwrap()];
-                        let (header, packet) = raw.split_at_mut(reader.header);
+                        let (header, packet) = raw.split_at_mut(VIRTIO);
                         if packet.len() > biggest {
                             biggest = packet.len();
                             largest.store(biggest, std::sync::atomic::Ordering::SeqCst);
                         }
                         if tcp.rewrite(packet, partial_checksum(header), Way::Out).is_some() {
-                            listeners.write_back(raw).await.unwrap();
+                            listeners.write_parts(&[std::io::IoSlice::new(raw)]).unwrap();
                         } else {
                             udp.take(packet);
                         }
                     }
-                    n = listeners.read(&mut back) => {
+                    n = replying.read(&mut back) => {
                         let raw = &mut back[..n.unwrap()];
-                        let (header, packet) = raw.split_at_mut(listeners.header);
+                        let (header, packet) = raw.split_at_mut(VIRTIO);
                         if tcp.rewrite(packet, partial_checksum(header), Way::Back).is_some() {
-                            reader.write_back(raw).await.unwrap();
+                            tun.write_parts(&[std::io::IoSlice::new(raw)]).unwrap();
                         }
                     }
-                    Some(reply) = replies.recv() => reader.write(&reply).await.unwrap(),
+                    Some(reply) = replies.recv() => tun.write(&reply).unwrap(),
                 }
             }
         });

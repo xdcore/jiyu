@@ -155,7 +155,7 @@ def sink(address, port):
         conn.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: %d\r\n\r\n" % len(answer) + answer)
         conn.close()
 
-    server = socket.create_server((address, int(port)))
+    server = socket.create_server((address, int(port)), family=socket.AF_INET6 if ":" in address else socket.AF_INET)
     while True:
         threading.Thread(target=take, args=(server.accept()[0],), daemon=True).start()
 

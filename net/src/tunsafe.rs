@@ -45,24 +45,28 @@ pub struct Send {
 
 impl Send {
     pub fn frame(&mut self, packet: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(2 + packet.len());
+        self.frame_into(packet, &mut out);
+        out
+    }
+
+    /// `packet`'s frame, after what is in `out`.
+    pub fn frame_into(&mut self, packet: &[u8], out: &mut Vec<u8>) {
         let data = packet.len() >= 16 && packet[..4] == [4, 0, 0, 0];
         let counter = if data { u64::from_le_bytes(packet[8..16].try_into().unwrap()) } else { 0 };
-        let frame = if data && self.prefix.as_ref() == Some(packet[..8].try_into().unwrap()) && counter == self.next {
+        if data && self.prefix.as_ref() == Some(packet[..8].try_into().unwrap()) && counter == self.next {
             let body = &packet[16..];
-            let mut frame = vec![0x80 | (body.len() >> 8) as u8, body.len() as u8];
-            frame.extend_from_slice(body);
-            frame
+            out.extend([0x80 | (body.len() >> 8) as u8, body.len() as u8]);
+            out.extend_from_slice(body);
         } else {
             if data {
                 self.prefix = Some(packet[..8].try_into().unwrap());
                 self.next = counter;
             }
-            let mut frame = (packet.len() as u16).to_be_bytes().to_vec();
-            frame.extend_from_slice(packet);
-            frame
-        };
+            out.extend((packet.len() as u16).to_be_bytes());
+            out.extend_from_slice(packet);
+        }
         self.next = self.next.wrapping_add(1);
-        frame
     }
 }
 

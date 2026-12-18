@@ -3,6 +3,8 @@
 
 pub mod api;
 pub mod dns;
+mod lanes;
+mod nap;
 pub mod net;
 pub mod plan;
 pub mod proxy;
@@ -10,4 +12,5 @@ pub mod rules;
 pub mod terminate;
 pub mod tun;
 pub mod tunnel;
+mod udp;
 pub mod warp;

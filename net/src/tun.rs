@@ -5,15 +5,17 @@
 //! packets. Where no listener can be had, the smoltcp stack (`stack.rs`) takes the TCP instead.
 
 use crate::packet::{self, TCP, UDP};
+use crate::roam::Roaming;
 use std::collections::HashMap;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 /// A connection taken: the kernel's stream, its source and the destination its app asked for.
-pub type Accepted = (tokio::net::TcpStream, SocketAddr, SocketAddr);
+pub type Accepted = (Roaming, SocketAddr, SocketAddr);
 
 /// How long a connection's rewrite is kept with no packet
 const TCP_IDLE: Duration = Duration::from_secs(10 * 60);
@@ -37,6 +39,8 @@ struct Entry {
     seen: Instant,
     /// a FIN or RST went by
     ended: bool,
+    /// the thread that carries it, of those its taker has
+    lane: Arc<AtomicUsize>,
 }
 
 #[derive(Default)]
@@ -77,7 +81,7 @@ impl Table {
             let port = self.next.max(FIRST_PORT);
             self.next = port.checked_add(1).unwrap_or(FIRST_PORT);
             if !self.by_port.contains_key(&port) {
-                self.by_port.insert(port, Entry { src, dst, seen: now, ended: false });
+                self.by_port.insert(port, Entry { src, dst, seen: now, ended: false, lane: Arc::default() });
                 self.by_flow.insert((src, dst), port);
                 return Some(port);
             }
@@ -128,7 +132,7 @@ impl Tcp {
                 let found = (*peer.ip() == fake).then(|| known.lock().unwrap().by_port.get(&peer.port()).map(|e| (e.src, e.dst))).flatten();
                 let Some((src, dst)) = found else { continue };
                 let _ = stream.set_nodelay(true);
-                if taken.send((stream, src.into(), dst.into())).is_err() {
+                if taken.send((Roaming::new(stream), src.into(), dst.into())).is_err() {
                     return;
                 }
             }
@@ -138,8 +142,9 @@ impl Tcp {
 
     /// Rewrites a packet, when it is IPv4 TCP: an app's to the listener, the listener's back to its app.
     /// `partial`: its TCP checksum is only the pseudo header's sum, the rest left to the kernel (a TUN's
-    /// checksum offload). None: not one to rewrite (another protocol, IPv6, a fragment, a reply of none).
-    pub fn rewrite(&self, packet: &mut [u8], partial: bool, way: Way) -> Option<()> {
+    /// checksum offload). Some: the connection's lane. None: not one to rewrite (another protocol, IPv6, a
+    /// fragment, a reply of none).
+    pub fn rewrite(&self, packet: &mut [u8], partial: bool, way: Way) -> Option<usize> {
         if packet.len() < 20 || packet[0] >> 4 != 4 || packet[9] != TCP {
             return None;
         }
@@ -155,7 +160,7 @@ impl Tcp {
         dst.set_port(port(2));
         let flags = packet[ihl + 13];
         let (syn, end) = (flags & 0x12 == 0x02, flags & 0x05 != 0);
-        let (from, to) = {
+        let (from, to, lane) = {
             let mut t = self.table.lock().unwrap();
             match way {
                 Way::Back => {
@@ -165,14 +170,13 @@ impl Tcp {
                     let e = t.by_port.get_mut(&dst.port())?;
                     e.seen = Instant::now();
                     e.ended |= end;
-                    (e.dst, e.src)
+                    (e.dst, e.src, e.lane.load(Ordering::Relaxed))
                 }
                 Way::Out => {
                     let port = t.port(src, dst, syn)?;
-                    if end {
-                        t.by_port.get_mut(&port)?.ended = true;
-                    }
-                    (SocketAddrV4::new(self.fake, port), SocketAddrV4::new(self.address, self.port))
+                    let e = t.by_port.get_mut(&port)?;
+                    e.ended |= end;
+                    (SocketAddrV4::new(self.fake, port), SocketAddrV4::new(self.address, self.port), e.lane.load(Ordering::Relaxed))
                 }
             }
         };
@@ -193,7 +197,14 @@ impl Tcp {
         packet[c..c + 2].copy_from_slice(&tcp_check.to_be_bytes());
         packet[12..20].copy_from_slice(&new[..8]);
         packet[ihl..ihl + 4].copy_from_slice(&new[8..]);
-        Some(())
+        Some(lane)
+    }
+
+    /// Where the lane of the connection from `src` to `dst` is told, for `rewrite` to give.
+    pub fn lane(&self, src: SocketAddr, dst: SocketAddr) -> Arc<AtomicUsize> {
+        let t = self.table.lock().unwrap();
+        let (SocketAddr::V4(src), SocketAddr::V4(dst)) = (src, dst) else { return Arc::default() };
+        t.by_flow.get(&(src, dst)).and_then(|port| t.by_port.get(port)).map(|e| e.lane.clone()).unwrap_or_default()
     }
 }
 
@@ -344,7 +355,8 @@ mod tests {
         assert_eq!(ends(&reply), (server.into(), app.into()));
         // the same connection keeps its port; another gets the next
         let mut ack = tcp(app, server, 0x10, b"odd");
-        nat.rewrite(&mut ack, false, Way::Out);
+        nat.lane(app.into(), server.into()).store(2, Ordering::Relaxed);
+        assert_eq!(nat.rewrite(&mut ack, false, Way::Out), Some(2), "its lane");
         checks(&ack);
         assert_eq!(ends(&ack).0.port(), 10000);
         let mut other = tcp("127.0.0.1:40001".parse().unwrap(), server, 0x02, b"");

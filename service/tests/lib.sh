@@ -13,6 +13,23 @@ RULES
 check() {
   if sh -c "$2" >/dev/null 2>&1; then echo "ok   $1"; else echo "FAIL $1"; fails=$((fails + 1)); fi
 }
+whole() { # $1: its name, $2: the site; $3 connections down at once and $4 up, three files of 100 MB each, every byte
+  # looked at: the packets joined and split, and the threads that come and go meanwhile
+  [ -s "$work/www/random100" ] || head -c 100000000 /dev/urandom >"$work/www/random100"
+  want=$(sha256sum <"$work/www/random100") pids=
+  crc="100000000 $(python3 -I -c 'import sys, zlib; print(zlib.crc32(open(sys.argv[1], "rb").read()))' "$work/www/random100")"
+  rm -f "$work/broken"
+  for i in $(seq "$3"); do
+    (for k in 1 2 3; do [ "$(curl -gs -m 60 "http://$2:8080/random100" | sha256sum)" = "$want" ] || echo down >>"$work/broken"; done) & pids="$pids $!"
+  done
+  wait $pids
+  pids=
+  for i in $(seq "$4"); do
+    (for k in 1 2 3; do [ "$(curl -gs -m 60 -H 'Expect:' -T "$work/www/random100" "http://$2:8081/check")" = "$crc" ] || echo up >>"$work/broken"; done) & pids="$pids $!"
+  done
+  wait $pids
+  if [ -e "$work/broken" ]; then echo "FAIL $1: $(sort "$work/broken" | uniq -c | tr -s ' \n' ' ')"; fails=$((fails + 1)); else echo "ok   $1"; fi
+}
 ticks() { # CPU time of the service and its engine module, in clock ticks
   for p in $svc $(cat /proc/$svc/task/*/children 2>/dev/null); do
     sed 's/.*) //' "/proc/$p/stat" 2>/dev/null | awk '{print $12 + $13}'
@@ -35,8 +52,15 @@ line() { # a 100 MB download at $1 Mbit/s, the server's link shaped, as the inte
   echo "$(( ($(ticks) - before) * 1000 / $(getconf CLK_TCK) ))"
   $S tc qdisc del dev v1 root
 }
-numbers() { # down, up, and a real line's cost
+many() { # MB/s of eight 900 MB downloads at once, all together, and the engine's CPU ms for each 100 MB
+  before=$(ticks) began=$(date +%s%N) pids=
+  for i in 1 2 3 4 5 6 7 8; do curl -s -m 60 -o /dev/null -o /dev/null -o /dev/null "http://203.0.113.80:8080/big" "http://203.0.113.80:8080/big" "http://203.0.113.80:8080/big" & pids="$pids $!"; done
+  wait $pids
+  echo "$(( 7200000 / (($(date +%s%N) - began) / 1000000) )), CPU ms per 100 MB: $(( ($(ticks) - before) * 1000 / $(getconf CLK_TCK) / 72 ))"
+}
+numbers() { # down, up, many, and a real line's cost
   echo "download MB/s: $(speed down)"
   echo "upload MB/s: $(speed up)"
+  echo "8 downloads MB/s: $(many)"
   echo "100 MB at 200 Mbit/s, CPU ms: $(line 200)"
 }
