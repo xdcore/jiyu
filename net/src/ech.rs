@@ -1,8 +1,7 @@
 //! ECH configs for a TLS hello, as sing-box's ECH options: one given (base64, or PEM's ECH CONFIGS), or
-//! the one in a name's HTTPS record (its SvcParam ech), asked of a DNS server over UDP.
+//! the one in a name's HTTPS record (its SvcParam ech), asked of a DNS server (crate::dns).
 
-use std::net::SocketAddr;
-use std::time::Duration;
+use std::net::IpAddr;
 
 /// An ECHConfigList from text: base64, PEM armor and whitespace allowed. None: not one.
 pub fn parse(text: &str) -> Option<Vec<u8>> {
@@ -13,22 +12,15 @@ pub fn parse(text: &str) -> Option<Vec<u8>> {
     (list.len() > 2 && usize::from(u16::from_be_bytes([list[0], list[1]])) == list.len() - 2).then_some(list)
 }
 
-/// A plain DNS server's address from a DNS setting ("1.1.1.1", "udp://1.1.1.1:53"): the lookup is plain UDP.
-pub fn dns_server(text: &str) -> Result<SocketAddr, String> {
-    let text = text.trim();
-    let host = text.strip_prefix("udp://").unwrap_or(text);
-    host.parse::<std::net::IpAddr>().map(|ip| SocketAddr::new(ip, 53)).or_else(|_| host.parse::<SocketAddr>()).map_err(|_| format!("ECH: its lookup needs a plain DNS server, not {text}"))
-}
-
-/// A DNS query for `name`'s HTTPS record (type 65), recursion desired.
-pub fn query(name: &str, id: u16) -> Vec<u8> {
+/// A DNS query for `name`'s records of `kind` (1 A, 65 HTTPS), recursion desired.
+pub fn query(name: &str, kind: u8, id: u16) -> Vec<u8> {
     let mut q = id.to_be_bytes().to_vec();
     q.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
     for label in name.trim_end_matches('.').split('.').filter(|l| !l.is_empty()) {
         q.push(label.len() as u8);
         q.extend_from_slice(label.as_bytes());
     }
-    q.extend_from_slice(&[0, 0, 65, 0, 1]);
+    q.extend_from_slice(&[0, 0, kind, 0, 1]);
     q
 }
 
@@ -77,30 +69,8 @@ pub fn from_answer(msg: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-/// The IPv4 addresses of `name`, asked of `server` over `socket` (made by the caller, as lookup's): not
-/// the system's resolver, which may be a tunnel's or a filter's.
-pub async fn addresses(name: &str, socket: tokio::net::UdpSocket, server: SocketAddr) -> Result<Vec<std::net::IpAddr>, String> {
-    let mut id = [0u8; 2];
-    let _ = getrandom::fill(&mut id);
-    let mut q = query(name, u16::from_be_bytes(id));
-    let at = q.len() - 3;
-    q[at] = 1; // an A query
-    let mut buf = vec![0u8; 4096];
-    for _ in 0..2 {
-        socket.send_to(&q, server).await.map_err(|e| format!("DNS {server}: {e}"))?;
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
-        while let Ok(Ok((n, from))) = tokio::time::timeout_at(deadline, socket.recv_from(&mut buf)).await {
-            if from == server && n >= 12 && buf[..2] == id {
-                let found = a_records(&buf[..n]).unwrap_or_default();
-                return if found.is_empty() { Err("the DNS gives no address".into()) } else { Ok(found) };
-            }
-        }
-    }
-    Err(format!("no answer from DNS {server}"))
-}
-
 /// The A records of an answer.
-fn a_records(msg: &[u8]) -> Option<Vec<std::net::IpAddr>> {
+pub(crate) fn a_records(msg: &[u8]) -> Option<Vec<IpAddr>> {
     let (mut at, mut found) = (12, Vec::new());
     for _ in 0..u16_at(msg, 4)? {
         at = skip_name(msg, at)? + 4;
@@ -110,30 +80,11 @@ fn a_records(msg: &[u8]) -> Option<Vec<std::net::IpAddr>> {
         let (kind, len) = (u16_at(msg, at)?, usize::from(u16_at(msg, at + 8)?));
         let data = msg.get(at + 10..at + 10 + len)?;
         if let (1, Ok(ip)) = (kind, <[u8; 4]>::try_from(data)) {
-            found.push(std::net::IpAddr::from(ip));
+            found.push(IpAddr::from(ip));
         }
         at += 10 + len;
     }
     Some(found)
-}
-
-/// `name`'s ECH config, asked of `server` over `socket` (made by the caller: marked past a tunnel).
-pub async fn lookup(name: &str, socket: tokio::net::UdpSocket, server: SocketAddr) -> Result<Vec<u8>, String> {
-    let mut id = [0u8; 2];
-    let _ = getrandom::fill(&mut id);
-    let id = u16::from_be_bytes(id);
-    let q = query(name, id);
-    let mut buf = vec![0u8; 4096];
-    for _ in 0..2 {
-        socket.send_to(&q, server).await.map_err(|e| format!("ECH: DNS {server}: {e}"))?;
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
-        while let Ok(Ok((n, from))) = tokio::time::timeout_at(deadline, socket.recv_from(&mut buf)).await {
-            if from == server && n >= 12 && buf[..2] == id.to_be_bytes() {
-                return from_answer(&buf[..n]).ok_or_else(|| format!("ECH: {name} has no ECH config in its HTTPS record"));
-            }
-        }
-    }
-    Err(format!("ECH: no answer from DNS {server} about {name}"))
 }
 
 #[cfg(test)]
@@ -153,7 +104,7 @@ mod tests {
 
     #[test]
     fn a_records_past_a_cname() {
-        let mut m = query("a.test", 7);
+        let mut m = query("a.test", 1, 7);
         m[2] = 0x81;
         m[7] = 2;
         m.extend([0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, 4, 1, b'b', 0xc0, 14]);
@@ -162,17 +113,10 @@ mod tests {
         assert_eq!(a_records(&m[..m.len() - 1]), None, "cut short");
     }
 
-    #[test]
-    fn plain_dns_servers() {
-        assert_eq!(dns_server("8.8.8.8"), Ok("8.8.8.8:53".parse().unwrap()));
-        assert_eq!(dns_server("udp://[2001:4860:4860::8888]:5353"), Ok("[2001:4860:4860::8888]:5353".parse().unwrap()));
-        assert!(dns_server("https://1.1.1.1/dns-query").is_err());
-    }
-
     /// An answer as a resolver sends it: the question, a CNAME-free HTTPS record with alpn and ech.
     #[test]
     fn the_ech_parameter_is_read_from_an_answer() {
-        let q = query("crypto.cloudflare.com", 0x1234);
+        let q = query("crypto.cloudflare.com", 65, 0x1234);
         let mut a = q.clone();
         a[2] = 0x81;
         a[3] = 0x80;

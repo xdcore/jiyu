@@ -106,8 +106,10 @@ struct Shared {
     reserved: Option<[u8; 3]>,
     v6: net::V6,
     rules: Vec<Rule>,
-    remote_dns: SocketAddr,
-    direct_dns: SocketAddr,
+    /// the user's DNS servers: the remote one through the tunnel (ordinary sockets, which the TUN
+    /// takes), the direct one past it
+    remote_dns: Arc<jiyu_net::dns::Client>,
+    direct_dns: Arc<jiyu_net::dns::Client>,
     netlink: Mutex<Netlink>,
     // the routes the lookups added, by address
     routed: Mutex<HashMap<IpAddr, Action>>,
@@ -188,7 +190,7 @@ struct MasqueLink {
     tricks: jiyu_net::fragment::Tricks,
     noise: Option<Noise>,
     /// where ECH's lookup goes, as the engine's direct lookups
-    direct_dns: SocketAddr,
+    direct_dns: Arc<jiyu_net::dns::Client>,
     send: tokio::sync::Mutex<Option<jiyu_net::masque::Sender>>,
 }
 
@@ -200,10 +202,7 @@ impl MasqueLink {
         let ech = match &options.ech {
             Ech::Off => None,
             Ech::Config(c) => Some(c.clone()),
-            Ech::Lookup(name) => {
-                let socket = marked_std_udp(self.direct_dns).and_then(tokio::net::UdpSocket::from_std).map_err(|e| format!("ECH: {e}"))?;
-                Some(jiyu_net::ech::lookup(name, socket, self.direct_dns).await?)
-            }
+            Ech::Lookup(name) => Some(self.direct_dns.ech(name).await?),
         };
         jiyu_net::masque::open(options, keys, self.plan.hello, &self.tricks, ech, self.noise.as_ref(), marked_tcp, marked_std_udp).await
     }
@@ -698,7 +697,7 @@ impl Shared {
                     self.stats.blocked.lock().unwrap().push((question.name.clone(), Instant::now()));
                     dns::refused(&query)
                 }
-                Action::Direct => exchange(self.direct_dns, &query, true).await,
+                Action::Direct => self.direct_dns.ask(&query).await.ok(),
                 // MHR carries no DNS: a name is all it needs, so it gets a fake address
                 Action::Proxy if self.fake.is_some() => match question.qtype {
                     dns::TYPE_A => dns::fake_a(&query, self.fake.as_ref().unwrap().lock().unwrap().of(&question.name)),
@@ -706,7 +705,7 @@ impl Shared {
                 },
                 Action::Proxy => match &self.proxy {
                     Some(proxy) => proxy.resolve(&query).await,
-                    None => exchange(self.remote_dns, &query, false).await,
+                    None => self.remote_dns.ask(&query).await.ok(),
                 },
             }
         };
@@ -749,36 +748,13 @@ impl Shared {
     }
 }
 
-/// One lookup of a DNS server: through the tunnel (an ordinary socket, which the TUN takes), or
-/// directly (marked).
-async fn exchange(server: SocketAddr, query: &[u8], direct: bool) -> Option<Vec<u8>> {
-    let bind: SocketAddr = if server.is_ipv4() { "0.0.0.0:0".parse().unwrap() } else { "[::]:0".parse().unwrap() };
-    let socket = std::net::UdpSocket::bind(bind).ok()?;
-    if direct {
-        set_mark(socket.as_raw_fd()).ok()?;
-    }
-    socket.connect(server).ok()?;
-    socket.set_nonblocking(true).ok()?;
-    let socket = tokio::net::UdpSocket::from_std(socket).ok()?;
-    let mut buf = vec![0u8; 65535];
-    for _ in 0..2 {
-        socket.send(query).await.ok()?;
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
-        while let Ok(Ok(n)) = tokio::time::timeout_at(deadline, socket.recv(&mut buf)).await {
-            // the answer to this query (its id), not a stray one
-            if n >= 12 && buf[..2] == query[..2] {
-                return Some(buf[..n].to_vec());
-            }
-        }
-    }
-    None
-}
-
 impl Running {
     pub async fn start(plan: Plan) -> Result<Running, String> {
-        // a proxy's connections and the TUN's packets take turns on one thread: what comes meanwhile goes on
-        // in fewer, bigger packets, for half the CPU time of two threads that wake each other for each
-        let workers = if plan.proxy.is_some() { 1 } else { 2 };
+        // where connections end here (a proxy's, MHR's) they and the TUN's packets take turns on one thread:
+        // what comes meanwhile goes on in fewer, bigger packets, for less CPU time than two threads that
+        // wake each other for each. WireGuard's packets stay one by one: two threads, a quarter faster
+        // at their limit, cost the same on a line of 200 Mbit/s
+        let workers = if plan.proxy.is_some() || plan.mhr.is_some() { 1 } else { 2 };
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(workers).thread_name("jiyu-wg").enable_all().build().map_err(|e| format!("the engine's threads: {e}"))?;
         let mut threads = Threads(Some(runtime));
         let started = threads.0.as_ref().map(|r| r.spawn(Self::start_on(plan))).expect("the runtime").await;
@@ -799,10 +775,17 @@ impl Running {
         }
         let peer = if plan.proton { proton_pick(&plan.peers).await } else { plan.peers[0].clone() };
         let address = resolve(&peer).await?;
+        // the DNS servers; one given by name is looked up now, before the names are the tunnel's
+        let ways = jiyu_net::dns::Ways { udp: Arc::new(|to| marked_std_udp(to).and_then(tokio::net::UdpSocket::from_std)), tcp: Arc::new(|to| Box::pin(marked_tcp(to))) };
+        let (hello, tricks) = plan.dns_tls.clone();
+        let direct_dns = jiyu_net::dns::Client::new(plan.direct_dns.clone(), ways.clone(), hello, tricks, None);
+        let remote_dns = jiyu_net::dns::Client::new(plan.remote_dns.clone(), if plan.remote_dns.kind == jiyu_net::dns::Kind::Local { ways.clone() } else { jiyu_net::dns::Ways::plain() }, hello, Default::default(), Some(direct_dns.clone()));
+        direct_dns.at().await?;
+        remote_dns.at().await?;
         // MASQUE's stream first: no TUN until the edge answers
         let masque = match &plan.masque {
             Some(m) => {
-                let link = Arc::new(MasqueLink { plan: m.clone(), tricks: plan.tricks.clone(), noise: plan.noise.clone(), direct_dns: plan.direct_dns, send: tokio::sync::Mutex::new(None) });
+                let link = Arc::new(MasqueLink { plan: m.clone(), tricks: plan.tricks.clone(), noise: plan.noise.clone(), direct_dns: direct_dns.clone(), send: tokio::sync::Mutex::new(None) });
                 let (send, receive) = link.dial().await?;
                 let over = send.label();
                 *link.send.lock().await = Some(send);
@@ -823,7 +806,7 @@ impl Running {
         };
         // a proxy's server, Argo's signed in to: no TUN until it answers
         let proxy = match &plan.proxy {
-            Some(p) => Some(Carrier::start(p, plan.remote_dns, plan.direct_dns).await?),
+            Some(p) => Some(Carrier::start(p, ways, &plan.remote_dns, &plan.dns_tls, &direct_dns, &remote_dns).await?),
             None => None,
         };
         let (log, _) = broadcast::channel(256);
@@ -902,8 +885,8 @@ impl Running {
             reserved: plan.reserved,
             v6,
             rules: plan.rules,
-            remote_dns: plan.remote_dns,
-            direct_dns: plan.direct_dns,
+            remote_dns,
+            direct_dns,
             netlink: Mutex::new(netlink),
             routed: Mutex::new(HashMap::new()),
             tun_index,

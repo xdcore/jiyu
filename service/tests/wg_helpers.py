@@ -1,5 +1,5 @@
 """The server side of service/tests/wg.sh, in the server's namespace:
-  dns ADDRESS name=ip ...       a DNS server on ADDRESS:53 that knows these names (A only)
+  dns ADDRESS name=ip ...       a DNS server on ADDRESS:53, UDP and TCP, that knows these names (A only)
   relay ADDRESS PORT WG_PORT [CERT KEY]
                                 TunSafe's WireGuard over TCP on ADDRESS:PORT, to WireGuard's UDP port;
                                 with CERT and KEY in TLS (Proton's Stealth), the client's SNI logged
@@ -27,12 +27,8 @@ def read(conn, size):
 
 def dns(address, entries):
     names = dict(e.split("=", 1) for e in entries)
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.bind((address, 53))
-    while True:
-        query, peer = s.recvfrom(512)
-        if len(query) < 17:
-            continue
+
+    def answer_to(query):
         i, labels = 12, []
         while i < len(query) and query[i]:
             labels.append(query[i + 1:i + 1 + query[i]].decode("ascii", "replace"))
@@ -45,7 +41,28 @@ def dns(address, entries):
             answer = b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 60, 4) + socket.inet_aton(ip)
         rcode = 0 if ip else 3
         header = query[:2] + struct.pack(">HHHHH", 0x8180 | rcode, 1, 1 if answer else 0, 0, 0)
-        s.sendto(header + query[12:end] + answer, peer)
+        return header + query[12:end] + answer
+
+    def stream(conn):
+        while True:
+            size = read(conn, 2)
+            if len(size) < 2:
+                return
+            answer = answer_to(read(conn, int.from_bytes(size, "big")))
+            conn.sendall(len(answer).to_bytes(2, "big") + answer)
+
+    def streams():
+        server = socket.create_server((address, 53))
+        while True:
+            threading.Thread(target=stream, args=(server.accept()[0],), daemon=True).start()
+
+    threading.Thread(target=streams, daemon=True).start()
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind((address, 53))
+    while True:
+        query, peer = s.recvfrom(512)
+        if len(query) >= 17:
+            s.sendto(answer_to(query), peer)
 
 
 DATA = b"\x04\x00\x00\x00"

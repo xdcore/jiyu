@@ -1,6 +1,6 @@
 [package]
 name = "jiyu-service"
-version = "0.9.4"
+version = "0.9.5"
 edition = "2024"
 
 # Jiyu's VPN service (JiyuAdminBG), as root: the engine (the Go core) is a module it starts at a

@@ -243,8 +243,8 @@ async fn open_masque(s: &Value, w: &Value, keys: &Keys, tricks: &Tricks, noise: 
         Ech::Off => None,
         Ech::Config(c) => Some(c.clone()),
         Ech::Lookup(name) => {
-            let dns = crate::ech::dns_server(s.get("direct-dns-address").and_then(Value::as_str).unwrap_or("1.1.1.1"))?;
-            Some(crate::ech::lookup(name, plain_udp(dns).map_err(|e| format!("ECH: {e}"))?, dns).await?)
+            let [direct, _] = crate::dns::Client::both(s, &crate::dns::Ways::plain()).map_err(|e| format!("ECH: {e}"))?;
+            Some(direct.ech(name).await?)
         }
     };
     let (mut send, mut receive) =

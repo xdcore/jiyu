@@ -8,7 +8,7 @@ btls-sys = { path = "vendor/btls-sys" }
 
 [package]
 name = "jiyu"
-version = "0.9.4"
+version = "0.9.5"
 edition = "2024"
 
 [dependencies]

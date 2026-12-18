@@ -3,7 +3,9 @@
 # untouched): a kernel WireGuard server with a DNS server, a web server and a TunSafe relay (Proton's
 # WireGuard over TCP) in one network namespace; the service, driven by examples/probe.rs, in another;
 # a veth pair between them. Prints ok/FAIL lines and the numbers.
-# Usage: WG=/path/to/wg service/tests/wg.sh [go]   (go: the same tunnel on the Go engine module)
+# Usage: service/tests/wg.sh [go]   (go: the same tunnel on the Go engine module)
+# WG: the wg tool (without one installed, wg_tool.py)
+# ONLY=1: plain WireGuard alone
 # SERVICE_BIN: another build of the service (target/release/jiyu-service, for the numbers)
 set -eu
 if [ "${WG_TEST_INNER:-}" != 1 ]; then
@@ -11,6 +13,7 @@ if [ "${WG_TEST_INNER:-}" != 1 ]; then
   export PATH="$HOME/.cargo/bin:$PATH"
   cargo build -q -p jiyu-service --bins --example probe
   cargo build -q -p jiyu-net --example masque_edge
+  command -v wg >/dev/null || WG="${WG:-python3 -I $PWD/service/tests/wg_tool.py}"
   export WG="${WG:-wg}" root="$PWD" mode="${1:-rust}" work="$(mktemp -d)"
   trap 'rm -rf "$work"' EXIT
   mkdir -p "$work/data" "$work/run" "$work/empty" "$work/www"
@@ -18,9 +21,10 @@ if [ "${WG_TEST_INNER:-}" != 1 ]; then
   chmod 600 "$work/data/control.secret"
   echo hello >"$work/www/hello"
   truncate -s 300M "$work/www/big"
+  truncate -s 100000000 "$work/www/big100"
   umask 077
-  "$WG" genkey >"$work/server.key"
-  "$WG" genkey >"$work/client.key"
+  $WG genkey >"$work/server.key"
+  $WG genkey >"$work/client.key"
   WG_TEST_INNER=1 unshare -rnm sh -eu "$0"
   exit
 fi
@@ -48,7 +52,7 @@ $S ip link set v1 up
 $S ip addr add 203.0.113.80/32 dev lo
 $S ip addr add 203.0.113.53/32 dev lo
 $S ip link add wg0 type wireguard
-$S "$WG" set wg0 private-key "$work/server.key" listen-port 51820 peer "$("$WG" pubkey <"$work/client.key")" allowed-ips 10.8.0.2/32,10.2.0.2/32
+$S $WG set wg0 private-key "$work/server.key" listen-port 51820 peer "$($WG pubkey <"$work/client.key")" allowed-ips 10.8.0.2/32,10.2.0.2/32
 $S ip addr add 10.8.0.1/24 dev wg0
 $S ip link set wg0 up
 $S ip route add 10.2.0.2/32 dev wg0
@@ -71,6 +75,8 @@ bg="$bg $!"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=relay -days 1 -keyout "$work/tls.key" -out "$work/tls.crt" 2>/dev/null
 $S python3 -I "$helpers" relay 10.99.0.1 8443 51820 "$work/tls.crt" "$work/tls.key" 2>"$work/tls-relay.log" &
 bg="$bg $!"
+$S python3 -I "$helpers" sink 203.0.113.80 8081 &
+bg="$bg $!"
 $S python3 -I -m http.server --bind 203.0.113.80 -d "$work/www" 8080 2>"$work/http.log" >/dev/null &
 bg="$bg $!"
 
@@ -83,14 +89,11 @@ for i in 1 2 3 4 5 6 7 8 9 10; do sleep 0.3; nc -z 127.0.0.1 18030 2>/dev/null &
 probe="$root/target/debug/examples/probe"
 export OWNER_PID=$$
 
-fails=0
-check() {
-  if sh -c "$2" >/dev/null 2>&1; then echo "ok   $1"; else echo "FAIL $1"; fails=$((fails + 1)); fi
-}
+. "$root/service/tests/lib.sh"
 handshake() { # waits up to $1 s for a handshake with the server
   i=0
   while [ $i -lt $(($1 * 4)) ]; do
-    $S "$WG" show wg0 latest-handshakes | awk '{exit !($2 > 0)}' && return 0
+    $S $WG show wg0 latest-handshakes | awk '{exit !($2 > 0)}' && return 0
     sleep 0.25; i=$((i + 1))
   done
   return 1
@@ -102,18 +105,8 @@ rss() { # the service's memory and its engine module's, kB
   done
   echo "$total"
 }
-ticks() { # CPU time of the service and its engine module, in clock ticks
-  for p in $svc $(cat /proc/$svc/task/*/children 2>/dev/null); do
-    sed 's/.*) //' "/proc/$p/stat" 2>/dev/null | awk '{print $12 + $13}'
-  done | awk '{t += $1} END {print t}'
-}
-speed() { # MB/s of a 300 MB download, and the engine's CPU ms for each 100 MB
-  before=$(ticks)
-  mb=$(curl -s -m 60 -o /dev/null -w '%{speed_download}' "http://203.0.113.80:8080/big" | awk '{printf "%.0f", $1 / 1048576}')
-  echo "$mb, CPU ms per 100 MB: $(( ($(ticks) - before) * 1000 / $(getconf CLK_TCK) / 3 ))"
-}
 
-server_pub=$("$WG" pubkey <"$work/server.key")
+server_pub=$($WG pubkey <"$work/server.key")
 client_key=$(cat "$work/client.key")
 # as many ranges as a country's geoip list: thousands of routes at the connect
 many=$(seq 0 2999 | awk '{printf "%s\"100.%d.%d.0/24\"", (NR > 1 ? "," : ""), 64 + int($1 / 256), $1 % 256}')
@@ -147,7 +140,7 @@ if [ "$mode" = rust ]; then
   check "Traffic: a blocked lookup" "grep -q 'blocked.test block' '$work/streams.log'"
   check "totals" "grep -q 'total up [1-9]' '$work/streams.log'"
 fi
-echo "download MB/s: $(speed)"
+numbers
 echo "service rss connected kB: $(rss)"
 $probe stop
 sleep 0.3
@@ -156,7 +149,7 @@ check "the routing undone" '! ip rule | grep -q "lookup 19033"'
 check "the firewall table gone" '! nft list table inet jiyu_engine'
 echo "service rss after kB: $(rss)"
 
-if [ "$mode" = rust ]; then
+if [ "$mode" = rust ] && [ -z "${ONLY:-}" ]; then
   echo "--- Proton over TCP (TunSafe)"
   export CONFIG='{}'
   export SETTINGS="{\"enable-tun\":true,\"chain-status\":\"off\",\"remote-dns-address\":\"udp://203.0.113.53\",\"builtin-profile\":\"proton\",\"proton\":{\"private-key\":\"$client_key\",\"protocol\":\"wireguard-tcp\",\"tcp-port\":443,\"servers\":[{\"public-key\":\"$server_pub\",\"udp-ip\":\"10.99.0.1\",\"tcp-ip\":\"10.99.0.1\"}]}}"
@@ -165,7 +158,7 @@ if [ "$mode" = rust ]; then
   check "the server saw Proton's address" "grep -q '^10.2.0.2' '$work/http.log'"
   check "upload as type 2 (no data header)" "grep -q 'type 2' '$work/relay.log'"
   check "IPv6 into the TUN: Proton's tunnel has it" 'ip -6 route get 2001:db8::1 | grep -q "dev tun-jiyu"'
-  echo "download MB/s over TCP: $(speed)"
+  echo "download MB/s over TCP: $(speed down)"
   $probe stop
 
   echo "--- Proton's Stealth (TunSafe in Chrome's TLS)"
@@ -176,7 +169,7 @@ if [ "$mode" = rust ]; then
   check "one of Proton's server names" "grep -q '^sni [a-z]' '$work/tls-relay.log'"
   check "TLS 1.3" "grep -q '^tls TLSv1.3' '$work/tls-relay.log'"
   check "upload as type 2 in TLS" "grep -q 'type 2' '$work/tls-relay.log'"
-  echo "download MB/s over Stealth: $(speed)"
+  echo "download MB/s over Stealth: $(speed down)"
   $probe stop
 
   echo "--- Stealth as Firefox (Auto) with the TLS tricks' fragments"
@@ -184,7 +177,7 @@ if [ "$mode" = rust ]; then
   $probe start
   check "web through Stealth in fragments" '[ "$(curl -s -m 5 http://203.0.113.80:8080/hello)" = hello ]'
   check "on the Rust engine, Firefox's TLS" "grep -q 'over TLS (hellofirefox_148)' '$work/service.log'"
-  echo "download MB/s over Stealth, Firefox, fragments: $(speed)"
+  echo "download MB/s over Stealth, Firefox, fragments: $(speed down)"
   $probe stop
 
   echo "--- WARP over WireGuard (a kept device: its peer given, then a scan's)"
@@ -219,7 +212,7 @@ EOF
   export SETTINGS="$(warp_settings warp_masque '{"masque":{"vhttp":"h2"}}')"
   $probe start
   check "a ping through MASQUE" 'ping -c 2 -W 3 198.51.100.77 >/dev/null'
-  check "on the Rust engine, HTTP/2" "grep -q 'over MASQUE, HTTP/2' '$work/service.log'"
+  check "on the Rust engine, HTTP/2" "grep -q 'MASQUE: connected over HTTP/2' '$work/service.log'"
   check "the edge took cf-connect-ip with the device's certificate" "grep -q 'connect CONNECT cf-connect-ip' '$work/edge.log'"
   $probe stop
 

@@ -364,7 +364,6 @@ impl Reach {
     }
 
     fn by(core: &Value, interface: Option<String>) -> Reach {
-        let servers: Arc<Vec<SocketAddr>> = Arc::new(["remote-dns-address", "direct-dns-address"].iter().filter_map(|k| crate::ech::dns_server(core[*k].as_str()?).ok()).collect());
         let to = interface.clone();
         let dial: Dial = Arc::new(move |address| {
             let interface = to.clone();
@@ -378,23 +377,19 @@ impl Reach {
                 tokio::time::timeout(Duration::from_secs(5), socket.connect(address)).await.map_err(|_| std::io::Error::other("TCP connect timed out"))?
             })
         });
+        let udp: crate::dns::Udp = Arc::new(move |server| {
+            let socket = (crate::dns::Ways::plain().udp)(server)?;
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if let Some(i) = &interface {
+                let _ = socket.bind_device(Some(i.as_bytes()));
+            }
+            Ok(socket)
+        });
+        // the remote server first, as the core: the direct one, the network's own, may answer with a filter's
+        let servers = crate::dns::Client::both(core, &crate::dns::Ways { udp, tcp: dial.clone() }).map(|[direct, remote]| [remote, direct]);
         let lookup: Lookup = Arc::new(move |name| {
-            let (interface, servers) = (interface.clone(), servers.clone());
-            Box::pin(async move {
-                let mut why = "no plain DNS server in the settings".to_string();
-                for &server in servers.iter() {
-                    let socket = tokio::net::UdpSocket::bind(if server.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).await.map_err(|e| e.to_string())?;
-                    #[cfg(any(target_os = "linux", target_os = "android"))]
-                    if let Some(i) = &interface {
-                        let _ = socket.bind_device(Some(i.as_bytes()));
-                    }
-                    match crate::ech::addresses(&name, socket, server).await {
-                        Ok(found) => return Ok(found),
-                        Err(e) => why = e,
-                    }
-                }
-                Err(why)
-            })
+            let servers = servers.clone();
+            Box::pin(async move { crate::dns::lookup(&servers?, &name).await })
         });
         Reach { dial, lookup }
     }
@@ -958,8 +953,10 @@ mod tests {
 
     /// The real thing, as the core's TestArgoLive, over WebSocket and gRPC: the list got, a public server
     /// signed in to, requests and the session's messages through the tunnel. Needs the internet:
-    /// `cargo test -p jiyu-net argo_live -- --ignored --nocapture` (REGION, FETCH: a fetch route's mode).
-    /// Through a VPN that runs, not past it: its kill switch lets only the app and the service out
+    /// `cargo test -p jiyu-net argo_live -- --ignored --nocapture` (REGION, FETCH: a fetch route's mode;
+    /// SETTINGS: more of the core's settings, as JSON).
+    /// Through a VPN that runs; with PAST_TUNNEL=1 past it, as a connect goes (a kill switch that is on
+    /// lets only the app and the service out)
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore]
     async fn argo_live() {
@@ -968,8 +965,12 @@ mod tests {
         let files = Files { list: dir.join("argo_server_list"), warp: dir.join("warp.json") };
         for protocol in ["A", "B"] {
             let s = serde_json::json!({"argo": {"network": "public", "protocol": protocol, "fetch": {"mode": var("FETCH", "")}}, "region": var("REGION", "ir"), "tls-fingerprint": "hellochrome_155"});
+            let mut s = s;
+            for (k, v) in serde_json::from_str::<Value>(&var("SETTINGS", "{}")).unwrap().as_object().unwrap() {
+                s[k] = v.clone();
+            }
             let o = Options::from_settings(&s).unwrap();
-            let reach = Reach::by(&serde_json::json!({"remote-dns-address": "1.1.1.1"}), None);
+            let reach = Reach::by(&s, std::env::var("PAST_TUNNEL").ok().and_then(|_| default_interface()));
             let start = Instant::now();
             let session = connect(&o, &reach, &files).await.unwrap_or_else(|e| panic!("{protocol}: {e}"));
             println!("{protocol}: signed in after {} ms", start.elapsed().as_millis());
@@ -981,7 +982,7 @@ mod tests {
             let (client, way) = session.tunnel();
             let dns = async {
                 let (mut send, mut receive) = client.connect(way.open().await?, &Target::Ip("1.1.1.1:53".parse().unwrap()), true).await?;
-                send.send(&crate::ech::query("example.com", 7)).await?;
+                send.send(&crate::ech::query("example.com", 1, 7)).await?;
                 receive.receive().await.map(<[u8]>::len)
             };
             println!("{protocol}: DNS over UDP: {:?}", tokio::time::timeout(Duration::from_secs(10), dns).await);

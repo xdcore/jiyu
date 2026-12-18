@@ -2510,6 +2510,7 @@ export component AppWindow inherits Window {
                             edited => { root.settings-changed(); }
                         }
                     }
+                    Note { text: "An address alone is asked over UDP. tcp://, tls://, quic://, https://…/dns-query or h3://…/dns-query before it: that way instead. local: the network's own server."; }
                     SwitchRow {
                         text: "Fake DNS";
                         checked <=> root.fake-dns;

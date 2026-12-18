@@ -3,12 +3,13 @@
 //! mode with rules on names and addresses only; the Go engine module for everything else. The values are the core's (config/builder.go, proton.go, wireguard_chain.go,
 //! wireguard_noise.go), so a profile runs the same tunnel either way.
 
+use jiyu_net::dns::Server;
 use jiyu_net::noise::{self, Noise};
 use super::rules::{self, Rule};
 use crate::proto::adminbgservice::AdminBgStartRequest;
 use base64::Engine as _;
 use serde_json::Value;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 
 pub use jiyu_net::proton::{Peer, Transport};
 
@@ -25,8 +26,10 @@ pub struct Plan {
     pub reserved: Option<[u8; 3]>,
     pub mtu: u16,
     pub noise: Option<Noise>,
-    pub remote_dns: SocketAddr,
-    pub direct_dns: SocketAddr,
+    pub remote_dns: Server,
+    pub direct_dns: Server,
+    /// the TLS of one over HTTPS: the browser's hello, and the tricks where it goes past the tunnel
+    pub dns_tls: (&'static jiyu_net::tls::Hello, jiyu_net::fragment::Tricks),
     pub rules: Vec<Rule>,
     /// WARP's options (the unblocker hop's "warp"): its device and peer are found before the start (warp.rs)
     pub warp: Option<Value>,
@@ -114,19 +117,6 @@ fn bool_of(v: &Value, k: &str) -> bool {
     v.get(k).and_then(Value::as_bool).unwrap_or(false)
 }
 
-/// A DNS server address the engine asks itself: plain UDP to an IP (the core's default, 1.1.1.1).
-fn dns_server(text: &str) -> Result<SocketAddr, String> {
-    let text = text.trim();
-    let host = text.strip_prefix("udp://").unwrap_or(text);
-    if host.contains("://") {
-        return Err(format!("DNS {text}"));
-    }
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, 53));
-    }
-    host.parse::<SocketAddr>().map_err(|_| format!("DNS {text}"))
-}
-
 fn cidr(text: &str) -> Option<(IpAddr, u8)> {
     let (ip, prefix) = text.split_once('/').unwrap_or((text, ""));
     let ip: IpAddr = ip.trim().parse().ok()?;
@@ -154,8 +144,8 @@ pub fn plan(start: &AdminBgStartRequest) -> Result<Plan, String> {
             return Err(what.into());
         }
     }
-    let remote_dns = dns_server(s.get("remote-dns-address").and_then(Value::as_str).unwrap_or("1.1.1.1"))?;
-    let direct_dns = dns_server(s.get("direct-dns-address").and_then(Value::as_str).unwrap_or("1.1.1.1"))?;
+    let remote_dns = Server::from_settings(&s, "remote-dns-address")?;
+    let direct_dns = Server::from_settings(&s, "direct-dns-address")?;
     let n = s.get("wireguard-noise").cloned().unwrap_or(Value::Null);
     let noise = noise::level(str_of(&n, "level"), str_of(&n, "count"), str_of(&n, "size"), str_of(&n, "delay"))?;
     let max_mtu = s.get("wireguard-mtu").and_then(Value::as_u64).unwrap_or(0) as u32;
@@ -187,6 +177,7 @@ pub fn plan(start: &AdminBgStartRequest) -> Result<Plan, String> {
     plan.noise = if plan.peers.iter().all(|p| p.transport != Transport::Udp) && !quic { None } else { noise };
     plan.remote_dns = remote_dns;
     plan.direct_dns = direct_dns;
+    plan.dns_tls = (jiyu_net::tls::hello(str_of(&s, "tls-fingerprint")), jiyu_net::fragment::Tricks::from_settings(&s, false)?);
     plan.rules = rules;
     plan.terminate_tcp = bool_of(&s, "terminate-tcp");
     Ok(plan)
@@ -204,8 +195,9 @@ fn empty_plan() -> Plan {
         reserved: None,
         mtu: 0,
         noise: None,
-        remote_dns: SocketAddr::from(([1, 1, 1, 1], 53)),
-        direct_dns: SocketAddr::from(([1, 1, 1, 1], 53)),
+        remote_dns: Server::parse("").expect("the default"),
+        direct_dns: Server::parse("").expect("the default"),
+        dns_tls: (jiyu_net::tls::hello(""), Default::default()),
         rules: vec![],
         warp: None,
         masque: None,
@@ -412,6 +404,7 @@ fn proton(s: &Value) -> Result<Plan, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jiyu_net::dns::Kind;
     use serde_json::json;
 
     const KEY: &str = WARP_KEY;
@@ -435,7 +428,7 @@ mod tests {
         assert_eq!(p.reserved, Some([1, 2, 3]));
         assert_eq!(p.mtu, 1408);
         assert!(p.noise.is_some());
-        assert_eq!(p.remote_dns, "1.1.1.1:53".parse().unwrap());
+        assert_eq!(p.remote_dns, Server::parse("1.1.1.1").unwrap());
     }
 
     #[test]
@@ -497,9 +490,14 @@ mod tests {
         let mut chained = vpn();
         chained["chain-status"] = json!("extra_security");
         assert!(plan(&start(chained, wg(peer.clone()))).is_err());
-        let mut doh = vpn();
-        doh["remote-dns-address"] = json!("https://1.1.1.1/dns-query");
-        assert!(plan(&start(doh, wg(peer.clone()))).is_err());
+        let mut bad = vpn();
+        bad["remote-dns-address"] = json!("ftp://1.1.1.1");
+        assert!(plan(&start(bad, wg(peer.clone()))).is_err_and(|e| e.starts_with("DNS: ")), "the app's error, no engine's");
+        for (address, kind) in [("tcp://1.1.1.1", Kind::Tcp), ("https://1.1.1.1/dns-query", Kind::Https("/dns-query".into())), ("udp://1.1.1.1", Kind::Udp), ("tls://1.1.1.1", Kind::Tls), ("quic://1.1.1.1", Kind::Quic), ("h3://1.1.1.1", Kind::Http3("/dns-query".into())), ("local", Kind::Local)] {
+            let mut s = vpn();
+            s["remote-dns-address"] = json!(address);
+            assert_eq!(plan(&start(s, wg(peer.clone()))).unwrap().remote_dns.kind, kind, "{address}: Rust's");
+        }
         let mut warp = vpn();
         warp["builtin-profile"] = json!("wireguard");
         assert!(plan(&start(warp, wg(peer.clone()))).is_err());

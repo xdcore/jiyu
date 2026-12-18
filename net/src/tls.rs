@@ -322,6 +322,12 @@ pub fn quic_ssl(server_name: &str, hello: &Hello, pinned: Option<&[u8]>, identit
     ssl(server_name, hello, verify, Some(identity), true, ech, None)
 }
 
+/// A QUIC handshake's TLS as `hello` offering `alpn` (wire format), the certificate checked against the
+/// system's roots: an ordinary server's.
+pub fn quic_ssl_checked(server_name: &str, hello: &Hello, alpn: &[u8]) -> io::Result<btls::ssl::Ssl> {
+    ssl(server_name, hello, Verify::Roots, None, true, None, Some(alpn))
+}
+
 /// connect's handshake offering only HTTP/1.1 in its ALPN: a server that would take h2 speaks 1.1.
 pub async fn connect_http1<S>(stream: S, server_name: &str, hello: &Hello) -> io::Result<TlsStream<S>>
 where

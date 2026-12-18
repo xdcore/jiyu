@@ -120,8 +120,8 @@ impl Engine {
         self.stop_rust().await;
         let mut plan = match crate::wg::plan::plan(start) {
             Ok(plan) => plan,
-            // what Argo's settings lack is the user's to set, whichever engine
-            Err(why) if why.starts_with("Argo: ") => return Err(Status::unavailable(why)),
+            // what Argo's settings lack, or a DNS server's address, is the user's to set, whichever engine
+            Err(why) if why.starts_with("Argo: ") || why.starts_with("DNS: ") => return Err(Status::unavailable(why)),
             Err(why) => {
                 eprintln!("{SERVICE}: the Go engine runs this connect: {why}");
                 return Ok(false);

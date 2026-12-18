@@ -3,7 +3,7 @@
 //! and signed out); the DNS rides on it too.
 
 use super::plan::Proxy;
-use super::tunnel::{marked_std_udp, marked_tcp};
+use jiyu_net::dns::{Client, Kind, Server, Ways};
 use jiyu_net::argo::{self, Files, Reach, Refused, Session};
 use jiyu_net::tun::UdpFlow;
 use jiyu_net::v2ray::Outbound;
@@ -50,7 +50,8 @@ pub struct Carrier {
     way: RwLock<Way>,
     argo: Option<argo::Options>,
     reach: Reach,
-    remote_dns: SocketAddr,
+    /// the user's remote DNS, through the tunnel
+    remote_dns: Arc<Client>,
     /// the lookups' connection to the remote DNS, through the proxy, while there is one
     dns: Mutex<Option<mpsc::UnboundedSender<Query>>>,
 }
@@ -60,24 +61,18 @@ fn files() -> Files {
     Files { list: crate::data_dir().join("argo_server_list"), warp: crate::data_dir().join("warp.json") }
 }
 
-/// A name's IPv4 addresses, asked past the tunnel: of the remote DNS, as the core (the network's own
-/// may answer with a filter's), then of the direct one.
-async fn lookup(name: String, servers: [SocketAddr; 2]) -> Result<Vec<IpAddr>, String> {
-    let mut why = String::new();
-    for server in servers {
-        let socket = marked_std_udp(server).and_then(tokio::net::UdpSocket::from_std).map_err(|e| e.to_string())?;
-        match jiyu_net::ech::addresses(&name, socket, server).await {
-            Ok(found) => return Ok(found),
-            Err(e) => why = format!("{name}: {e}"),
-        }
-    }
-    Err(why)
-}
-
 impl Carrier {
     /// Argo signed in to, or a config's server looked up: with no TUN yet, nothing to undo when it fails.
-    pub async fn start(proxy: &Proxy, remote_dns: SocketAddr, direct_dns: SocketAddr) -> Result<Arc<Carrier>, String> {
-        let reach = Reach { dial: Arc::new(|to| Box::pin(marked_tcp(to))), lookup: Arc::new(move |name| Box::pin(lookup(name, [remote_dns, direct_dns]))) };
+    /// `ways`: past the tunnel, for what is looked up before it: of the remote DNS, as the core (the
+    /// network's own may answer with a filter's), then of the direct one.
+    pub async fn start(proxy: &Proxy, ways: Ways, remote: &Server, (hello, tricks): &(&'static jiyu_net::tls::Hello, jiyu_net::fragment::Tricks), direct_dns: &Arc<Client>, remote_dns: &Arc<Client>) -> Result<Arc<Carrier>, String> {
+        let dial = ways.tcp.clone();
+        let servers = [Client::new(remote.clone(), ways, hello, tricks.clone(), Some(direct_dns.clone())), direct_dns.clone()];
+        let lookup = move |name: String| -> std::pin::Pin<Box<dyn Future<Output = Result<Vec<IpAddr>, String>> + Send>> {
+            let servers = servers.clone();
+            Box::pin(async move { jiyu_net::dns::lookup(&servers, &name).await })
+        };
+        let reach = Reach { dial, lookup: Arc::new(lookup) };
         let (way, argo) = match proxy {
             Proxy::Argo(o) => (Way::Argo(argo::connect(o, &reach, &files()).await?), Some(o.clone())),
             Proxy::Vmess(v) => {
@@ -89,7 +84,7 @@ impl Carrier {
                 (Way::Fixed(Arc::new((v.client.clone(), Outbound::new(addresses, v.tls.clone(), v.transport.clone(), reach.dial.clone())))), None)
             }
         };
-        Ok(Arc::new(Carrier { way: RwLock::new(way), argo, reach, remote_dns, dns: Mutex::default() }))
+        Ok(Arc::new(Carrier { way: RwLock::new(way), argo, reach, remote_dns: remote_dns.clone(), dns: Mutex::default() }))
     }
 
     pub fn name(&self) -> String {
@@ -128,6 +123,10 @@ impl Carrier {
 
     /// A lookup of the remote DNS through the proxy, over a connection the lookups share.
     pub async fn resolve(self: &Arc<Self>, query: &[u8]) -> Option<Vec<u8>> {
+        // one over TCP or HTTPS has such a connection itself, and the TUN takes it as an app's
+        if self.remote_dns.server().kind != Kind::Udp {
+            return self.remote_dns.ask(query).await.ok();
+        }
         for _ in 0..2 {
             let (answer, answered) = oneshot::channel();
             {
@@ -161,8 +160,9 @@ impl Carrier {
     async fn dns_link(&self, mut asked: mpsc::UnboundedReceiver<Query>) {
         let way = self.way();
         let (client, outbound) = way.parts();
+        let Ok(server) = self.remote_dns.at().await else { return };
         let Ok(upstream) = outbound.open().await else { return };
-        let Ok((mut send, mut receive)) = client.connect(upstream, &Target::Ip(self.remote_dns), true).await else { return };
+        let Ok((mut send, mut receive)) = client.connect(upstream, &Target::Ip(server), true).await else { return };
         // each under an id of the link's own, as two apps may ask with the same
         let pending: Mutex<HashMap<u16, ([u8; 2], oneshot::Sender<Vec<u8>>)>> = Mutex::default();
         let up = async {

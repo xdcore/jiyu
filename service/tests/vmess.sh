@@ -17,6 +17,7 @@ if [ "${VMESS_TEST_INNER:-}" != 1 ]; then
   chmod 600 "$work/data/control.secret"
   echo hello >"$work/www/hello"
   truncate -s 300M "$work/www/big"
+  truncate -s 100000000 "$work/www/big100"
   head -c 3000000 /dev/urandom >"$work/www/random"
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=front.test -days 1 -keyout "$work/tls.key" -out "$work/tls.crt" 2>/dev/null
   VMESS_TEST_INNER=1 unshare -rnm sh -eu "$0"
@@ -88,31 +89,13 @@ done
 probe="$root/target/debug/examples/probe"
 export OWNER_PID=$$
 
-fails=0
-check() {
-  if sh -c "$2" >/dev/null 2>&1; then echo "ok   $1"; else echo "FAIL $1"; fails=$((fails + 1)); fi
-}
-ticks() { # CPU time of the service and its engine module, in clock ticks
-  for p in $svc $(cat /proc/$svc/task/*/children 2>/dev/null); do
-    sed 's/.*) //' "/proc/$p/stat" 2>/dev/null | awk '{print $12 + $13}'
-  done | awk '{t += $1} END {print t}'
-}
-speed() { # MB/s of 300 MB, the middle of five, and the engine's CPU ms for each 100 MB; $1: down or up
-  before=$(ticks)
-  for i in 1 2 3 4 5; do
-    case $1 in
-      down) curl -s -m 60 -o /dev/null -w '%{speed_download}\n' "http://203.0.113.80:8080/big" ;;
-      up) curl -s -m 60 -o /dev/null -w '%{speed_upload}\n' -H 'Expect:' -T "$work/www/big" "http://203.0.113.80:8081/" ;;
-    esac
-  done | sort -n | awk 'NR == 3 {printf "%.0f", $1 / 1048576}'
-  echo ", CPU ms per 100 MB: $(( ($(ticks) - before) * 1000 / $(getconf CLK_TCK) / 15 ))"
-}
+. "$root/service/tests/lib.sh"
 check "the site is not reachable without the proxy" '! curl -s -m 1 http://203.0.113.80:8080/hello'
 
 rules='{"rules":[{"enabled":true,"list_order":1,"name":"d","outbound":"direct","domain_suffix":["direct.test"]},{"enabled":true,"list_order":2,"name":"b","outbound":"block","domain":["blocked.test"]}]}'
 extra=""
 [ "$mode" = go ] && extra=',"local-proxy-in-vpn":true' # anything the Rust engine leaves to Go
-export SETTINGS="{\"enable-tun\":true,\"chain-status\":\"off\",\"log-level\":\"warn\",\"log-file\":\"/dev/null\",\"tls-fingerprint\":\"hellochrome_155\",\"tun-implementation\":\"system\",\"remote-dns-address\":\"udp://203.0.113.53\",\"direct-dns-address\":\"udp://10.99.0.1\",\"route-rule\":$rules$extra}"
+settings="{\"enable-tun\":true,\"chain-status\":\"off\",\"log-level\":\"warn\",\"log-file\":\"/dev/null\",\"tls-fingerprint\":\"hellochrome_155\",\"tun-implementation\":\"system\",\"remote-dns-address\":\"udp://203.0.113.53\",\"direct-dns-address\":\"udp://10.99.0.1\",\"route-rule\":$rules$extra}"
 client_tls='"tls":{"enabled":true,"insecure":true,"server_name":"front.test","utls":{"enabled":true,"fingerprint":"chrome"}}'
 for way in ${WAYS:-tcp ws grpc}; do
   case $way in
@@ -125,6 +108,9 @@ for way in ${WAYS:-tcp ws grpc}; do
   [ $way = ws ] && [ "$mode" = rust ] && host=vm.test
   export CONFIG="{\"outbounds\":[{\"type\":\"vmess\",\"tag\":\"v\",\"server\":\"$host\",\"uuid\":\"$uuid\",\"packet_encoding\":\"xudp\",$more}]}"
   echo "--- VMess over $way ($mode engine)"
+  # both DNS servers over TCP in one of them
+  export SETTINGS="$settings"
+  [ $way = grpc ] && SETTINGS=$(echo "$settings" | sed 's,udp://,tcp://,g')
   $probe start
   check "web through the proxy" '[ "$(curl -s -m 8 http://203.0.113.80:8080/hello)" = hello ]'
   if [ "$mode" = rust ]; then
@@ -147,8 +133,7 @@ for way in ${WAYS:-tcp ws grpc}; do
     kill $dl 2>/dev/null || true
     check "Traffic: the program, its pid and the name" "grep -q 'connection: curl pid $dl site.test proxy' '$work/streams.log'"
   fi
-  echo "download MB/s: $(speed down)"
-  echo "upload MB/s: $(speed up)"
+  numbers
   $probe stop
   check "the TUN gone" '! ip link show tun-jiyu'
 done

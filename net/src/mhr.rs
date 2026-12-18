@@ -695,6 +695,23 @@ impl Authority {
         Ok(leaf)
     }
 
+    /// The certificate and key (DER) of `name`, for the tests' servers on another TLS library.
+    #[cfg(test)]
+    pub(crate) fn leaf_der(&self, name: &str) -> Result<(Vec<u8>, Vec<u8>), String> {
+        Ok((self.leaf(name)?.to_der().map_err(e)?, self.leaf_key.ec_key().and_then(|k| k.private_key_to_der()).map_err(e)?))
+    }
+
+    /// A TLS server as `name`, for the tests' local ones (`alpn` in wire format).
+    pub fn acceptor(&self, name: &str, alpn: &'static [u8]) -> Result<btls::ssl::SslAcceptor, String> {
+        let mut acceptor = btls::ssl::SslAcceptor::mozilla_intermediate_v5(btls::ssl::SslMethod::tls()).map_err(e)?;
+        let leaf = self.leaf(name)?;
+        acceptor.set_certificate(&leaf).map_err(e)?;
+        acceptor.set_private_key(&self.leaf_key).map_err(e)?;
+        acceptor.add_extra_chain_cert(self.cert.clone()).map_err(e)?;
+        acceptor.set_alpn_select_callback(move |_, offered| btls::ssl::select_next_proto(alpn, offered).ok_or(btls::ssl::AlpnError::NOACK));
+        Ok(acceptor.build())
+    }
+
     /// The CA's certificate, PEM: what an app is to trust.
     pub fn pem(&self) -> Vec<u8> {
         self.cert.to_pem().unwrap_or_default()
@@ -910,12 +927,7 @@ mod tests {
     /// script.googleusercontent.com, whose GET answers the requests it was given. Its address, and how
     /// many script runs it had with how many requests.
     async fn front(ca: &Authority, key: &'static str) -> (SocketAddr, Arc<Mutex<Vec<usize>>>) {
-        let mut acceptor = btls::ssl::SslAcceptor::mozilla_intermediate_v5(btls::ssl::SslMethod::tls()).unwrap();
-        acceptor.set_certificate(&ca.leaf("www.google.com").unwrap()).unwrap();
-        acceptor.set_private_key(&ca.leaf_key).unwrap();
-        acceptor.add_extra_chain_cert(ca.cert.clone()).unwrap();
-        acceptor.set_alpn_select_callback(|_, offered| btls::ssl::select_next_proto(b"\x02h2\x08http/1.1", offered).ok_or(btls::ssl::AlpnError::NOACK));
-        let acceptor = acceptor.build();
+        let acceptor = ca.acceptor("www.google.com", b"\x02h2\x08http/1.1").unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let runs = Arc::new(Mutex::new(Vec::new()));
