@@ -14,10 +14,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, WriteHalf};
 use tokio::net::UdpSocket;
 use tokio::sync::{OnceCell, oneshot};
 
-/// How long a question may take, and when one over UDP is asked again: some networks drop most of the
-/// questions about some names (Argo's, seen in Iran), and soon let one through
+/// How long a question may take
 const ANSWER: Duration = Duration::from_secs(5);
-const AGAIN: Duration = Duration::from_millis(500);
 const DEFAULT: &str = "1.1.1.1";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -242,14 +240,12 @@ impl Client {
         let failed = |e: std::io::Error| format!("{}: {e}", self.server);
         let socket = (self.ways.udp)(to).map_err(failed)?;
         let mut buf = vec![0u8; 65535];
+        socket.send_to(query, to).await.map_err(failed)?;
         loop {
-            socket.send_to(query, to).await.map_err(failed)?;
-            let again = tokio::time::Instant::now() + AGAIN;
-            while let Ok(Ok((n, from))) = tokio::time::timeout_at(again, socket.recv_from(&mut buf)).await {
-                // the answer to this question (its id), not a stray one
-                if from == to && n >= 12 && buf[..2] == query[..2] {
-                    return Ok(buf[..n].to_vec());
-                }
+            let (n, from) = socket.recv_from(&mut buf).await.map_err(failed)?;
+            // the answer to this question (its id), not a stray one
+            if from == to && n >= 12 && buf[..2] == query[..2] {
+                return Ok(buf[..n].to_vec());
             }
         }
     }
@@ -494,22 +490,23 @@ mod tests {
         Client::new(Server::parse(&text).unwrap(), Ways::plain(), crate::tls::hello("chrome"), Tricks::default(), by)
     }
 
-    /// A network that drops a name's questions: asked again soon, the third is answered. No TCP beside it.
+    /// A question goes once, however late its answer; an answer to another is not taken.
     #[tokio::test]
-    async fn udp_asks_again_soon() {
-        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    async fn udp_asks_once() {
+        let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let dns = client(format!("udp://{}", udp.local_addr().unwrap()), None);
+        let server = udp.clone();
         tokio::spawn(async move {
             let mut buf = [0u8; 512];
-            for _ in 0..2 {
-                udp.recv_from(&mut buf).await.unwrap();
-            }
-            let (n, from) = udp.recv_from(&mut buf).await.unwrap();
-            udp.send_to(&answer(&buf[..n], [104, 18, 0, 1]), from).await.unwrap();
+            let (n, from) = server.recv_from(&mut buf).await.unwrap();
+            let mut stray = answer(&buf[..n], [6, 6, 6, 6]);
+            stray[0] ^= 1;
+            server.send_to(&stray, from).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            server.send_to(&answer(&buf[..n], [104, 18, 0, 1]), from).await.unwrap();
         });
-        let start = std::time::Instant::now();
-        assert_eq!(dns.addresses("lossy.test").await, Ok(vec!["104.18.0.1".parse().unwrap()]));
-        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(dns.addresses("slow.test").await, Ok(vec!["104.18.0.1".parse().unwrap()]));
+        assert!(udp.try_recv_from(&mut [0u8; 512]).is_err(), "asked again");
     }
 
     /// Questions at once on one connection, answered out of order; a new one after the server closed it.

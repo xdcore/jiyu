@@ -1,5 +1,15 @@
 # What the engine's tests share (wg.sh, vmess.sh, mhr.sh), sourced in their namespace: $svc is the service
 fails=0
+# a desktop's firewall, as ufw's: what comes in is dropped, but the loopback's and the answers
+nft -f - <<'RULES'
+table inet firewall {
+	chain input {
+		type filter hook input priority 0; policy drop;
+		iif "lo" accept
+		ct state established,related accept
+	}
+}
+RULES
 check() {
   if sh -c "$2" >/dev/null 2>&1; then echo "ok   $1"; else echo "FAIL $1"; fails=$((fails + 1)); fi
 }

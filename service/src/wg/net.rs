@@ -25,7 +25,7 @@ fn marker() -> std::path::PathBuf {
     data_dir().join("rust-engine.on")
 }
 
-fn run(program: &str, args: &[&str]) -> Result<(), String> {
+pub(super) fn run(program: &str, args: &[&str]) -> Result<(), String> {
     let output = Command::new(program).args(args).stdin(Stdio::null()).output().map_err(|e| format!("{program}: {e}"))?;
     if !output.status.success() {
         return Err(format!("{program} {}: {}", args.join(" "), String::from_utf8_lossy(&output.stderr).trim()));

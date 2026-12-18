@@ -1,7 +1,7 @@
 //! Jiyu TUN: what a TUN's apps open, taken by this process. TCP is the kernel's: each connection's
-//! packets are rewritten to a listener of ours on the TUN's own address and written back into the TUN,
-//! and the listener's replies are rewritten back (as sing-tun's system stack), so the kernel does all
-//! of TCP. UDP is ours: each flow's datagrams, whole, to whoever takes the flow, its replies written as
+//! packets are rewritten to a listener of ours and written into the TUN it is on, and the listener's
+//! replies are rewritten back (as sing-tun's system stack), so the kernel does all of TCP. That TUN is
+//! another, in a network namespace of its own, where the host has a firewall: it would drop them. UDP is ours: each flow's datagrams, whole, to whoever takes the flow, its replies written as
 //! packets. Where no listener can be had, the smoltcp stack (`stack.rs`) takes the TCP instead.
 
 use crate::packet::{self, TCP, UDP};
@@ -22,12 +22,12 @@ const FIRST_PORT: u16 = 10000;
 /// Datagrams waiting for a UDP flow's taker; past them, dropped as a full network would
 const UDP_QUEUE: usize = 256;
 
-/// What a rewritten packet now is: either way it goes back into the TUN.
-#[derive(Debug, PartialEq, Eq)]
+/// Which way a packet goes: which TUN gave it says so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Way {
-    /// an app's, now to the listener
+    /// an app's, to the listener
     Out,
-    /// the listener's reply, now from the address the app asked for
+    /// the listener's reply, as from the address the app asked for
     Back,
 }
 
@@ -102,14 +102,14 @@ impl Drop for Tcp {
 }
 
 impl Tcp {
-    /// A listener on the TUN's IPv4 `address`, whose subnet holds the next address too (a /30 or wider):
+    /// On a `listener` at a TUN's IPv4 address, whose subnet holds the next address too (a /30 or wider):
     /// the kernel sees each connection from that one. Its connections come out of the receiver.
     // shortcut: IPv4 only (the engine's TUN has no IPv6 where it takes TCP); add a v6 listener when one does
-    pub fn bind(address: Ipv4Addr) -> io::Result<(Tcp, mpsc::UnboundedReceiver<Accepted>)> {
+    pub fn new(listener: std::net::TcpListener) -> io::Result<(Tcp, mpsc::UnboundedReceiver<Accepted>)> {
+        let SocketAddr::V4(at) = listener.local_addr()? else { return Err(io::Error::other("Jiyu TUN's listener is not on IPv4")) };
+        let (address, port) = (*at.ip(), at.port());
         let fake = Ipv4Addr::from_bits(address.to_bits().wrapping_add(1));
-        let listener = std::net::TcpListener::bind((address, 0))?;
         listener.set_nonblocking(true)?;
-        let port = listener.local_addr()?.port();
         let listener = tokio::net::TcpListener::from_std(listener)?;
         let table = Arc::new(Mutex::new(Table::default()));
         let (taken, accepted) = mpsc::unbounded_channel();
@@ -136,11 +136,10 @@ impl Tcp {
         Ok((Tcp { address, fake, port, table, accept }, accepted))
     }
 
-    /// Rewrites a packet the TUN gave, when it is IPv4 TCP: an app's to the listener, the listener's
-    /// back to its app. `partial`: its TCP checksum is only the pseudo header's sum, the rest left to the
-    /// kernel (a TUN's checksum offload). None: not one to rewrite (another protocol, IPv6, a fragment, a
-    /// reply of none).
-    pub fn rewrite(&self, packet: &mut [u8], partial: bool) -> Option<Way> {
+    /// Rewrites a packet, when it is IPv4 TCP: an app's to the listener, the listener's back to its app.
+    /// `partial`: its TCP checksum is only the pseudo header's sum, the rest left to the kernel (a TUN's
+    /// checksum offload). None: not one to rewrite (another protocol, IPv6, a fragment, a reply of none).
+    pub fn rewrite(&self, packet: &mut [u8], partial: bool, way: Way) -> Option<()> {
         if packet.len() < 20 || packet[0] >> 4 != 4 || packet[9] != TCP {
             return None;
         }
@@ -156,22 +155,25 @@ impl Tcp {
         dst.set_port(port(2));
         let flags = packet[ihl + 13];
         let (syn, end) = (flags & 0x12 == 0x02, flags & 0x05 != 0);
-        let (way, from, to) = {
+        let (from, to) = {
             let mut t = self.table.lock().unwrap();
-            if *src.ip() == self.address && src.port() == self.port {
-                if *dst.ip() != self.fake {
-                    return None;
+            match way {
+                Way::Back => {
+                    if *src.ip() != self.address || src.port() != self.port || *dst.ip() != self.fake {
+                        return None;
+                    }
+                    let e = t.by_port.get_mut(&dst.port())?;
+                    e.seen = Instant::now();
+                    e.ended |= end;
+                    (e.dst, e.src)
                 }
-                let e = t.by_port.get_mut(&dst.port())?;
-                e.seen = Instant::now();
-                e.ended |= end;
-                (Way::Back, e.dst, e.src)
-            } else {
-                let port = t.port(src, dst, syn)?;
-                if end {
-                    t.by_port.get_mut(&port)?.ended = true;
+                Way::Out => {
+                    let port = t.port(src, dst, syn)?;
+                    if end {
+                        t.by_port.get_mut(&port)?.ended = true;
+                    }
+                    (SocketAddrV4::new(self.fake, port), SocketAddrV4::new(self.address, self.port))
                 }
-                (Way::Out, SocketAddrV4::new(self.fake, port), SocketAddrV4::new(self.address, self.port))
             }
         };
         let mut old = [0u8; 12];
@@ -191,7 +193,7 @@ impl Tcp {
         packet[c..c + 2].copy_from_slice(&tcp_check.to_be_bytes());
         packet[12..20].copy_from_slice(&new[..8]);
         packet[ihl..ihl + 4].copy_from_slice(&new[8..]);
-        Some(way)
+        Some(())
     }
 }
 
@@ -327,53 +329,57 @@ mod tests {
 
     #[tokio::test]
     async fn a_connection_goes_to_the_listener_and_back() {
-        let (nat, _) = Tcp::bind(Ipv4Addr::LOCALHOST).unwrap();
+        let (nat, _) = Tcp::new(std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap()).unwrap();
         let app: SocketAddrV4 = "127.0.0.1:40000".parse().unwrap();
         let server: SocketAddrV4 = "1.2.3.4:443".parse().unwrap();
         let mut syn = tcp(app, server, 0x02, b"");
-        assert_eq!(nat.rewrite(&mut syn, false), Some(Way::Out));
+        nat.rewrite(&mut syn, false, Way::Out).unwrap();
         checks(&syn);
         let listener = SocketAddr::from((Ipv4Addr::LOCALHOST, nat.port));
         assert_eq!(ends(&syn), ("127.0.0.2:10000".parse().unwrap(), listener));
         // the listener's reply, with data
         let mut reply = tcp(SocketAddrV4::new(Ipv4Addr::LOCALHOST, nat.port), "127.0.0.2:10000".parse().unwrap(), 0x12, b"hi there");
-        assert_eq!(nat.rewrite(&mut reply, false), Some(Way::Back));
+        nat.rewrite(&mut reply, false, Way::Back).unwrap();
         checks(&reply);
         assert_eq!(ends(&reply), (server.into(), app.into()));
         // the same connection keeps its port; another gets the next
         let mut ack = tcp(app, server, 0x10, b"odd");
-        nat.rewrite(&mut ack, false);
+        nat.rewrite(&mut ack, false, Way::Out);
         checks(&ack);
         assert_eq!(ends(&ack).0.port(), 10000);
         let mut other = tcp("127.0.0.1:40001".parse().unwrap(), server, 0x02, b"");
-        nat.rewrite(&mut other, false);
+        nat.rewrite(&mut other, false, Way::Out);
         assert_eq!(ends(&other).0.port(), 10001);
         // its checksum left to the kernel: the pseudo header's sum follows the addresses
         let mut partial = tcp(app, server, 0x10, b"data");
         let sum = valid_sum(&[], &pseudo(&partial));
         partial[36..38].copy_from_slice(&sum.to_be_bytes());
-        nat.rewrite(&mut partial, true);
+        nat.rewrite(&mut partial, true, Way::Out);
         assert_eq!(u16::from_be_bytes([partial[36], partial[37]]), valid_sum(&[], &pseudo(&partial)));
         // ended, the same 4-tuple's new SYN gets a new port
         let mut fin = tcp(app, server, 0x11, b"");
-        nat.rewrite(&mut fin, false);
+        nat.rewrite(&mut fin, false, Way::Out);
         let mut again = tcp(app, server, 0x02, b"");
-        nat.rewrite(&mut again, false);
+        nat.rewrite(&mut again, false, Way::Out);
         assert_eq!(ends(&again).0.port(), 10002);
         // a reply to a port nobody has, and UDP: not rewritten
         let mut stray = tcp(SocketAddrV4::new(Ipv4Addr::LOCALHOST, nat.port), "127.0.0.2:20000".parse().unwrap(), 0x10, b"");
-        assert_eq!(nat.rewrite(&mut stray, false), None);
+        assert_eq!(nat.rewrite(&mut stray, false, Way::Back), None);
+        // an app's own connection from the listener's port number is the app's
+        let mut same = tcp(SocketAddrV4::new(Ipv4Addr::LOCALHOST, nat.port), server, 0x02, b"");
+        nat.rewrite(&mut same, false, Way::Out).unwrap();
+        assert_eq!(ends(&same), ("127.0.0.2:10003".parse().unwrap(), listener));
         let mut udp = packet::udp("127.0.0.1".parse().unwrap(), 5000, "1.1.1.1".parse().unwrap(), 53, b"q").unwrap();
-        assert_eq!(nat.rewrite(&mut udp, false), None);
+        assert_eq!(nat.rewrite(&mut udp, false, Way::Out), None);
     }
 
     #[tokio::test]
     async fn the_kernel_hands_the_connection_over() {
         // the listener's side of a real connection: the kernel sees it from the fake address
-        let (nat, mut accepted) = Tcp::bind(Ipv4Addr::LOCALHOST).unwrap();
+        let (nat, mut accepted) = Tcp::new(std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap()).unwrap();
         let app: SocketAddrV4 = "127.0.0.1:40000".parse().unwrap();
         let mut syn = tcp(app, "9.9.9.9:80".parse().unwrap(), 0x02, b"");
-        nat.rewrite(&mut syn, false);
+        nat.rewrite(&mut syn, false, Way::Out);
         // a real socket bound where the rewrite says the app is: 127.0.0.2:10000
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
         socket.bind("127.0.0.2:10000".parse().unwrap()).unwrap();
