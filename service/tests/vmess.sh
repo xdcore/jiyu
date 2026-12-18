@@ -4,6 +4,7 @@
 # and a web server in one network namespace; the service, driven by examples/probe.rs, in another.
 # Usage: service/tests/vmess.sh [go]   (go: the same proxies on the Go engine module)
 # SERVICE_BIN: another build of the service (target/release/jiyu-service, for the numbers)
+# WAYS: only these of "tcp ws grpc"
 set -eu
 if [ "${VMESS_TEST_INNER:-}" != 1 ]; then
   cd "$(dirname "$0")/../.."
@@ -58,6 +59,8 @@ $S python3 -I "$helpers" dns 10.99.0.1 direct.test=192.0.2.7 &
 bg="$bg $!"
 $S python3 -I -m http.server --bind 203.0.113.80 -d "$work/www" 8080 2>"$work/http.log" >/dev/null &
 bg="$bg $!"
+$S python3 -I "$helpers" sink 203.0.113.80 8081 &
+bg="$bg $!"
 uuid=b831381d-6324-4d53-ad4f-8cda48b30811
 user="\"users\":[{\"uuid\":\"$uuid\",\"alterId\":0}]"
 tls() { echo "\"tls\":{\"enabled\":true,\"alpn\":[\"$1\"],\"certificate_path\":\"$work/tls.crt\",\"key_path\":\"$work/tls.key\"}"; }
@@ -94,10 +97,15 @@ ticks() { # CPU time of the service and its engine module, in clock ticks
     sed 's/.*) //' "/proc/$p/stat" 2>/dev/null | awk '{print $12 + $13}'
   done | awk '{t += $1} END {print t}'
 }
-speed() { # MB/s of a 300 MB download, and the engine's CPU ms for each 100 MB
+speed() { # MB/s of 300 MB, the middle of five, and the engine's CPU ms for each 100 MB; $1: down or up
   before=$(ticks)
-  mb=$(curl -s -m 60 -o /dev/null -w '%{speed_download}' "http://203.0.113.80:8080/big" | awk '{printf "%.0f", $1 / 1048576}')
-  echo "$mb, CPU ms per 100 MB: $(( ($(ticks) - before) * 1000 / $(getconf CLK_TCK) / 3 ))"
+  for i in 1 2 3 4 5; do
+    case $1 in
+      down) curl -s -m 60 -o /dev/null -w '%{speed_download}\n' "http://203.0.113.80:8080/big" ;;
+      up) curl -s -m 60 -o /dev/null -w '%{speed_upload}\n' -H 'Expect:' -T "$work/www/big" "http://203.0.113.80:8081/" ;;
+    esac
+  done | sort -n | awk 'NR == 3 {printf "%.0f", $1 / 1048576}'
+  echo ", CPU ms per 100 MB: $(( ($(ticks) - before) * 1000 / $(getconf CLK_TCK) / 15 ))"
 }
 check "the site is not reachable without the proxy" '! curl -s -m 1 http://203.0.113.80:8080/hello'
 
@@ -106,7 +114,7 @@ extra=""
 [ "$mode" = go ] && extra=',"local-proxy-in-vpn":true' # anything the Rust engine leaves to Go
 export SETTINGS="{\"enable-tun\":true,\"chain-status\":\"off\",\"log-level\":\"warn\",\"log-file\":\"/dev/null\",\"tls-fingerprint\":\"hellochrome_155\",\"tun-implementation\":\"system\",\"remote-dns-address\":\"udp://203.0.113.53\",\"direct-dns-address\":\"udp://10.99.0.1\",\"route-rule\":$rules$extra}"
 client_tls='"tls":{"enabled":true,"insecure":true,"server_name":"front.test","utls":{"enabled":true,"fingerprint":"chrome"}}'
-for way in tcp ws grpc; do
+for way in ${WAYS:-tcp ws grpc}; do
   case $way in
     tcp) more='"server_port":1001,"security":"auto","authenticated_length":true' ;;
     ws) more="\"server_port\":1002,\"security\":\"auto\",$client_tls,$ws,\"headers\":{\"Host\":\"front.test\"}}" ;;
@@ -128,6 +136,7 @@ for way in tcp ws grpc; do
     check "its address routed direct" 'ip route get 192.0.2.7 | grep -q "dev v0"'
     check "a blocked name refused" 'dig +tries=1 +time=3 @172.19.0.53 blocked.test | grep -q REFUSED'
     check "twenty downloads at once, whole" "for i in \$(seq 20); do curl -s -m 30 http://203.0.113.80:8080/random -o '$work/d'\$i & done; wait; for i in \$(seq 20); do cmp '$work/d'\$i '$work/www/random' || exit 1; done"
+    check "ten uploads at once, whole" "want=\"3000000 \$(python3 -I -c 'import sys, zlib; print(zlib.crc32(open(sys.argv[1], \"rb\").read()))' '$work/www/random')\"; for i in \$(seq 10); do curl -s -m 30 -H 'Expect:' -T '$work/www/random' http://203.0.113.80:8081/check -o '$work/u'\$i & done; wait; for i in \$(seq 10); do [ \"\$(cat '$work/u'\$i)\" = \"\$want\" ] || exit 1; done"
     check "a closed port ends the connection" 'timeout 5 sh -c "! curl -s http://203.0.113.80:9/"'
     rm -f "$work/slow"
     curl -s --limit-rate 30k -o "$work/slow" http://203.0.113.80:8080/big &
@@ -138,7 +147,8 @@ for way in tcp ws grpc; do
     kill $dl 2>/dev/null || true
     check "Traffic: the program, its pid and the name" "grep -q 'connection: curl pid $dl site.test proxy' '$work/streams.log'"
   fi
-  echo "download MB/s: $(speed)"
+  echo "download MB/s: $(speed down)"
+  echo "upload MB/s: $(speed up)"
   $probe stop
   check "the TUN gone" '! ip link show tun-jiyu'
 done

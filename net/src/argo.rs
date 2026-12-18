@@ -598,7 +598,7 @@ impl Session {
             };
             Transport::WebSocket { path: conn.ws_path.clone(), host, headers: conn.headers.clone() }
         };
-        let client = vmess::Client::new(&conn.uuid, "auto", false)?;
+        let client = vmess::Client::new(&conn.uuid, "auto", false, true)?;
         Ok(Session { client, way: Outbound::new(vec![SocketAddr::new(ip, conn.port)], Some(tls), transport, reach.dial.clone()), conn, hello: o.hello })
     }
 

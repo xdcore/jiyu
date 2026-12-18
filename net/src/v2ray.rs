@@ -13,7 +13,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufStream, ReadBuf};
 
 /// sing-box's DefaultBrowserAgent, where the options have no User-Agent
 pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36";
@@ -25,6 +25,11 @@ const PING: Duration = Duration::from_secs(20);
 const PONG: Duration = Duration::from_secs(10);
 /// A WebSocket message's data at most
 const MESSAGE: usize = 16 << 10;
+/// A gRPC message's data at most: the message in one HTTP/2 frame
+const GUN_MESSAGE: usize = MESSAGE - 16;
+/// The socket's reads and writes under TLS (a WebSocket's reads without it): a busy connection's
+/// records go some at a time, not each in a system call or two of its own
+const BATCH: usize = 64 << 10;
 const WINDOW: u32 = 4 << 20;
 
 pub trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -90,8 +95,12 @@ impl Outbound {
                     continue;
                 }
             };
-            let Some(tls) = &self.tls else { return Ok(Box::new(tcp)) };
-            match crate::tls::connect_alpn(tls.tricks.wrap(tcp), &tls.server_name, tls.hello, tls.insecure, alpn).await {
+            let Some(tls) = &self.tls else {
+                // what reads TCP bare has a buffer of its own
+                return Ok(if self.transport == Transport::Tcp { Box::new(tcp) } else { Box::new(BufReader::with_capacity(BATCH, tcp)) });
+            };
+            // above the tricks: they still see a write for each flush
+            match crate::tls::connect_alpn(BufStream::with_capacity(BATCH, BATCH, tls.tricks.wrap(tcp)), &tls.server_name, tls.hello, tls.insecure, alpn).await {
                 Ok(stream) => return Ok(Box::new(stream)),
                 Err(e) => failed = e,
             }
@@ -124,7 +133,7 @@ impl Outbound {
             .body(())
             .map_err(other)?;
         let (answer, send) = sender.send_request(request, false).map_err(other)?;
-        Ok(Box::new(Gun { answer: Some(answer), receive: None, send, data: BytesMut::new(), left: 0, _open: open }))
+        Ok(Box::new(Gun { answer: Some(answer), receive: None, send, data: Bytes::new(), left: 0, _open: open }))
     }
 }
 
@@ -186,14 +195,14 @@ struct Gun {
     answer: Option<h2::client::ResponseFuture>,
     receive: Option<h2::RecvStream>,
     send: h2::SendStream<Bytes>,
-    data: BytesMut,
+    data: Bytes,
     /// what is left of the message being read
     left: usize,
     _open: Arc<()>,
 }
 
 /// A message's header in `data`, taken off it: its data's length. None: not all there yet.
-fn gun_header(data: &mut BytesMut) -> io::Result<Option<usize>> {
+fn gun_header(data: &mut Bytes) -> io::Result<Option<usize>> {
     let (mut length, mut shift) = (0usize, 0);
     if data.len() < 5 {
         return Ok(None);
@@ -251,7 +260,8 @@ impl AsyncRead for Gun {
                 Some(data) => {
                     let data = data.map_err(other)?;
                     let _ = receive.flow_control().release_capacity(data.len());
-                    s.data.extend_from_slice(&data);
+                    // a message's header may be cut between two
+                    s.data = if s.data.is_empty() { data } else { [&s.data[..], &data].concat().into() };
                 }
                 None => {
                     s.receive = None;
@@ -268,7 +278,7 @@ impl AsyncWrite for Gun {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let data = &buf[..buf.len().min(MESSAGE)];
+        let data = &buf[..buf.len().min(GUN_MESSAGE)];
         let mut varint = Vec::with_capacity(3);
         let mut n = data.len();
         while n >= 0x80 {
@@ -311,6 +321,8 @@ pub struct WebSocket<S> {
     /// what is left of the message being read
     left: u64,
     out: BytesMut,
+    /// random bytes not used yet, the next frames' masks
+    masks: BytesMut,
     closed: bool,
 }
 
@@ -361,13 +373,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
         if !head.lines().filter_map(|l| l.split_once(':')).any(|(n, v)| n.eq_ignore_ascii_case("sec-websocket-accept") && v.trim() == wanted) {
             return Err(other("WebSocket: the server's answer is not to this request"));
         }
-        Ok(WebSocket { io, read, left: 0, out: BytesMut::new(), closed: false })
+        Ok(WebSocket { io, read, left: 0, out: BytesMut::new(), masks: BytesMut::new(), closed: false })
     }
 
     /// A message of one frame, put where it goes out next.
     fn frame(&mut self, opcode: u8, data: &[u8]) {
-        let mut mask = [0u8; 4];
-        let _ = getrandom::fill(&mut mask);
+        // random bytes for many frames at a time: a draw each was a seventh of an upload's CPU time
+        if self.masks.is_empty() {
+            let mut random = [0u8; 256];
+            let _ = getrandom::fill(&mut random);
+            self.masks.extend_from_slice(&random);
+        }
+        let mask: [u8; 4] = self.masks.split_to(4)[..].try_into().unwrap();
         self.out.extend_from_slice(&[0x80 | opcode]);
         match data.len() {
             n @ 0..=125 => self.out.extend_from_slice(&[0x80 | n as u8]),
@@ -379,8 +396,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
         self.out.extend_from_slice(&mask);
         let start = self.out.len();
         self.out.extend_from_slice(data);
-        for (i, b) in self.out[start..].iter_mut().enumerate() {
-            *b ^= mask[i % 4];
+        let (words, rest) = self.out[start..].as_chunks_mut::<4>();
+        for word in words {
+            *word = (u32::from_ne_bytes(*word) ^ u32::from_ne_bytes(mask)).to_ne_bytes();
+        }
+        for (b, m) in rest.iter_mut().zip(mask) {
+            *b ^= m;
         }
     }
 
@@ -400,18 +421,35 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WebSocket<S> {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         let s = self.get_mut();
         loop {
-            if s.left > 0 && !s.read.is_empty() {
-                let n = usize::try_from(s.left).unwrap_or(usize::MAX).min(s.read.len()).min(buf.remaining());
-                buf.put_slice(&s.read[..n]);
-                s.read.advance(n);
+            if s.left > 0 {
+                let most = usize::try_from(s.left).unwrap_or(usize::MAX).min(buf.remaining());
+                let n = if s.read.is_empty() {
+                    // the message's data straight to the caller
+                    let mut part = buf.take(most);
+                    ready!(Pin::new(&mut s.io).poll_read(cx, &mut part))?;
+                    let n = part.filled().len();
+                    if n == 0 && most > 0 {
+                        return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+                    }
+                    // SAFETY: `part` is buf's own unfilled room, n bytes of it filled
+                    unsafe { buf.assume_init(n) };
+                    buf.advance(n);
+                    n
+                } else {
+                    let n = most.min(s.read.len());
+                    buf.put_slice(&s.read[..n]);
+                    s.read.advance(n);
+                    n
+                };
                 s.left -= n as u64;
                 return Poll::Ready(Ok(()));
             }
             if s.closed {
                 return Poll::Ready(Ok(()));
             }
-            // a frame's header, once all of it is there
-            if s.left == 0 && s.read.len() >= 2 {
+            // a frame's header, once all of it is there, and a control frame's data
+            let mut wanted = 2;
+            if s.read.len() >= 2 {
                 let (opcode, short) = (s.read[0] & 0x0f, s.read[1] & 0x7f);
                 if s.read[1] & 0x80 != 0 {
                     return Poll::Ready(Err(other("WebSocket: a masked frame from the server")));
@@ -421,6 +459,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WebSocket<S> {
                     127 => 10,
                     _ => 2,
                 };
+                wanted = header;
                 if s.read.len() >= header {
                     let length = match short {
                         126 => u64::from(u16::from_be_bytes([s.read[2], s.read[3]])),
@@ -436,6 +475,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WebSocket<S> {
                         return Poll::Ready(Err(other("WebSocket: a control frame too long")));
                     }
                     let whole = header + length as usize;
+                    wanted = whole;
                     if s.read.len() >= whole {
                         let frame = s.read.split_to(whole);
                         match opcode {
@@ -443,7 +483,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WebSocket<S> {
                             9 => {
                                 s.frame(10, &frame[header..]);
                                 // what does not go now goes with the next message
-                                let _ = s.drain(cx)?;
+                                if s.drain(cx)?.is_ready() {
+                                    let _ = Pin::new(&mut s.io).poll_flush(cx)?;
+                                }
                             }
                             _ => {}
                         }
@@ -451,34 +493,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WebSocket<S> {
                     }
                 }
             }
-            s.read.reserve(MESSAGE);
-            let n = ready!(tokio_read(Pin::new(&mut s.io), cx, &mut s.read))?;
-            if n == 0 {
-                s.closed = true;
-                if s.left > 0 {
-                    return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
-                }
-            }
+            // no more than the header: what follows it goes straight to the caller
+            let mut space = [0u8; 10 + 125];
+            let mut header = ReadBuf::new(&mut space[..wanted - s.read.len()]);
+            ready!(Pin::new(&mut s.io).poll_read(cx, &mut header))?;
+            s.closed = header.filled().is_empty();
+            s.read.extend_from_slice(header.filled());
         }
     }
-}
-
-/// One read into `to`'s spare room.
-fn tokio_read<S: AsyncRead>(io: Pin<&mut S>, cx: &mut Context<'_>, to: &mut BytesMut) -> Poll<io::Result<usize>> {
-    let mut space = [std::mem::MaybeUninit::uninit(); MESSAGE];
-    let mut buf = ReadBuf::uninit(&mut space);
-    ready!(io.poll_read(cx, &mut buf))?;
-    to.extend_from_slice(buf.filled());
-    Poll::Ready(Ok(buf.filled().len()))
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WebSocket<S> {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         let s = self.get_mut();
         ready!(s.drain(cx))?;
-        let data = &buf[..buf.len().min(MESSAGE)];
-        if !data.is_empty() {
-            s.frame(2, data);
+        let data = &buf[..buf.len().min(BATCH)];
+        for message in data.chunks(MESSAGE) {
+            s.frame(2, message);
         }
         // sent now as far as it goes; the rest before the next message, or at the flush
         let _ = s.drain(cx)?;
@@ -511,17 +542,17 @@ mod tests {
 
     #[test]
     fn gun_headers_come_in_pieces() {
-        let mut data = BytesMut::from(&[0, 0, 0, 0, 0, 0, 0, 0, 1, 3, 0x0a, 0x80][..]);
+        let mut data = Bytes::from_static(&[0, 0, 0, 0, 0, 0, 0, 0, 1, 3, 0x0a, 0x80]);
         assert_eq!(gun_header(&mut data).unwrap(), Some(0), "an empty message");
         assert_eq!(gun_header(&mut data).unwrap(), None);
-        data.extend_from_slice(&[0x02, 9]);
+        data = [&data[..], &[0x02, 9]].concat().into();
         assert_eq!((gun_header(&mut data).unwrap(), &data[..]), (Some(256), &[9][..]));
     }
 
     #[tokio::test]
     async fn a_websocket_reads_fragments_and_answers_pings() {
         let (client, mut server) = tokio::io::duplex(1 << 16);
-        let mut ws = WebSocket { io: client, read: BytesMut::new(), left: 0, out: BytesMut::new(), closed: false };
+        let mut ws = WebSocket { io: client, read: BytesMut::new(), left: 0, out: BytesMut::new(), masks: BytesMut::new(), closed: false };
         // "he" + a ping "p" + "llo", then a close
         server.write_all(&[0x02, 2, b'h', b'e', 0x89, 1, b'p', 0x80, 3, b'l', b'l', b'o', 0x88, 0]).await.unwrap();
         let mut got = Vec::new();
@@ -534,5 +565,20 @@ mod tests {
         let mut message = [0u8; 8 + 300];
         server.read_exact(&mut message).await.unwrap();
         assert_eq!((&message[..4], message[8 + 299] ^ message[4 + 3]), (&[0x82, 0xfe, 1, 44][..], 7));
+        // a long write in messages of 16 KB, each with a mask of its own, an odd end masked too
+        let long: Vec<u8> = (0..40003u32).map(|i| (i >> 3) as u8).collect();
+        ws.write_all(&long).await.unwrap();
+        let (mut sent, mut masks) = (Vec::new(), Vec::new());
+        while sent.len() < long.len() {
+            let mut header = [0u8; 8];
+            server.read_exact(&mut header).await.unwrap();
+            assert_eq!(header[..2], [0x82, 0xfe]);
+            let mut data = vec![0u8; usize::from(u16::from_be_bytes([header[2], header[3]]))];
+            server.read_exact(&mut data).await.unwrap();
+            sent.extend(data.iter().enumerate().map(|(i, b)| b ^ header[4 + i % 4]));
+            masks.push(header[4..].to_vec());
+        }
+        assert!(sent == long);
+        assert!(masks.len() == 3 && masks[0] != masks[1] && masks[1] != masks[2], "{masks:?}");
     }
 }

@@ -11,7 +11,7 @@ use jiyu_net::tunsafe;
 use super::plan::{Peer, Plan, Transport};
 use super::rules::{self, Action, Rule};
 use super::proxy::Carrier;
-use super::tun::Tun;
+use super::tun::{Tun, partial_checksum};
 use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
 use std::collections::HashMap;
@@ -611,7 +611,9 @@ impl Shared {
     }
 
     /// A packet from the TUN: a lookup to the engine's DNS answered here, anything else to the server.
-    async fn outgoing(self: &Arc<Self>, packet: &[u8]) {
+    async fn outgoing(self: &Arc<Self>, raw: &mut [u8]) {
+        let (header, packet) = raw.split_at_mut(self.tun.header);
+        let packet = &mut *packet;
         let parsed = packet::parse(packet);
         if let Some(p) = &parsed {
             if p.flow.protocol == packet::UDP && p.flow.dst == DNS_IP && p.flow.dst_port == 53 {
@@ -635,12 +637,12 @@ impl Shared {
         }
         // the kernel's TCP: back into the TUN, rewritten; nothing else is carried
         if let Some(tcp) = &self.kernel {
-            let mut rewritten = packet.to_vec();
-            match (tcp.rewrite(&mut rewritten), &parsed) {
-                (Some(jiyu_net::tun::Way::Back), _) => self.stats.incoming(&rewritten),
-                (Some(jiyu_net::tun::Way::Out), Some(p)) => self.stats.outgoing(p.flow, packet.len(), p.tcp_end),
+            let seen = parsed.map(|p| (p.flow, p.tcp_end));
+            match (tcp.rewrite(packet, partial_checksum(header)), seen) {
+                (Some(jiyu_net::tun::Way::Back), _) => self.stats.incoming(packet),
+                (Some(jiyu_net::tun::Way::Out), Some((flow, end))) => self.stats.outgoing(flow, packet.len(), end),
                 // UDP refused at once, so QUIC falls back to TCP without waiting
-                (None, Some(p)) if p.flow.protocol == packet::UDP => {
+                (None, Some((flow, _))) if flow.protocol == packet::UDP => {
                     if let Some(refused) = packet::port_unreachable(packet) {
                         let _ = self.tun.write(&refused).await;
                     }
@@ -648,7 +650,7 @@ impl Shared {
                 }
                 _ => return,
             }
-            let _ = self.tun.write(&rewritten).await;
+            let _ = self.tun.write_back(raw).await;
             return;
         }
         if let Some(p) = &parsed {
@@ -774,7 +776,10 @@ async fn exchange(server: SocketAddr, query: &[u8], direct: bool) -> Option<Vec<
 
 impl Running {
     pub async fn start(plan: Plan) -> Result<Running, String> {
-        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("jiyu-wg").enable_all().build().map_err(|e| format!("the engine's threads: {e}"))?;
+        // a proxy's connections and the TUN's packets take turns on one thread: what comes meanwhile goes on
+        // in fewer, bigger packets, for half the CPU time of two threads that wake each other for each
+        let workers = if plan.proxy.is_some() { 1 } else { 2 };
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(workers).thread_name("jiyu-wg").enable_all().build().map_err(|e| format!("the engine's threads: {e}"))?;
         let mut threads = Threads(Some(runtime));
         let started = threads.0.as_ref().map(|r| r.spawn(Self::start_on(plan))).expect("the runtime").await;
         match started {
@@ -826,7 +831,8 @@ impl Running {
         let tunn = new_tunn(&keys)?;
         // a TUN left by an engine that died
         net::down();
-        let tun = Tun::open(TUN).map_err(|e| format!("TUN: {e}"))?;
+        let takes_tcp = mhr.is_some() || proxy.is_some();
+        let tun = Tun::open(TUN, takes_tcp).map_err(|e| format!("TUN: {e}"))?;
         let mut netlink = Netlink::open()?;
         let v6 = match net::up(&plan.addresses, plan.mtu, &plan.rules, &mut netlink) {
             Ok(v6) => v6,
@@ -854,9 +860,14 @@ impl Running {
             IpAddr::V6(_) => None,
         });
         let (mut kernel, mut stack_in, mut stack, mut by_kernel, mut by_stack) = (None, None, None, None, None);
-        if mhr.is_some() || proxy.is_some() {
+        if takes_tcp {
             match tun_v4.map(jiyu_net::tun::Tcp::bind) {
-                Some(Ok((tcp, accepted))) => (kernel, by_kernel) = (Some(tcp), Some(accepted)),
+                Some(Ok((tcp, accepted))) => {
+                    if let Err(e) = tun.offload() {
+                        eprintln!("{}: the TUN's offloads: {e}", crate::SERVICE);
+                    }
+                    (kernel, by_kernel) = (Some(tcp), Some(accepted));
+                }
                 bound => {
                     if let Some(Err(e)) = bound {
                         eprintln!("{}: Jiyu TUN's listener: {e}; the engine's own stack takes the TCP", crate::SERVICE);
@@ -1050,12 +1061,13 @@ impl Running {
         {
             let (shared, mut stop, ended_tx) = (shared.clone(), stop_rx.clone(), ended_tx.clone());
             tasks.push(tokio::spawn(async move {
-                let mut buf = vec![0u8; 65536];
+                let mut buf = vec![0u8; 65536 + shared.tun.header];
                 loop {
                     tokio::select! {
                         _ = stop.changed() => return,
                         r = shared.tun.read(&mut buf) => match r {
-                            Ok(n) => shared.outgoing(&buf[..n]).await,
+                            Ok(n) if n < shared.tun.header => {}
+                            Ok(n) => shared.outgoing(&mut buf[..n]).await,
                             Err(e) => {
                                 shared.say(4, format!("TUN: {e}"));
                                 let _ = ended_tx.send(true);

@@ -1,6 +1,6 @@
 [package]
 name = "jiyu-net"
-version = "0.9.3"
+version = "0.9.4"
 edition = "2024"
 
 # The network code both the UI and the VPN service run: Chrome's TLS, WireGuard's UDP noise,

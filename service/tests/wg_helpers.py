@@ -3,12 +3,15 @@
   relay ADDRESS PORT WG_PORT [CERT KEY]
                                 TunSafe's WireGuard over TCP on ADDRESS:PORT, to WireGuard's UDP port;
                                 with CERT and KEY in TLS (Proton's Stealth), the client's SNI logged
+  sink ADDRESS PORT             an HTTP server that takes uploads and answers how many bytes came and
+                                their CRC-32
 """
 import socket
 import ssl
 import struct
 import sys
 import threading
+import zlib
 
 
 def read(conn, size):
@@ -114,5 +117,31 @@ def relay(address, port, wg_port, cert=None, key=None):
         threading.Thread(target=tunsafe, args=(conn, int(wg_port)), daemon=True).start()
 
 
+def sink(address, port):
+    def take(conn):
+        data, buf = b"", bytearray(1 << 20)
+        while b"\r\n\r\n" not in data:
+            data += conn.recv(65536)
+        head, body = data.split(b"\r\n\r\n", 1)
+        size = int(head.lower().split(b"content-length:")[1].split()[0])
+        # a speed test's zeros are only counted
+        check = b"/check" in head.split(b"\r\n")[0]
+        got, crc = len(body), zlib.crc32(body)
+        while got < size:
+            n = conn.recv_into(buf)
+            if not n:
+                return
+            got += n
+            if check:
+                crc = zlib.crc32(memoryview(buf)[:n], crc)
+        answer = b"%d %d" % (got, crc)
+        conn.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: %d\r\n\r\n" % len(answer) + answer)
+        conn.close()
+
+    server = socket.create_server((address, int(port)))
+    while True:
+        threading.Thread(target=take, args=(server.accept()[0],), daemon=True).start()
+
+
 if __name__ == "__main__":
-    {"dns": lambda a: dns(a[0], a[1:]), "relay": lambda a: relay(*a)}[sys.argv[1]](sys.argv[2:])
+    {"dns": lambda a: dns(a[0], a[1:]), "relay": lambda a: relay(*a), "sink": lambda a: sink(*a)}[sys.argv[1]](sys.argv[2:])

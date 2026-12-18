@@ -283,7 +283,7 @@ fn vmess_config(content: &str, settings: &Value) -> Result<Option<Vmess>, String
         }
         other => return Err(format!("VMess over {other}")),
     };
-    let client = jiyu_net::vmess::Client::new(str_of(o, "uuid"), str_of(o, "security"), bool_of(o, "authenticated_length"))?;
+    let client = jiyu_net::vmess::Client::new(str_of(o, "uuid"), str_of(o, "security"), bool_of(o, "authenticated_length"), tls.is_some())?;
     Ok(Some(Vmess { server, port, client, tls, transport }))
 }
 

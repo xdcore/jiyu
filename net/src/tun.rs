@@ -137,8 +137,10 @@ impl Tcp {
     }
 
     /// Rewrites a packet the TUN gave, when it is IPv4 TCP: an app's to the listener, the listener's
-    /// back to its app. None: not one to rewrite (another protocol, IPv6, a fragment, a reply of none).
-    pub fn rewrite(&self, packet: &mut [u8]) -> Option<Way> {
+    /// back to its app. `partial`: its TCP checksum is only the pseudo header's sum, the rest left to the
+    /// kernel (a TUN's checksum offload). None: not one to rewrite (another protocol, IPv6, a fragment, a
+    /// reply of none).
+    pub fn rewrite(&self, packet: &mut [u8], partial: bool) -> Option<Way> {
         if packet.len() < 20 || packet[0] >> 4 != 4 || packet[9] != TCP {
             return None;
         }
@@ -183,7 +185,9 @@ impl Tcp {
         let ip_check = packet::adjust(u16::from_be_bytes([packet[10], packet[11]]), &old[..8], &new[..8]);
         packet[10..12].copy_from_slice(&ip_check.to_be_bytes());
         let c = ihl + 16;
-        let tcp_check = packet::adjust(u16::from_be_bytes([packet[c], packet[c + 1]]), &old, &new);
+        let tcp_check = u16::from_be_bytes([packet[c], packet[c + 1]]);
+        // the sum itself, not its complement, and of the addresses alone
+        let tcp_check = if partial { !packet::adjust(!tcp_check, &old[..8], &new[..8]) } else { packet::adjust(tcp_check, &old, &new) };
         packet[c..c + 2].copy_from_slice(&tcp_check.to_be_bytes());
         packet[12..20].copy_from_slice(&new[..8]);
         packet[ihl..ihl + 4].copy_from_slice(&new[8..]);
@@ -327,34 +331,40 @@ mod tests {
         let app: SocketAddrV4 = "127.0.0.1:40000".parse().unwrap();
         let server: SocketAddrV4 = "1.2.3.4:443".parse().unwrap();
         let mut syn = tcp(app, server, 0x02, b"");
-        assert_eq!(nat.rewrite(&mut syn), Some(Way::Out));
+        assert_eq!(nat.rewrite(&mut syn, false), Some(Way::Out));
         checks(&syn);
         let listener = SocketAddr::from((Ipv4Addr::LOCALHOST, nat.port));
         assert_eq!(ends(&syn), ("127.0.0.2:10000".parse().unwrap(), listener));
         // the listener's reply, with data
         let mut reply = tcp(SocketAddrV4::new(Ipv4Addr::LOCALHOST, nat.port), "127.0.0.2:10000".parse().unwrap(), 0x12, b"hi there");
-        assert_eq!(nat.rewrite(&mut reply), Some(Way::Back));
+        assert_eq!(nat.rewrite(&mut reply, false), Some(Way::Back));
         checks(&reply);
         assert_eq!(ends(&reply), (server.into(), app.into()));
         // the same connection keeps its port; another gets the next
         let mut ack = tcp(app, server, 0x10, b"odd");
-        nat.rewrite(&mut ack);
+        nat.rewrite(&mut ack, false);
         checks(&ack);
         assert_eq!(ends(&ack).0.port(), 10000);
         let mut other = tcp("127.0.0.1:40001".parse().unwrap(), server, 0x02, b"");
-        nat.rewrite(&mut other);
+        nat.rewrite(&mut other, false);
         assert_eq!(ends(&other).0.port(), 10001);
+        // its checksum left to the kernel: the pseudo header's sum follows the addresses
+        let mut partial = tcp(app, server, 0x10, b"data");
+        let sum = valid_sum(&[], &pseudo(&partial));
+        partial[36..38].copy_from_slice(&sum.to_be_bytes());
+        nat.rewrite(&mut partial, true);
+        assert_eq!(u16::from_be_bytes([partial[36], partial[37]]), valid_sum(&[], &pseudo(&partial)));
         // ended, the same 4-tuple's new SYN gets a new port
         let mut fin = tcp(app, server, 0x11, b"");
-        nat.rewrite(&mut fin);
+        nat.rewrite(&mut fin, false);
         let mut again = tcp(app, server, 0x02, b"");
-        nat.rewrite(&mut again);
+        nat.rewrite(&mut again, false);
         assert_eq!(ends(&again).0.port(), 10002);
         // a reply to a port nobody has, and UDP: not rewritten
         let mut stray = tcp(SocketAddrV4::new(Ipv4Addr::LOCALHOST, nat.port), "127.0.0.2:20000".parse().unwrap(), 0x10, b"");
-        assert_eq!(nat.rewrite(&mut stray), None);
+        assert_eq!(nat.rewrite(&mut stray, false), None);
         let mut udp = packet::udp("127.0.0.1".parse().unwrap(), 5000, "1.1.1.1".parse().unwrap(), 53, b"q").unwrap();
-        assert_eq!(nat.rewrite(&mut udp), None);
+        assert_eq!(nat.rewrite(&mut udp, false), None);
     }
 
     #[tokio::test]
@@ -363,7 +373,7 @@ mod tests {
         let (nat, mut accepted) = Tcp::bind(Ipv4Addr::LOCALHOST).unwrap();
         let app: SocketAddrV4 = "127.0.0.1:40000".parse().unwrap();
         let mut syn = tcp(app, "9.9.9.9:80".parse().unwrap(), 0x02, b"");
-        nat.rewrite(&mut syn);
+        nat.rewrite(&mut syn, false);
         // a real socket bound where the rewrite says the app is: 127.0.0.2:10000
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
         socket.bind("127.0.0.2:10000".parse().unwrap()).unwrap();

@@ -7,14 +7,22 @@ use crate::tun::UdpFlow;
 use btls::hash::MessageDigest;
 use btls::symm::{Cipher, Crypter, Mode};
 use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
-use std::io;
+use std::io::{self, IoSlice};
 use std::net::{IpAddr, SocketAddr};
+use std::ops::Range;
+use std::pin::Pin;
+use std::task::Poll;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
 
 const TAG: usize = 16;
 /// sing-vmess's WriteChunkSize: its reader takes chunks up to 16 KiB
 const CHUNK: usize = 15000;
+/// An app's bytes sent at once at most: more chunks to a write for a connection that is busy
+const SEND: usize = 4 * CHUNK;
+/// What a connection's reads take at once: at first, and once it is busy (the longest chunk fits)
+const READ_FIRST: usize = 16 << 10;
+const READ: usize = 68 << 10;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Security {
@@ -204,6 +212,12 @@ impl Keys {
         }
     }
 
+    /// The key and nonce of the server's way.
+    fn response(&self) -> ([u8; 16], [u8; 16]) {
+        let half = |x: &[u8]| -> [u8; 16] { ring::digest::digest(&ring::digest::SHA256, x).as_ref()[..16].try_into().unwrap() };
+        (half(&self.key), half(&self.nonce))
+    }
+
     /// The body under `key` and `nonce`; a sealed length is under the request's either way.
     fn body(&self, key: &[u8; 16], nonce: &[u8; 16]) -> Body {
         let aead = |key: &[u8]| match self.security {
@@ -255,50 +269,32 @@ impl Body {
         }
     }
 
-    /// The next chunk's data in `buf`: its length, 0 at the end.
-    async fn read<R: AsyncRead + Unpin>(&mut self, from: &mut R, buf: &mut Vec<u8>) -> io::Result<usize> {
-        let size = match &mut self.length {
-            Length::Raw => {
-                buf.resize(CHUNK, 0);
-                return from.read(buf).await;
-            }
-            Length::Sealed(c) => {
-                let mut length = [0u8; 2 + TAG];
-                if !starts(from, &mut length).await? {
-                    return Ok(0);
-                }
-                let nonce = c.next();
-                let length = open(&c.cipher, &nonce, &[], &mut length)?;
-                usize::from(u16::from_be_bytes([length[0], length[1]])) + TAG
-            }
-            masked_or_plain => {
-                let mut length = [0u8; 2];
-                if !starts(from, &mut length).await? {
-                    return Ok(0);
-                }
-                let mask = if let Length::Masked(shake) = masked_or_plain { shake.next() } else { 0 };
-                usize::from(u16::from_be_bytes(length) ^ mask)
-            }
-        };
-        buf.resize(size, 0);
-        from.read_exact(buf).await?;
-        match &mut self.cipher {
-            Some(c) => {
-                let nonce = c.next();
-                Ok(open(&c.cipher, &nonce, &[], buf)?.len())
-            }
-            None => Ok(size),
+    /// How many bytes before a chunk's data say its length.
+    fn prefix(&self) -> usize {
+        match self.length {
+            Length::Raw => 0,
+            Length::Plain | Length::Masked(_) => 2,
+            Length::Sealed(_) => 2 + TAG,
         }
     }
-}
 
-/// Fills `buf`, or false where the stream ends just before it: between chunks, the connection's end.
-async fn starts<R: AsyncRead + Unpin>(from: &mut R, buf: &mut [u8]) -> io::Result<bool> {
-    let n = from.read(buf).await?;
-    if n > 0 {
-        from.read_exact(&mut buf[n..]).await?;
+    /// A chunk's size on the wire after its prefix, its tag with it.
+    fn size(&mut self, prefix: &mut [u8]) -> io::Result<usize> {
+        if let Length::Sealed(c) = &mut self.length {
+            let nonce = c.next();
+            let length = open(&c.cipher, &nonce, &[], prefix)?;
+            return Ok(usize::from(u16::from_be_bytes([length[0], length[1]])) + TAG);
+        }
+        let mask = if let Length::Masked(shake) = &mut self.length { shake.next() } else { 0 };
+        Ok(usize::from(u16::from_be_bytes([prefix[0], prefix[1]]) ^ mask))
     }
-    Ok(n > 0)
+
+    /// Opens a whole chunk in place: its data's length, at its start.
+    fn open(&mut self, chunk: &mut [u8]) -> io::Result<usize> {
+        let Some(c) = &mut self.cipher else { return Ok(chunk.len()) };
+        let nonce = c.next();
+        Ok(open(&c.cipher, &nonce, &[], chunk)?.len())
+    }
 }
 
 /// A connection's way out, its request written.
@@ -310,19 +306,29 @@ pub struct Sender<W> {
 
 /// Its way back: the server's header is read with the first chunk.
 pub struct Receiver<R> {
-    // the chunks' lengths are 2 bytes: not a read each
-    upstream: BufReader<R>,
+    upstream: R,
     keys: Keys,
     body: Option<Body>,
+    /// what was read and not taken yet is at start..end; the chunks are opened in it
     buf: Vec<u8>,
+    start: usize,
+    end: usize,
+    /// the size of the part (the server's header, or a chunk) whose length is known
+    part: Option<usize>,
+    /// the stream's end, and the empty chunk's
+    eof: bool,
+    over: bool,
+    /// an error that came after bytes: told once they are taken
+    failed: Option<io::Error>,
 }
 
 impl Client {
-    /// A client for the user's `uuid` with sing-box's security names (auto: AES-128-GCM on this CPU)
-    /// and authenticated_length.
-    pub fn new(uuid: &str, security: &str, sealed_length: bool) -> Result<Client, String> {
+    /// A client for the user's `uuid` with sing-box's security names (auto: AES-128-GCM on this CPU, or
+    /// none under TLS, which seals it all already) and authenticated_length.
+    pub fn new(uuid: &str, security: &str, sealed_length: bool, tls: bool) -> Result<Client, String> {
         let id = parse_uuid(uuid).ok_or("vmess: a user ID that is not a UUID")?;
         let security = match security {
+            "" | "auto" if tls => Security::None,
             "" | "auto" if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) => Security::Aes128Gcm,
             "" | "auto" | "chacha20-poly1305" => Security::Chacha20Poly1305,
             "aes-128-gcm" => Security::Aes128Gcm,
@@ -375,15 +381,20 @@ impl Client {
         request.extend_from_slice(connection_nonce);
         request.extend(header);
         upstream.write_all(&request).await?;
+        upstream.flush().await?;
         let (read, write) = tokio::io::split(upstream);
         let body = keys.body(&request_key, &request_nonce);
-        Ok((Sender { upstream: write, body, out: Vec::new() }, Receiver { upstream: BufReader::with_capacity(32 << 10, read), keys, body: None, buf: Vec::new() }))
+        Ok((Sender { upstream: write, body, out: Vec::new() }, Receiver::new(read, keys)))
     }
 }
 
 impl<W: AsyncWrite + Unpin> Sender<W> {
     /// Sends `data` as chunks (UDP: one datagram, one chunk); empty is the end.
     pub async fn send(&mut self, data: &[u8]) -> io::Result<()> {
+        if matches!(self.body.length, Length::Raw) {
+            self.upstream.write_all(data).await?;
+            return self.upstream.flush().await;
+        }
         self.out.clear();
         if data.is_empty() {
             self.body.chunk(data, &mut self.out);
@@ -397,21 +408,129 @@ impl<W: AsyncWrite + Unpin> Sender<W> {
 }
 
 impl<R: AsyncRead + Unpin> Receiver<R> {
-    /// The next chunk from the server (UDP: a datagram); empty at its end. Not to be dropped half way.
+    fn new(upstream: R, keys: Keys) -> Receiver<R> {
+        Receiver { upstream, keys, body: None, buf: vec![0; READ_FIRST], start: 0, end: 0, part: None, eof: false, over: false, failed: None }
+    }
+
+    /// The next chunk from the server (UDP: a datagram); empty at its end.
     pub async fn receive(&mut self) -> io::Result<&[u8]> {
-        if self.body.is_none() {
-            let half = |x: &[u8]| -> [u8; 16] { ring::digest::digest(&ring::digest::SHA256, x).as_ref()[..16].try_into().unwrap() };
-            let (key, nonce) = (half(&self.keys.key), half(&self.keys.nonce));
-            let mut length = [0u8; 2 + TAG];
-            self.upstream.read_exact(&mut length).await.map_err(|e| if e.kind() == io::ErrorKind::UnexpectedEof { other("vmess: the server closed the connection") } else { e })?;
-            let length = open(&gcm(&kdf(&key, "AEAD Resp Header Len Key", &[])[..16]), &kdf(&nonce, "AEAD Resp Header Len IV", &[]), &[], &mut length)?;
-            let mut header = vec![0u8; usize::from(u16::from_be_bytes([length[0], length[1]])) + TAG];
-            self.upstream.read_exact(&mut header).await?;
-            open(&gcm(&kdf(&key, "AEAD Resp Header Key", &[])[..16]), &kdf(&nonce, "AEAD Resp Header IV", &[]), &[], &mut header)?;
-            self.body = Some(self.keys.body(&key, &nonce));
+        loop {
+            if let Some(chunk) = self.chunk()? {
+                return Ok(&self.buf[chunk]);
+            }
+            if self.ended()? {
+                return Ok(&[]);
+            }
+            self.fill().await?;
         }
-        let n = self.body.as_mut().unwrap().read(&mut self.upstream, &mut self.buf).await?;
-        Ok(&self.buf[..n])
+    }
+
+    /// Every chunk that is there, waiting for one at least; none at the server's end.
+    async fn receive_all(&mut self) -> io::Result<Vec<IoSlice<'_>>> {
+        let mut chunks: Vec<Range<usize>> = Vec::new();
+        while !self.over {
+            while let Some(chunk) = self.chunk()? {
+                if chunk.is_empty() {
+                    self.over = true;
+                    break;
+                }
+                chunks.push(chunk);
+            }
+            if !chunks.is_empty() || self.over || self.ended()? {
+                break;
+            }
+            self.fill().await?;
+        }
+        Ok(chunks.into_iter().map(|chunk| IoSlice::new(&self.buf[chunk])).collect())
+    }
+
+    /// Whether the stream ended where it may: between chunks.
+    fn ended(&self) -> io::Result<bool> {
+        match self.eof {
+            false => Ok(false),
+            true if self.body.is_none() => Err(other("vmess: the server closed the connection")),
+            true if self.start < self.end || self.part.is_some() => Err(io::ErrorKind::UnexpectedEof.into()),
+            true => Ok(true),
+        }
+    }
+
+    /// The next chunk, opened, when all of it is there; the server's header is read before the first.
+    fn chunk(&mut self) -> io::Result<Option<Range<usize>>> {
+        loop {
+            let unread = &mut self.buf[self.start..self.end];
+            match (self.part, &mut self.body) {
+                (Some(size), _) if unread.len() < size => return Ok(None),
+                (None, None) => {
+                    let Some(length) = unread.get_mut(..2 + TAG) else { return Ok(None) };
+                    let (key, nonce) = self.keys.response();
+                    let length = open(&gcm(&kdf(&key, "AEAD Resp Header Len Key", &[])[..16]), &kdf(&nonce, "AEAD Resp Header Len IV", &[]), &[], length)?;
+                    self.part = Some(usize::from(u16::from_be_bytes([length[0], length[1]])) + TAG);
+                    self.start += 2 + TAG;
+                }
+                (Some(size), None) => {
+                    let (key, nonce) = self.keys.response();
+                    open(&gcm(&kdf(&key, "AEAD Resp Header Key", &[])[..16]), &kdf(&nonce, "AEAD Resp Header IV", &[]), &[], &mut unread[..size])?;
+                    self.body = Some(self.keys.body(&key, &nonce));
+                    self.part = None;
+                    self.start += size;
+                }
+                (None, Some(body)) => {
+                    if matches!(body.length, Length::Raw) {
+                        let all = self.start..self.end;
+                        self.start = self.end;
+                        return Ok((!all.is_empty()).then_some(all));
+                    }
+                    let prefix = body.prefix();
+                    let Some(length) = unread.get_mut(..prefix) else { return Ok(None) };
+                    self.part = Some(body.size(length)?);
+                    self.start += prefix;
+                }
+                (Some(size), Some(body)) => {
+                    let data = self.start..self.start + body.open(&mut unread[..size])?;
+                    self.part = None;
+                    self.start += size;
+                    return Ok(Some(data));
+                }
+            }
+        }
+    }
+
+    /// Reads what the stream has, waiting for a byte at least, its end or an error.
+    async fn fill(&mut self) -> io::Result<()> {
+        if let Some(e) = self.failed.take() {
+            return Err(e);
+        }
+        // a read that filled the buffer: the connection is busy
+        let busy = self.end == self.buf.len();
+        self.buf.copy_within(self.start..self.end, 0);
+        (self.start, self.end) = (0, self.end - self.start);
+        let part = self.part.unwrap_or(0);
+        if busy || part > self.buf.len() {
+            self.buf.resize((self.buf.len() * 2).max(part).min(READ), 0);
+        }
+        let before = self.end;
+        std::future::poll_fn(|cx| {
+            // a TLS record or a WebSocket message a read: all that are there go on together
+            while self.end < self.buf.len() {
+                let mut room = ReadBuf::new(&mut self.buf[self.end..]);
+                match Pin::new(&mut self.upstream).poll_read(cx, &mut room) {
+                    Poll::Ready(Ok(())) if room.filled().is_empty() => {
+                        self.eof = true;
+                        break;
+                    }
+                    Poll::Ready(Ok(())) => self.end += room.filled().len(),
+                    Poll::Ready(Err(e)) if self.end == before => return Poll::Ready(Err(e)),
+                    Poll::Ready(Err(e)) => {
+                        self.failed = Some(e);
+                        break;
+                    }
+                    Poll::Pending if self.end == before => return Poll::Pending,
+                    Poll::Pending => break,
+                }
+            }
+            Poll::Ready(Ok(()))
+        })
+        .await
     }
 }
 
@@ -478,15 +597,24 @@ where
             if n == 0 {
                 return send.upstream.shutdown().await;
             }
+            if n == CHUNK {
+                buf.resize(SEND, 0);
+            }
         }
     };
     let down = async {
         loop {
-            let data = receive.receive().await?;
-            if data.is_empty() {
+            let mut chunks = receive.receive_all().await?;
+            if chunks.is_empty() {
                 return local_write.shutdown().await;
             }
-            local_write.write_all(data).await?;
+            let mut left = &mut chunks[..];
+            while !left.is_empty() {
+                match local_write.write_vectored(left).await? {
+                    0 => return Err(io::ErrorKind::WriteZero.into()),
+                    n => IoSlice::advance_slices(&mut left, n),
+                }
+            }
         }
     };
     tokio::pin!(up, down);
@@ -563,19 +691,73 @@ mod tests {
     const SHAKE_FIRST: [u8; 8] = [152, 72, 25, 70, 222, 133, 198, 112];
     const SHAKE_LAST: [u8; 8] = [95, 116, 158, 62, 133, 237, 37, 1];
 
+    /// A stream that gives `data` `piece` bytes a read.
+    fn pieces(data: &[u8], piece: usize) -> impl AsyncRead + Unpin {
+        struct Pieces(Vec<u8>, usize);
+        impl AsyncRead for Pieces {
+            fn poll_read(mut self: Pin<&mut Self>, _: &mut std::task::Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+                let n = self.1.min(self.0.len()).min(buf.remaining());
+                buf.put_slice(&self.0.drain(..n).collect::<Vec<_>>());
+                Poll::Ready(Ok(()))
+            }
+        }
+        Pieces(data.to_vec(), piece)
+    }
+
+    /// Bytes that came before an error are not lost with it, and a chunk cut short is one.
+    #[tokio::test]
+    async fn an_error_after_bytes_waits_for_them() {
+        let keys = Keys { key: [7; 16], nonce: [9; 16], security: Security::Aes128Gcm, sealed_length: false, udp: false };
+        let mut wire = Vec::new();
+        keys.body(&[7; 16], &[9; 16]).chunk(b"last words", &mut wire);
+        struct Broken(Vec<u8>);
+        impl AsyncRead for Broken {
+            fn poll_read(mut self: Pin<&mut Self>, _: &mut std::task::Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+                if self.0.is_empty() {
+                    return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
+                }
+                buf.put_slice(&std::mem::take(&mut self.0));
+                Poll::Ready(Ok(()))
+            }
+        }
+        let mut r = Receiver { body: Some(keys.body(&[7; 16], &[9; 16])), ..Receiver::new(Broken(wire.clone()), keys) };
+        assert_eq!(&*r.receive_all().await.unwrap()[0], b"last words");
+        assert_eq!(r.receive_all().await.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
+        let mut r = Receiver { body: Some(keys.body(&[7; 16], &[9; 16])), ..Receiver::new(pieces(&wire[..9], 4), keys) };
+        assert_eq!(r.receive_all().await.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    }
+
     #[tokio::test]
     async fn chunks_round_trip() {
         for security in [Security::Aes128Gcm, Security::Chacha20Poly1305, Security::None] {
             for (sealed_length, udp) in [(false, false), (true, false), (false, true)] {
                 let keys = Keys { key: [7; 16], nonce: [9; 16], security, sealed_length, udp };
-                let (mut w, mut r) = (keys.body(&[7; 16], &[9; 16]), keys.body(&[7; 16], &[9; 16]));
-                let (mut wire, mut buf) = (Vec::new(), Vec::new());
+                let mut w = keys.body(&[7; 16], &[9; 16]);
+                let (mut wire, long) = (Vec::new(), vec![3u8; 40000]);
                 w.chunk(b"hello", &mut wire);
+                w.chunk(&long, &mut wire);
                 w.chunk(&[], &mut wire);
-                let mut from = &wire[..];
-                let n = r.read(&mut from, &mut buf).await.unwrap();
-                assert_eq!(&buf[..n], b"hello", "{security:?}");
-                assert_eq!(r.read(&mut from, &mut buf).await.unwrap(), 0, "{security:?}: the end");
+                let receiver = |wire| Receiver { body: Some(keys.body(&[7; 16], &[9; 16])), ..Receiver::new(wire, keys) };
+                if security != Security::None || udp {
+                    let mut r = receiver(pieces(&wire, 7));
+                    assert_eq!(r.receive().await.unwrap(), b"hello", "{security:?}");
+                    assert_eq!(r.receive().await.unwrap(), long, "{security:?}");
+                    assert!(r.receive().await.unwrap().is_empty(), "{security:?}: the end");
+                }
+                // whole or in pieces, the same bytes, then the end each time it is asked
+                for piece in [1, 5000, 1 << 20] {
+                    let mut r = receiver(pieces(&wire, piece));
+                    let mut got = Vec::new();
+                    loop {
+                        let chunks = r.receive_all().await.unwrap();
+                        if chunks.is_empty() {
+                            break;
+                        }
+                        chunks.iter().for_each(|c| got.extend_from_slice(c));
+                    }
+                    assert!(got == [&b"hello"[..], &long].concat(), "{security:?} in pieces of {piece}");
+                    assert!(r.receive_all().await.unwrap().is_empty());
+                }
             }
         }
     }
@@ -665,7 +847,7 @@ mod tests {
         for way in &ways {
             for (security, sealed) in [("aes-128-gcm", false), ("aes-128-gcm", true), ("chacha20-poly1305", false), ("chacha20-poly1305", true), ("none", false)] {
                 let what = format!("{:?} {security} {sealed}", way.transport);
-                let client = Client::new(uuid, security, sealed).unwrap();
+                let client = Client::new(uuid, security, sealed, false).unwrap();
                 // TCP, 3 MB each way at once, two connections side by side
                 let carry = || async {
                     let (app, ours) = tokio::io::duplex(1 << 16);
@@ -697,7 +879,7 @@ mod tests {
             }
         }
         // a user the server does not know: an error, not a wait
-        let stranger = Client::new("b831381d-6324-4d53-ad4f-000000000000", "auto", false).unwrap();
+        let stranger = Client::new("b831381d-6324-4d53-ad4f-000000000000", "auto", false, true).unwrap();
         let (_app, ours) = tokio::io::duplex(64);
         let refused = tokio::time::timeout(Duration::from_secs(30), relay(&stranger, ways[2].open().await.unwrap(), &Target::Ip(echo_at), ours)).await;
         assert!(matches!(refused, Ok(Err(_))), "{refused:?}");
