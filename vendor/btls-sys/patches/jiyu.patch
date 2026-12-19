@@ -1,8 +1,8 @@
 diff --git a/include/openssl/ssl.h b/include/openssl/ssl.h
-index dd81949..4a85b54 100644
+index dd81949..e100662 100644
 --- a/include/openssl/ssl.h
 +++ b/include/openssl/ssl.h
-@@ -5285,6 +5285,18 @@ OPENSSL_EXPORT int SSL_CTX_set_extension_order(SSL_CTX *ctx, const uint16_t *ids
+@@ -5285,6 +5285,29 @@ OPENSSL_EXPORT int SSL_CTX_set_extension_order(SSL_CTX *ctx, const uint16_t *ids
  // send record size limit extension.
  OPENSSL_EXPORT void SSL_set_record_size_limit(SSL *ssl, uint16_t limit);
  
@@ -17,6 +17,17 @@ index dd81949..4a85b54 100644
 +// SSL_set_ech_grease_payload_len (Jiyu) fixes the GREASE ECH payload's length,
 +// before the AEAD overhead; zero is BoringSSL's random length.
 +OPENSSL_EXPORT void SSL_set_ech_grease_payload_len(SSL *ssl, uint16_t len);
++
++// SSL_set_client_hello_cb (Jiyu) has |cb| called with |ssl|'s first
++// ClientHello, the whole handshake message, before it is sent: it may change
++// the 32 bytes of the session ID, at |hello| + 39, and nothing else.
++// |x25519_private_key| is the X25519 key share's private key. It returns one
++// on success. With it the server may sign with Ed25519, offered or not (REALITY).
++OPENSSL_EXPORT void SSL_set_client_hello_cb(
++    SSL *ssl,
++    int (*cb)(SSL *ssl, uint8_t *hello, size_t hello_len,
++              const uint8_t x25519_private_key[32], void *arg),
++    void *arg);
 +
  // SSL_CTX_set_record_size_limit configures whether sockets on |ctx| should
  // send record size limit extension.
@@ -38,10 +49,23 @@ index be01d9c..4635d2b 100644
    CBB enc_cbb, payload_cbb;
    uint8_t *payload;
 diff --git a/ssl/extensions.cc b/ssl/extensions.cc
-index 1240cc6..e4c62b9 100644
+index f460204..56be626 100644
 --- a/ssl/extensions.cc
 +++ b/ssl/extensions.cc
-@@ -995,6 +995,8 @@ static bool ext_sigalgs_add_clienthello(const SSL_HANDSHAKE *hs, CBB *out,
+@@ -327,7 +327,11 @@ bool tls12_check_peer_sigalg(const SSL_HANDSHAKE *hs, uint8_t *out_alert,
+   // The peer must have selected an algorithm that is consistent with its public
+   // key, the TLS version, and what we advertised.
+   Span<const uint16_t> sigalgs = tls12_get_verify_sigalgs(hs);
+-  if (std::find(sigalgs.begin(), sigalgs.end(), sigalg) == sigalgs.end() ||
++  // Jiyu: REALITY's certificate is Ed25519, whatever the browser's hello offers
++  const bool reality =
++      hs->config->client_hello_cb != nullptr && sigalg == SSL_SIGN_ED25519;
++  if ((!reality &&
++       std::find(sigalgs.begin(), sigalgs.end(), sigalg) == sigalgs.end()) ||
+       !ssl_pkey_supports_algorithm(hs->ssl, pkey, sigalg, /*is_verify=*/true)) {
+     OPENSSL_PUT_ERROR(SSL, SSL_R_WRONG_SIGNATURE_TYPE);
+     *out_alert = SSL_AD_ILLEGAL_PARAMETER;
+@@ -995,6 +999,8 @@ static bool ext_sigalgs_add_clienthello(const SSL_HANDSHAKE *hs, CBB *out,
    if (!CBB_add_u16(out_compressible, TLSEXT_TYPE_signature_algorithms) ||
        !CBB_add_u16_length_prefixed(out_compressible, &contents) ||
        !CBB_add_u16_length_prefixed(&contents, &sigalgs_cbb) ||
@@ -50,7 +74,7 @@ index 1240cc6..e4c62b9 100644
        !tls12_add_verify_sigalgs(hs, &sigalgs_cbb) ||
        !CBB_flush(out_compressible)) {
      return false;
-@@ -2045,7 +2047,7 @@ static bool ext_psk_key_exchange_modes_add_clienthello(
+@@ -2045,7 +2051,7 @@ static bool ext_psk_key_exchange_modes_add_clienthello(
    }
    // We do not support resumption with PAKEs, so do not offer any PSK key
    // exchange modes, to signal the server not to send a ticket.
@@ -59,8 +83,42 @@ index 1240cc6..e4c62b9 100644
      return true;
    }
  
+diff --git a/ssl/handshake_client.cc b/ssl/handshake_client.cc
+index 378bc70..4963790 100644
+--- a/ssl/handshake_client.cc
++++ b/ssl/handshake_client.cc
+@@ -260,6 +260,29 @@ bool ssl_add_client_hello(SSL_HANDSHAKE *hs) {
+     }
+   }
+ 
++  // Jiyu: the session ID, made of the rest of the hello (REALITY).
++  if (hs->config->client_hello_cb != nullptr &&
++      !ssl->s3->used_hello_retry_request) {
++    // The browsers' hellos all have an X25519 share, beside any hybrid one.
++    ScopedCBB key;
++    for (const auto &share : hs->key_shares) {
++      if (share->GroupID() == SSL_GROUP_X25519 &&
++          (!CBB_init(key.get(), 32) || !share->SerializePrivateKey(key.get()))) {
++        return false;
++      }
++    }
++    const size_t session_id = 4 + 2 + SSL3_RANDOM_SIZE + 1;
++    if (CBB_len(key.get()) != 32 || hs->session_id.size() != 32 ||
++        msg.size() < session_id + 32 ||
++        !hs->config->client_hello_cb(ssl, msg.data(), msg.size(),
++                                     CBB_data(key.get()),
++                                     hs->config->client_hello_cb_arg)) {
++      OPENSSL_PUT_ERROR(SSL, ERR_R_INTERNAL_ERROR);
++      return false;
++    }
++    hs->session_id.CopyFrom(Span(msg).subspan(session_id, 32));
++  }
++
+   return ssl->method->add_message(ssl, std::move(msg));
+ }
+ 
 diff --git a/ssl/internal.h b/ssl/internal.h
-index c80e565..f1b32d2 100644
+index c80e565..12e9a74 100644
 --- a/ssl/internal.h
 +++ b/ssl/internal.h
 @@ -1612,7 +1612,8 @@ enum ssl_grease_index_t {
@@ -73,7 +131,7 @@ index c80e565..f1b32d2 100644
  };
  
  enum tls12_server_hs_state_t {
-@@ -3426,6 +3427,18 @@ struct SSL_CONFIG {
+@@ -3426,6 +3427,25 @@ struct SSL_CONFIG {
    // record_size_limit is whether to send record size limit extension.
    uint16_t record_size_limit = 0;
  
@@ -89,14 +147,21 @@ index c80e565..f1b32d2 100644
 +  // before the AEAD overhead, instead of a random one (Jiyu: Firefox's 223).
 +  uint16_t ech_grease_payload_len = 0;
 +
++  // client_hello_cb is called with the first ClientHello before it is sent
++  // (Jiyu: REALITY's session ID).
++  int (*client_hello_cb)(SSL *ssl, uint8_t *hello, size_t hello_len,
++                         const uint8_t x25519_private_key[32],
++                         void *arg) = nullptr;
++  void *client_hello_cb_arg = nullptr;
++
    // delegated_credentials, if not empty, is the set of signature algorithms
    // supported by the client.
    Array<uint16_t> delegated_credentials;
 diff --git a/ssl/ssl_lib.cc b/ssl/ssl_lib.cc
-index 117b9c9..93845fd 100644
+index f2e3a70..581701d 100644
 --- a/ssl/ssl_lib.cc
 +++ b/ssl/ssl_lib.cc
-@@ -2204,6 +2204,24 @@ void SSL_set_record_size_limit(SSL *ssl, uint16_t limit) {
+@@ -2204,6 +2204,35 @@ void SSL_set_record_size_limit(SSL *ssl, uint16_t limit) {
    ssl->config->record_size_limit = limit;
  }
  
@@ -115,6 +180,17 @@ index 117b9c9..93845fd 100644
 +void SSL_set_ech_grease_payload_len(SSL *ssl, uint16_t len) {
 +  if (ssl->config) {
 +    ssl->config->ech_grease_payload_len = len;
++  }
++}
++
++void SSL_set_client_hello_cb(
++    SSL *ssl,
++    int (*cb)(SSL *ssl, uint8_t *hello, size_t hello_len,
++              const uint8_t x25519_private_key[32], void *arg),
++    void *arg) {
++  if (ssl->config) {
++    ssl->config->client_hello_cb = cb;
++    ssl->config->client_hello_cb_arg = arg;
 +  }
 +}
 +

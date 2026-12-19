@@ -328,6 +328,11 @@ pub fn quic_ssl_checked(server_name: &str, hello: &Hello, alpn: &[u8]) -> io::Re
     ssl(server_name, hello, Verify::Roots, None, true, None, Some(alpn))
 }
 
+/// A QUIC handshake's TLS as `hello` to an HTTP/3 server; `insecure` and `ech` as connect_alpn's.
+pub fn quic_ssl_to(server_name: &str, hello: &Hello, insecure: bool, ech: Option<&[u8]>) -> io::Result<btls::ssl::Ssl> {
+    ssl(server_name, hello, if insecure { Verify::Nothing } else { Verify::Roots }, None, true, ech, Some(b"\x02h3"))
+}
+
 /// connect's handshake offering only HTTP/1.1 in its ALPN: a server that would take h2 speaks 1.1.
 pub async fn connect_http1<S>(stream: S, server_name: &str, hello: &Hello) -> io::Result<TlsStream<S>>
 where
@@ -347,6 +352,11 @@ where
     let mut tls = TlsStream::new(ssl, stream).map_err(other)?;
     Pin::new(&mut tls).connect().await.map_err(other)?;
     Ok(tls)
+}
+
+/// A handshake's TLS as `hello`, its certificate for the caller to check (crate::reality).
+pub(crate) fn unverified_ssl(server_name: &str, hello: &Hello) -> io::Result<btls::ssl::Ssl> {
+    ssl(server_name, hello, Verify::Nothing, None, false, None, None)
 }
 
 /// The server took no ECH from the config offered (BoringSSL's ECH_REJECTED): the caller tries without.

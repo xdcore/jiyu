@@ -1,6 +1,7 @@
 //! The network code both Jiyu's UI and its VPN service run.
 
 pub mod argo;
+mod blake3;
 pub mod dns;
 pub mod ech;
 pub mod fetch;
@@ -17,6 +18,8 @@ pub mod proton;
 pub mod quic;
 pub mod relay;
 pub mod roam;
+pub mod reality;
+pub mod sealed;
 pub mod srp;
 pub mod stack;
 pub mod tls;
@@ -24,6 +27,8 @@ pub mod trojan;
 pub mod tun;
 pub mod tunsafe;
 pub mod v2ray;
+pub mod vless;
 pub mod vmess;
 pub mod warp;
 pub mod warp_link;
+pub mod xhttp;

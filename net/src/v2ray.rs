@@ -1,20 +1,24 @@
 //! V2Ray's transports under a proxy's protocol, as sing-box makes them (hiddify-sing-box transport/
 //! v2raywebsocket, v2rayhttpupgrade, v2raygrpclite): TCP, with TLS as the browser's hello and the TLS
-//! tricks' fragments, and on that WebSocket, its upgrade alone (HTTPUpgrade), or gRPC's "gun" tunnel, its
-//! connections sharing one of HTTP/2.
+//! tricks' fragments, or REALITY, and on that WebSocket, its upgrade alone (HTTPUpgrade), gRPC's "gun"
+//! tunnel, its connections sharing one of HTTP/2, or XHTTP (crate::xhttp).
 
 use crate::fragment::Tricks;
 use crate::mhr::{Dial, Rewind};
 use crate::pool::{self, Buffer};
-use crate::tls::Hello;
+use crate::reality::Reality;
+use crate::sealed::Direct;
+use crate::tls::{Hello, TlsStream};
+use crate::xhttp;
 use bytes::{Buf, Bytes, BytesMut};
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::task::{Context, Poll, ready};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker, ready};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
@@ -41,10 +45,34 @@ pub type Stream = Box<dyn Io>;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Transport {
     Tcp,
-    WebSocket { path: String, host: String, headers: Vec<(String, String)> },
+    /// the request and the answer of a web server before the connection's own bytes (Xray's raw with an HTTP
+    /// header, sing-box's http with no TLS): any of the hosts and paths
+    Http { hosts: Vec<String>, paths: Vec<String>, headers: Vec<(String, String)> },
+    WebSocket { path: String, host: String, headers: Vec<(String, String)>, early: Option<Early> },
     /// a WebSocket's upgrade, the connection's own bytes after it
+    /// (with no early data: Xray's server loses what comes in one read with the request)
     HttpUpgrade { path: String, host: String, headers: Vec<(String, String)> },
     Grpc { service: String },
+    Xhttp(Arc<xhttp::Config>),
+}
+
+impl Transport {
+    /// Whether the server can be told that no more is to come, the answer still open.
+    pub fn half_closes(&self) -> bool {
+        match self {
+            Transport::WebSocket { .. } => false,
+            Transport::Xhttp(c) => c.mode != xhttp::Mode::PacketUp,
+            _ => true,
+        }
+    }
+}
+
+/// The first bytes sent with a WebSocket's upgrade: `most` at most, in `header`, or at the path's end with
+/// none. Xray's is in Sec-WebSocket-Protocol, sing-box's where its config says.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Early {
+    pub most: usize,
+    pub header: String,
 }
 
 #[derive(Clone)]
@@ -55,9 +83,23 @@ pub struct Tls {
     pub tricks: Tricks,
     /// an ECHConfigList the server name is hidden in
     pub ech: Option<Vec<u8>>,
+    /// the server is told so in the hello, and the site it fronts is another's
+    pub reality: Option<Reality>,
+    /// the server's certificate is one of these (SHA-256), whoever signed it
+    pub pins: Vec<[u8; 32]>,
 }
 
+impl Tls {
+    fn pinned(&self, cert: Option<btls::x509::X509>) -> bool {
+        let Some(hash) = cert.and_then(|c| c.digest(btls::hash::MessageDigest::sha256()).ok()) else { return false };
+        self.pins.iter().any(|pin| pin[..] == hash[..])
+    }
+}
+
+type ByThread<T> = Arc<Mutex<HashMap<tokio::runtime::Id, T>>>;
+
 /// A server and the way to it.
+#[derive(Clone)]
 pub struct Outbound {
     /// the server's addresses, tried in order
     pub addresses: Vec<SocketAddr>,
@@ -65,7 +107,13 @@ pub struct Outbound {
     pub transport: Transport,
     pub dial: Dial,
     /// gRPC's connections, one a runtime (a thread of its taker's), shared while it has room
-    grpc: std::sync::Mutex<HashMap<tokio::runtime::Id, Arc<tokio::sync::Mutex<Option<Grpc>>>>>,
+    grpc: ByThread<Arc<tokio::sync::Mutex<Option<Grpc>>>>,
+    /// XHTTP's, as many
+    mux: ByThread<xhttp::Mux>,
+    /// XHTTP over HTTP/3's sockets
+    pub udp: crate::dns::Udp,
+    /// the way XHTTP's download goes, when another
+    pub download: Option<Box<Outbound>>,
 }
 
 fn other(e: impl std::fmt::Display) -> io::Error {
@@ -74,7 +122,12 @@ fn other(e: impl std::fmt::Display) -> io::Error {
 
 impl Outbound {
     pub fn new(addresses: Vec<SocketAddr>, tls: Option<Tls>, transport: Transport, dial: Dial) -> Outbound {
-        Outbound { addresses, tls, transport, dial, grpc: Default::default() }
+        Outbound { addresses, tls, transport, dial, grpc: Default::default(), mux: Default::default(), udp: crate::dns::Ways::plain().udp, download: None }
+    }
+
+    /// Where the connections are that this thread's streams share.
+    pub(crate) fn mux<T>(&self, f: impl FnOnce(&mut xhttp::Mux) -> T) -> T {
+        f(self.mux.lock().unwrap().entry(tokio::runtime::Handle::current().id()).or_default())
     }
 
     /// A new stream to the server.
@@ -82,21 +135,66 @@ impl Outbound {
         tokio::time::timeout(HANDSHAKE, async {
             match &self.transport {
                 Transport::Tcp => self.base(None).await,
-                Transport::WebSocket { path, host, headers } => Ok(Box::new(WebSocket::connect(self.base(Some(b"\x08http/1.1")).await?, path, host, headers).await?) as Stream),
+                Transport::Http { hosts, paths, headers } => {
+                    let any = |all: &[String], default: &str| all.get(crate::sealed::between(0, all.len() as u32) as usize).filter(|s| !s.is_empty()).map_or_else(|| default.to_string(), Clone::clone);
+                    let host = any(hosts, &self.addresses.first().map(ToString::to_string).unwrap_or_default());
+                    // a browser's, as Xray's; a longer request also keeps a server's first read of it free of ours
+                    let more = [
+                        ("Sec-CH-UA", "\"Chromium\";v=\"144\", \"Not:A-Brand\";v=\"24\", \"Google Chrome\";v=\"144\""),
+                        ("Sec-CH-UA-Mobile", "?0"),
+                        ("Sec-CH-UA-Platform", "\"Windows\""),
+                        ("Sec-Fetch-Mode", "no-cors"),
+                        ("Sec-Fetch-Dest", "empty"),
+                        ("Sec-Fetch-Site", "none"),
+                        ("Sec-Fetch-User", "?1"),
+                        ("Accept-Encoding", "gzip, deflate"),
+                        ("Connection", "keep-alive"),
+                        ("Pragma", "no-cache"),
+                    ];
+                    let request = request(&any(paths, "/"), &host, &more, headers)?;
+                    let mut io = self.base(None).await?;
+                    // with the first bytes: nothing is flushed here
+                    io.write_all(request.as_bytes()).await?;
+                    Ok(Box::new(Answered { io, read: BytesMut::new(), answered: false }) as Stream)
+                }
+                Transport::WebSocket { path, host, headers, early } => {
+                    let io = self.base(Some(b"\x08http/1.1")).await?;
+                    Ok(match early {
+                        None => Box::new(WebSocket::connect(io, path, host, headers).await?) as Stream,
+                        Some(early) => Box::new(EarlyWebSocket { state: Some(State::Waiting(io)), path: path.clone(), host: host.clone(), headers: headers.clone(), early: early.clone(), reader: None }),
+                    })
+                }
                 Transport::HttpUpgrade { path, host, headers } => {
                     let mut io = self.base(Some(b"\x08http/1.1")).await?;
                     let read = upgrade(&mut io, path, host, headers).await?;
                     Ok(Box::new(Rewind::new(read.to_vec(), io)) as Stream)
                 }
                 Transport::Grpc { service } => self.gun(service).await,
+                Transport::Xhttp(config) => self.xhttp(config).await,
             }
         })
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the server did not answer"))?
     }
 
+    /// A new stream to the server; with `direct`, one whose TLS is left when that says so.
+    pub(crate) async fn open_under(&self, direct: Option<&Direct>) -> io::Result<Stream> {
+        if direct.is_none() {
+            return self.open().await;
+        }
+        if self.transport != Transport::Tcp || self.tls.is_none() {
+            return Err(other("VLESS: Vision is for TLS or REALITY on TCP"));
+        }
+        let opening = tokio::time::timeout(HANDSHAKE, self.base_under(None, direct));
+        opening.await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the server did not answer"))?
+    }
+
     /// TCP, with TLS when the server has it.
-    async fn base(&self, alpn: Option<&[u8]>) -> io::Result<Stream> {
+    pub(crate) async fn base(&self, alpn: Option<&[u8]>) -> io::Result<Stream> {
+        self.base_under(alpn, None).await
+    }
+
+    async fn base_under(&self, alpn: Option<&[u8]>, direct: Option<&Direct>) -> io::Result<Stream> {
         let mut failed = other("the server has no address");
         for &address in &self.addresses {
             let tcp = match (self.dial)(address).await {
@@ -112,9 +210,49 @@ impl Outbound {
                 return Ok(if self.transport == Transport::Tcp { Box::new(tcp) } else { Box::new(Batched::new(tcp)) });
             };
             // above the tricks: they still see a write for each flush
-            match crate::tls::connect_alpn(Batched::new(tls.tricks.wrap(tcp)), &tls.server_name, tls.hello, tls.insecure, alpn, tls.ech.as_deref()).await {
-                Ok(stream) => return Ok(Box::new(stream)),
-                Err(e) => failed = e,
+            let tcp = Batched::new(tls.tricks.wrap(tcp));
+            let made = match &tls.reality {
+                Some(reality) => crate::reality::connect(tcp, &tls.server_name, tls.hello, reality).await,
+                None => crate::tls::connect_alpn(tcp, &tls.server_name, tls.hello, tls.insecure || !tls.pins.is_empty(), alpn, tls.ech.as_deref()).await,
+            };
+            let made = match made {
+                Ok(made) if tls.reality.is_none() && !tls.pins.is_empty() && !tls.pinned(made.ssl().peer_certificate()) => Err(other("TLS: the server's certificate is not the one the config has")),
+                made => made,
+            };
+            match (made, direct) {
+                (Ok(tls), None) => return Ok(Box::new(tls)),
+                (Ok(tls), Some(_)) if tls.ssl().version2() != Some(btls::ssl::SslVersion::TLS1_3) => return Err(other("VLESS: Vision needs TLS 1.3, which the server does not have")),
+                (Ok(tls), Some(direct)) => return Ok(Box::new(Pierced { tls, direct: direct.clone() })),
+                (Err(e), _) => failed = e,
+            }
+        }
+        Err(failed)
+    }
+
+    /// An HTTP/3 connection to the server, and its control stream.
+    pub(crate) async fn quic(&self) -> io::Result<(quinn::Connection, quinn::SendStream)> {
+        let tls = self.tls.as_ref().filter(|t| t.pins.is_empty()).ok_or_else(|| other("HTTP/3 without TLS, or with a pinned certificate"))?;
+        let mut failed = other("the server has no address");
+        for &address in &self.addresses {
+            let ssl = crate::tls::quic_ssl_to(&tls.server_name, tls.hello, tls.insecure, tls.ech.as_deref())?;
+            let mut config = quinn::ClientConfig::new(crate::quic::Client::new(ssl));
+            let mut transport = quinn::TransportConfig::default();
+            transport.keep_alive_interval(Some(Duration::from_secs(10)));
+            transport.stream_receive_window(quinn::VarInt::from_u32(WINDOW * 2)).receive_window(quinn::VarInt::from_u32(WINDOW * 5));
+            transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+            config.transport_config(Arc::new(transport));
+            let socket = (self.udp)(address)?.into_std()?;
+            let endpoint = quinn::Endpoint::new(quinn::EndpointConfig::default(), None, socket, Arc::new(quinn::TokioRuntime))?;
+            // quinn wants a name; the hello's is the SSL's own
+            let made = async {
+                let conn = endpoint.connect_with(config, address, "xhttp").map_err(other)?.await.map_err(other)?;
+                let mut control = conn.open_uni().await.map_err(other)?;
+                control.write_all(&[vec![0], crate::h3::frame(crate::h3::SETTINGS, &[])].concat()).await.map_err(other)?;
+                Ok::<_, io::Error>((conn, control))
+            };
+            match made.await {
+                Ok(made) => return Ok(made),
+                Err(e) => failed = other(format!("QUIC: {e}")),
             }
         }
         Err(failed)
@@ -163,6 +301,79 @@ fn grpc_path(service: &str) -> String {
     format!("/{}/{}", names.join("/"), escape(stream.split('|').next().unwrap_or("")))
 }
 
+/// An HTTP/2 connection on `io`, and whether it has ended.
+pub(crate) async fn h2_connect(io: Stream) -> io::Result<(h2::client::SendRequest<Bytes>, Arc<AtomicBool>)> {
+    let (sender, mut conn) = h2::client::Builder::new()
+        .initial_window_size(WINDOW)
+        .initial_connection_window_size(WINDOW * 4)
+        .enable_push(false)
+        .handshake(io)
+        .await
+        .map_err(other)?;
+    let mut pings = conn.ping_pong().ok_or_else(|| other("HTTP/2: no pings"))?;
+    let closed = Arc::new(AtomicBool::new(false));
+    let ended = closed.clone();
+    tokio::spawn(async move {
+        let alive = async {
+            loop {
+                tokio::time::sleep(PING).await;
+                if !matches!(tokio::time::timeout(PONG, pings.ping(h2::Ping::opaque())).await, Ok(Ok(_))) {
+                    return;
+                }
+            }
+        };
+        // the connection ends with its last stream and sender, or with no answer to a ping
+        tokio::select! { _ = conn => {}, _ = alive => {} }
+        ended.store(true, Ordering::Relaxed);
+    });
+    Ok((sender, closed))
+}
+
+/// Room for some of `size` bytes in a stream's window: h2 holds what the window does not take yet.
+pub(crate) fn reserve(send: &mut h2::SendStream<Bytes>, size: usize, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
+    send.reserve_capacity(size.min(BATCH));
+    while send.capacity() == 0 {
+        match ready!(send.poll_capacity(cx)) {
+            Some(capacity) => capacity.map_err(other)?,
+            None => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+        };
+    }
+    Poll::Ready(Ok(send.capacity()))
+}
+
+/// TLS that Vision leaves: either way is the socket's own once it says so.
+struct Pierced<S> {
+    tls: TlsStream<S>,
+    direct: Direct,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Pierced<S> {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let s = self.get_mut();
+        // what is left of the last record is TLS's still; it reads no further than a record's end
+        if s.direct.read() && s.tls.ssl().pending() == 0 {
+            return Pin::new(s.tls.get_mut()).poll_read(cx, buf);
+        }
+        Pin::new(&mut s.tls).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Pierced<S> {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+        let s = self.get_mut();
+        if s.direct.write() { Pin::new(s.tls.get_mut()).poll_write(cx, data) } else { Pin::new(&mut s.tls).poll_write(cx, data) }
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let s = self.get_mut();
+        if s.direct.write() { Pin::new(s.tls.get_mut()).poll_flush(cx) } else { Pin::new(&mut s.tls).poll_flush(cx) }
+    }
+    /// With no close_notify after the apps' own TLS.
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let s = self.get_mut();
+        if s.direct.write() { Pin::new(s.tls.get_mut()).poll_shutdown(cx) } else { Pin::new(&mut s.tls).poll_shutdown(cx) }
+    }
+}
+
 /// An HTTP/2 connection that gRPC's streams share.
 struct Grpc {
     sender: h2::client::SendRequest<Bytes>,
@@ -172,27 +383,7 @@ struct Grpc {
 
 impl Grpc {
     async fn connect(io: Stream) -> io::Result<Grpc> {
-        let (sender, mut conn) = h2::client::Builder::new()
-            .initial_window_size(WINDOW)
-            .initial_connection_window_size(WINDOW * 4)
-            .enable_push(false)
-            .handshake(io)
-            .await
-            .map_err(other)?;
-        let mut pings = conn.ping_pong().ok_or_else(|| other("gRPC: no pings"))?;
-        tokio::spawn(async move {
-            let alive = async {
-                loop {
-                    tokio::time::sleep(PING).await;
-                    if !matches!(tokio::time::timeout(PONG, pings.ping(h2::Ping::opaque())).await, Ok(Ok(_))) {
-                        return;
-                    }
-                }
-            };
-            // the connection ends with its last stream and sender, or with no answer to a ping
-            tokio::select! { _ = conn => {}, _ = alive => {} }
-        });
-        Ok(Grpc { sender, open: Arc::new(()) })
+        Ok(Grpc { sender: h2_connect(io).await?.0, open: Arc::new(()) })
     }
 
     /// The connection, while it lives and has room for one more stream.
@@ -301,14 +492,8 @@ impl AsyncWrite for Gun {
         }
         varint.push(n as u8);
         let size = 6 + varint.len() + data.len();
-        // h2 holds what the window does not take yet: one message over it at most
-        s.send.reserve_capacity(size);
-        while s.send.capacity() == 0 {
-            match ready!(s.send.poll_capacity(cx)) {
-                Some(capacity) => capacity.map_err(other)?,
-                None => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
-            };
-        }
+        // one message over the window at most
+        ready!(reserve(&mut s.send, size, cx))?;
         let mut message = BytesMut::with_capacity(size);
         message.extend_from_slice(&[0]);
         message.extend_from_slice(&((size - 5) as u32).to_be_bytes());
@@ -343,21 +528,8 @@ impl<S: AsyncWrite + Unpin> Batched<S> {
     }
 
     fn drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        drain(&mut self.io, &mut self.write, cx)
+        pool::drain(&mut self.io, &mut self.write, cx)
     }
-}
-
-/// Writes what is in `out`, all of it.
-fn drain<S: AsyncWrite + Unpin>(io: &mut S, out: &mut Buffer, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-    while !out.is_empty() {
-        let n = ready!(Pin::new(&mut *io).poll_write(cx, out.bytes()))?;
-        if n == 0 {
-            return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-        }
-        out.take(n);
-    }
-    out.rest();
-    Poll::Ready(Ok(()))
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for Batched<S> {
@@ -383,7 +555,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Batched<S> {
         if s.write.len() + data.len() > pool::SIZE {
             ready!(s.drain(cx))?;
         }
-        if data.len() >= pool::SIZE {
+        // enough for a system call of its own
+        if data.len() >= pool::SIZE / 2 {
+            ready!(s.drain(cx))?;
             return Pin::new(&mut s.io).poll_write(cx, data);
         }
         s.write.put(data);
@@ -422,8 +596,28 @@ async fn upgrade<S: AsyncRead + AsyncWrite + Unpin>(io: &mut S, path: &str, host
     let mut key = [0u8; 16];
     getrandom::fill(&mut key).map_err(other)?;
     let key = base64::engine::general_purpose::STANDARD.encode(key);
+    let more = [("Upgrade", "websocket"), ("Connection", "Upgrade"), ("Sec-WebSocket-Version", "13"), ("Sec-WebSocket-Key", &key)];
+    let request = request(path, host, &more, headers)?;
+    io.write_all(request.as_bytes()).await?;
+    io.flush().await?;
+    let mut read = BytesMut::with_capacity(4096);
+    loop {
+        if upgraded(&mut read, &key)? {
+            return Ok(read);
+        }
+        if io.read_buf(&mut read).await? == 0 {
+            return Err(other("WebSocket: the server closed the connection"));
+        }
+    }
+}
+
+/// A GET, with a browser's User-Agent when `headers` have none.
+fn request(path: &str, host: &str, more: &[(&str, &str)], headers: &[(String, String)]) -> io::Result<String> {
     let slash = if path.starts_with('/') { "" } else { "/" };
-    let mut request = format!("GET {slash}{path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n");
+    let mut request = format!("GET {slash}{path} HTTP/1.1\r\nHost: {host}\r\n");
+    for (name, value) in more {
+        request += &format!("{name}: {value}\r\n");
+    }
     if !headers.iter().any(|h| h.0.eq_ignore_ascii_case("user-agent")) {
         request += &format!("User-Agent: {USER_AGENT}\r\n");
     }
@@ -433,24 +627,23 @@ async fn upgrade<S: AsyncRead + AsyncWrite + Unpin>(io: &mut S, path: &str, host
     request += "\r\n";
     // a path or header with a line break in it would be another request
     if request.matches("\r\n").count() != request.matches(['\r', '\n']).count() / 2 || path.contains(['\r', '\n', ' ']) || headers.iter().any(|h| h.0.contains(['\r', '\n']) || h.1.contains(['\r', '\n'])) {
-        return Err(other("WebSocket: a bad path or header"));
+        return Err(other("a bad path or header"));
     }
-    io.write_all(request.as_bytes()).await?;
-    io.flush().await?;
-    let mut read = BytesMut::with_capacity(4096);
-    let end = loop {
-        if let Some(i) = read.windows(4).position(|w| w == b"\r\n\r\n") {
-            break i + 4;
-        }
-        if read.len() > 64 << 10 {
-            return Err(other("WebSocket: an answer too long"));
-        }
-        if io.read_buf(&mut read).await? == 0 {
-            return Err(other("WebSocket: the server closed the connection"));
-        }
+    Ok(request)
+}
+
+/// Takes the head of an HTTP answer off `read`, once it is all there.
+fn head(read: &mut BytesMut) -> io::Result<Option<String>> {
+    let Some(end) = read.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return if read.len() > 64 << 10 { Err(other("an answer too long")) } else { Ok(None) };
     };
-    let head = read.split_to(end);
-    let head = String::from_utf8_lossy(&head);
+    Ok(Some(String::from_utf8_lossy(&read.split_to(end + 4)).into_owned()))
+}
+
+/// Whether the answer to the upgrade with `key` is all there, taken off `read`; an error when it is no yes.
+fn upgraded(read: &mut BytesMut, key: &str) -> io::Result<bool> {
+    use base64::Engine as _;
+    let Some(head) = head(read)? else { return Ok(false) };
     let status = head.lines().next().unwrap_or("");
     if status.split(' ').nth(1) != Some("101") {
         return Err(other(format!("WebSocket: the server answered {status}")));
@@ -461,7 +654,134 @@ async fn upgrade<S: AsyncRead + AsyncWrite + Unpin>(io: &mut S, path: &str, host
     if !head.lines().filter_map(|l| l.split_once(':')).any(|(n, v)| n.eq_ignore_ascii_case("sec-websocket-accept") && v.trim() == wanted) {
         return Err(other("WebSocket: the server's answer is not to this request"));
     }
-    Ok(read)
+    Ok(true)
+}
+
+/// A connection whose request goes with its first bytes: the answer's head is before the server's.
+struct Answered<S> {
+    io: S,
+    read: BytesMut,
+    answered: bool,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Answered<S> {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let s = self.get_mut();
+        while !s.answered {
+            if let Some(head) = head(&mut s.read)? {
+                if !head.starts_with("HTTP/") {
+                    return Poll::Ready(Err(other("HTTP: not a web server's answer")));
+                }
+                s.answered = true;
+                break;
+            }
+            let mut space = [0u8; 4096];
+            let mut space = ReadBuf::new(&mut space);
+            ready!(Pin::new(&mut s.io).poll_read(cx, &mut space))?;
+            if space.filled().is_empty() {
+                return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+            }
+            s.read.extend_from_slice(space.filled());
+        }
+        if s.read.is_empty() {
+            return Pin::new(&mut s.io).poll_read(cx, buf);
+        }
+        let n = s.read.len().min(buf.remaining());
+        buf.put_slice(&s.read.split_to(n));
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Answered<S> {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().io).poll_write(cx, data)
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_flush(cx)
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
+    }
+}
+
+enum State<S> {
+    /// for the first bytes
+    Waiting(S),
+    Connecting(Pin<Box<dyn Future<Output = io::Result<WebSocket<S>>> + Send>>),
+    Open(WebSocket<S>),
+}
+
+/// A WebSocket whose upgrade has the first bytes sent in it: one way less to wait for.
+struct EarlyWebSocket<S> {
+    /// None: the upgrade failed
+    state: Option<State<S>>,
+    path: String,
+    host: String,
+    headers: Vec<(String, String)>,
+    early: Early,
+    /// who reads before there is an upgrade
+    reader: Option<Waker>,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> EarlyWebSocket<S> {
+    /// The WebSocket, once the server has answered; pending while there is no upgrade either.
+    fn poll_open(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<&mut WebSocket<S>>> {
+        if let Some(State::Connecting(connecting)) = &mut self.state {
+            let made = ready!(connecting.as_mut().poll(cx));
+            self.state = None;
+            self.state = Some(State::Open(made?));
+        }
+        match &mut self.state {
+            Some(State::Open(ws)) => Poll::Ready(Ok(ws)),
+            Some(_) => Poll::Pending,
+            None => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+        }
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncRead for EarlyWebSocket<S> {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let s = self.get_mut();
+        if matches!(s.state, Some(State::Waiting(_))) {
+            s.reader = Some(cx.waker().clone());
+        }
+        let ws = ready!(s.poll_open(cx))?;
+        Pin::new(ws).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncWrite for EarlyWebSocket<S> {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+        use base64::Engine as _;
+        let s = self.get_mut();
+        if matches!(s.state, Some(State::Waiting(_))) && !data.is_empty() {
+            let Some(State::Waiting(io)) = s.state.take() else { unreachable!() };
+            let n = data.len().min(s.early.most);
+            let first = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&data[..n]);
+            let (mut path, host, mut headers) = (s.path.clone(), s.host.clone(), s.headers.clone());
+            if s.early.header.is_empty() { path += &first } else { headers.push((s.early.header.clone(), first)) }
+            s.state = Some(State::Connecting(Box::pin(async move { WebSocket::connect(io, &path, &host, &headers).await })));
+            if let Some(reader) = s.reader.take() {
+                reader.wake();
+            }
+            return Poll::Ready(Ok(n));
+        }
+        let ws = ready!(s.poll_open(cx))?;
+        Pin::new(ws).poll_write(cx, data)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let s = self.get_mut();
+        if matches!(s.state, Some(State::Waiting(_))) {
+            return Poll::Ready(Ok(()));
+        }
+        let ws = ready!(s.poll_open(cx))?;
+        Pin::new(ws).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_flush(cx)
+    }
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
@@ -501,7 +821,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
     }
 
     fn drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        drain(&mut self.io, &mut self.out, cx)
+        pool::drain(&mut self.io, &mut self.out, cx)
     }
 }
 

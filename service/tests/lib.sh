@@ -1,5 +1,7 @@
 # What the engine's tests share (wg.sh, vmess.sh, mhr.sh), sourced in their namespace: $svc is the service
 fails=0
+# where the numbers are taken: the site, and what takes uploads (a way may have them in TLS)
+web=http://203.0.113.80:8080 sink=http://203.0.113.80:8081
 # a desktop's firewall, as ufw's: what comes in is dropped, but the loopback's and the answers
 nft -f - <<'RULES'
 table inet firewall {
@@ -39,8 +41,8 @@ speed() { # MB/s of 300 MB, the middle of five, and the engine's CPU ms for each
   before=$(ticks)
   for i in 1 2 3 4 5; do
     case $1 in
-      down) curl -s -m 60 -o /dev/null -w '%{speed_download}\n' "http://203.0.113.80:8080/big" ;;
-      up) curl -s -m 60 -o /dev/null -w '%{speed_upload}\n' -H 'Expect:' -T "$work/www/big" "http://203.0.113.80:8081/" ;;
+      down) curl -s -m 60 -o /dev/null -k -w '%{speed_download}\n' "$web/big" ;;
+      up) curl -s -m 60 -o /dev/null -w '%{speed_upload}\n' -H 'Expect:' -k -T "$work/www/big" "$sink/" ;;
     esac
   done | sort -n | awk 'NR == 3 {printf "%.0f", $1 / 1048576}'
   echo ", CPU ms per 100 MB: $(( ($(ticks) - before) * 1000 / $(getconf CLK_TCK) / 15 ))"
@@ -48,13 +50,13 @@ speed() { # MB/s of 300 MB, the middle of five, and the engine's CPU ms for each
 line() { # a 100 MB download at $1 Mbit/s, the server's link shaped, as the internet's: the CPU ms it took
   $S tc qdisc add dev v1 root tbf rate "$1mbit" burst 64k latency 30ms || return 0
   before=$(ticks)
-  curl -s -m 60 -r 0-99999999 -o /dev/null "http://203.0.113.80:8080/big100"
+  curl -sk -m 60 -r 0-99999999 -o /dev/null "$web/big100" || echo "failed: "
   echo "$(( ($(ticks) - before) * 1000 / $(getconf CLK_TCK) ))"
   $S tc qdisc del dev v1 root
 }
 many() { # MB/s of eight 900 MB downloads at once, all together, and the engine's CPU ms for each 100 MB
   before=$(ticks) began=$(date +%s%N) pids=
-  for i in 1 2 3 4 5 6 7 8; do curl -s -m 60 -o /dev/null -o /dev/null -o /dev/null "http://203.0.113.80:8080/big" "http://203.0.113.80:8080/big" "http://203.0.113.80:8080/big" & pids="$pids $!"; done
+  for i in 1 2 3 4 5 6 7 8; do curl -sk -m 60 -o /dev/null -o /dev/null -o /dev/null "$web/big" "$web/big" "$web/big" & pids="$pids $!"; done
   wait $pids
   echo "$(( 7200000 / (($(date +%s%N) - began) / 1000000) )), CPU ms per 100 MB: $(( ($(ticks) - before) * 1000 / $(getconf CLK_TCK) / 72 ))"
 }

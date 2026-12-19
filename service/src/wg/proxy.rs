@@ -1,8 +1,8 @@
 //! Layer-4 proxies on the Rust engine: what Jiyu TUN takes of the apps' TCP and UDP, each connection
-//! carried to its address by a config's VMess or Trojan, or Argo's VMess (signed in to here, its session
+//! carried to its address by a config's VMess, Trojan or VLESS, or Argo's VMess (signed in to here, its session
 //! kept alive and signed out); the DNS rides on it too.
 
-use super::plan::Proxy;
+use super::plan::{Fixed, Proxy};
 use jiyu_net::masque::Ech;
 use jiyu_net::dns::{Client, Kind, Server, Ways};
 use jiyu_net::argo::{self, Files, Reach, Refused, Session};
@@ -67,7 +67,7 @@ impl Carrier {
     /// `ways`: past the tunnel, for what is looked up before it: of the remote DNS, as the core (the
     /// network's own may answer with a filter's), then of the direct one.
     pub async fn start(proxy: &Proxy, ways: Ways, remote: &Server, (hello, tricks): &(&'static jiyu_net::tls::Hello, jiyu_net::fragment::Tricks), direct_dns: &Arc<Client>, remote_dns: &Arc<Client>) -> Result<Arc<Carrier>, String> {
-        let dial = ways.tcp.clone();
+        let (dial, udp) = (ways.tcp.clone(), ways.udp.clone());
         let servers = [Client::new(remote.clone(), ways, hello, tricks.clone(), Some(direct_dns.clone())), direct_dns.clone()];
         let past = servers.clone();
         let lookup = move |name: String| -> std::pin::Pin<Box<dyn Future<Output = Result<Vec<IpAddr>, String>> + Send>> {
@@ -78,18 +78,27 @@ impl Carrier {
         let (way, argo) = match proxy {
             Proxy::Argo(o) => (Way::Argo(argo::connect(o, &reach, &files()).await?), Some(o.clone())),
             Proxy::Fixed(v) => {
-                let mut tls = v.tls.clone();
-                match (&v.ech, &mut tls) {
-                    (Ech::Off, _) | (_, None) => {}
-                    (Ech::Config(list), Some(tls)) => tls.ech = Some(list.clone()),
-                    (Ech::Lookup(name), Some(tls)) => tls.ech = Some(past[0].ech(name).await?),
-                }
-                let ips = match v.server.parse::<IpAddr>() {
-                    Ok(ip) => vec![ip],
-                    Err(_) => (reach.lookup)(v.server.clone()).await?,
+                let way = async |v: &Fixed| -> Result<Outbound, String> {
+                    let mut tls = v.tls.clone();
+                    match (&v.ech, &mut tls) {
+                        (Ech::Off, _) | (_, None) => {}
+                        (Ech::Config(list), Some(tls)) => tls.ech = Some(list.clone()),
+                        (Ech::Lookup(name), Some(tls)) => tls.ech = Some(past[0].ech(name).await?),
+                    }
+                    let ips = match v.server.parse::<IpAddr>() {
+                        Ok(ip) => vec![ip],
+                        Err(_) => (reach.lookup)(v.server.clone()).await?,
+                    };
+                    let addresses = ips.into_iter().map(|ip| SocketAddr::new(ip, v.port)).collect();
+                    let mut way = Outbound::new(addresses, tls, v.transport.clone(), reach.dial.clone());
+                    way.udp = udp.clone();
+                    Ok(way)
                 };
-                let addresses = ips.into_iter().map(|ip| SocketAddr::new(ip, v.port)).collect();
-                (Way::Fixed(Arc::new((v.client.clone(), Outbound::new(addresses, tls, v.transport.clone(), reach.dial.clone())))), None)
+                let mut main = way(v).await?;
+                if let Some(download) = &v.download {
+                    main.download = Some(Box::new(way(download).await?));
+                }
+                (Way::Fixed(Arc::new((v.client.clone(), main))), None)
             }
         };
         Ok(Arc::new(Carrier { way: RwLock::new(way), argo, reach, remote_dns: remote_dns.clone(), dns: Mutex::default() }))
@@ -169,8 +178,7 @@ impl Carrier {
         let way = self.way();
         let (client, outbound) = way.parts();
         let Ok(server) = self.remote_dns.at().await else { return };
-        let Ok(upstream) = outbound.open().await else { return };
-        let Ok((mut send, mut receive)) = client.connect(upstream, &Target::Ip(server), true) else { return };
+        let Ok((mut send, mut receive)) = client.open(outbound, &Target::Ip(server), true).await else { return };
         // each under an id of the link's own, as two apps may ask with the same
         let pending: Mutex<HashMap<u16, ([u8; 2], oneshot::Sender<Vec<u8>>)>> = Mutex::default();
         let up = async {
@@ -262,12 +270,124 @@ fn transport(outbound: &Outbound) -> String {
     use jiyu_net::v2ray::Transport;
     let over = match outbound.transport {
         Transport::Tcp => "TCP",
+        Transport::Http { .. } => "TCP with an HTTP header",
+        Transport::Xhttp(_) => "XHTTP",
         Transport::WebSocket { .. } => "WebSocket",
         Transport::HttpUpgrade { .. } => "HTTPUpgrade",
         Transport::Grpc { .. } => "gRPC",
     };
     match &outbound.tls {
-        Some(tls) => format!("{over} in TLS ({})", tls.hello.name),
+        Some(tls) => format!("{over} in {} ({})", if tls.reality.is_some() { "REALITY" } else { "TLS" }, tls.hello.name),
         None => over.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::adminbgservice::AdminBgStartRequest;
+    use jiyu_net::relay::relay;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Each server of $CONFIG (own.rs's links_for_the_engine writes it), as a connect has it: a web request, a
+    /// question over UDP, a download. `cargo test -p jiyu-service live -- --ignored --nocapture`; with DEVICE (the
+    /// network's, wlan0) past a VPN that runs, as a connect goes.
+    /// Servers are told by their place in the list alone; the times are to the first byte.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore]
+    async fn live() {
+        let config: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(std::env::var("CONFIG").unwrap()).unwrap()).unwrap();
+        // ONLY=1,4: these alone, one after the other
+        let only: Option<Vec<usize>> = std::env::var("ONLY").ok().map(|o| o.split(',').map(|n| n.parse().unwrap()).collect());
+        let few = Arc::new(tokio::sync::Semaphore::new(if only.is_some() { 1 } else { 5 }));
+        let device = std::env::var("DEVICE").ok();
+        let ways = match device {
+            None => Ways::plain(),
+            Some(device) => {
+                let (tcp, udp) = (device.clone(), device);
+                Ways {
+                    tcp: Arc::new(move |to| {
+                        let device = tcp.clone();
+                        Box::pin(async move {
+                            let socket = tokio::net::TcpSocket::new_v4()?;
+                            socket.bind_device(Some(device.as_bytes()))?;
+                            let tcp = tokio::time::timeout(Duration::from_secs(8), socket.connect(to)).await.map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
+                            let _ = tcp.set_nodelay(true);
+                            Ok(tcp)
+                        })
+                    }),
+                    udp: Arc::new(move |_| {
+                        let socket = std::net::UdpSocket::bind("0.0.0.0:0")?;
+                        socket.set_nonblocking(true)?;
+                        let socket = tokio::net::UdpSocket::from_std(socket)?;
+                        socket.bind_device(Some(udp.as_bytes()))?;
+                        Ok(socket)
+                    }),
+                }
+            }
+        };
+        let each = config["outbounds"].as_array().unwrap().iter().cloned().enumerate().filter(|(i, _)| only.as_ref().is_none_or(|o| o.contains(&(i + 1)))).map(|(i, o)| {
+            let (few, ways) = (few.clone(), ways.clone());
+            (i, tokio::spawn(async move {
+                let _turn = few.acquire().await.unwrap();
+                let settings = serde_json::json!({"enable-tun": true, "chain-status": "off", "tls-fingerprint": "chrome"});
+                let start = AdminBgStartRequest { settings_json: settings.to_string(), config_content: serde_json::json!({"outbounds": [o]}).to_string(), ..Default::default() };
+                let plan = super::super::plan::plan(&start)?;
+                let dns = Client::new(Server::parse("udp://1.1.1.1")?, ways.clone(), plan.dns_tls.0, Default::default(), None);
+                let carrier = Carrier::start(plan.proxy.as_ref().unwrap(), ways, &plan.remote_dns, &plan.dns_tls, &dns, &dns).await?;
+                let way = carrier.way();
+                let (client, outbound) = way.parts();
+                let get = async |host: &str, path: &str, most: usize| -> Result<(usize, u128, u128), String> {
+                    let (mut app, ours) = tokio::io::duplex(1 << 16);
+                    let (begin, target) = (std::time::Instant::now(), Target::Name(host.into(), 80));
+                    let ask = async {
+                        app.write_all(format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: curl/8\r\nConnection: close\r\n\r\n").as_bytes()).await.map_err(|e| e.to_string())?;
+                        let (mut all, mut buf, mut first) = (0, vec![0; 1 << 16], 0);
+                        while all < most {
+                            match app.read(&mut buf).await {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    if all == 0 {
+                                        first = begin.elapsed().as_millis();
+                                    }
+                                    all += n;
+                                }
+                                Err(e) => return Err(e.to_string()),
+                            }
+                        }
+                        Ok((all, first, begin.elapsed().as_millis()))
+                    };
+                    let carried = async {
+                        relay(client, outbound, &target, ours).await.map_err(|e| e.to_string())?;
+                        std::future::pending().await
+                    };
+                    tokio::time::timeout(Duration::from_secs(25), async { tokio::select! { r = ask => r, r = carried => r } }).await.map_err(|_| "no answer in 25 s".to_string())?
+                };
+                let web = get("www.gstatic.com", "/generate_204", usize::MAX).await;
+                if web.as_ref().is_err() || web.as_ref().is_ok_and(|w| w.0 == 0) {
+                    return Err(format!("{}: {}", carrier.name(), web.err().unwrap_or("nothing came".into())));
+                }
+                let again = get("www.gstatic.com", "/generate_204", usize::MAX).await.map(|w| w.1);
+                let udp = async {
+                    let (mut send, mut receive) = client.open(outbound, &Target::Ip("1.1.1.1:53".parse().unwrap()), true).await.map_err(|e| e.to_string())?;
+                    send.send(&jiyu_net::ech::query("example.com", 1, 7)).await.map_err(|e| e.to_string())?;
+                    receive.receive().await.map(<[u8]>::len).map_err(|e| e.to_string())
+                };
+                let udp = tokio::time::timeout(Duration::from_secs(10), udp).await.unwrap_or(Err("no answer".into()));
+                let down = get("cachefly.cachefly.net", "/10mb.test", 10_000_000).await;
+                let down = match down {
+                    Ok((n, _, ms)) if n > 1_000_000 => format!("{:.1} MB/s", n as f64 / 1000.0 / ms as f64),
+                    other => format!("{other:?}"),
+                };
+                Ok::<_, String>(format!("{}: {} ms, then {again:?} ms; UDP {udp:?} bytes; down {down}", carrier.name(), web?.1))
+            }))
+        }).collect::<Vec<_>>();
+        let mut fine = 0;
+        for (i, done) in each {
+            let done = done.await.unwrap();
+            fine += usize::from(done.is_ok());
+            println!("{:>2} {done:?}", i + 1);
+        }
+        println!("{fine} of them carry");
     }
 }

@@ -5,6 +5,7 @@ mod core;
 mod fetch;
 mod logs;
 mod mhr_ca;
+mod own;
 mod profile;
 mod proton;
 mod proton_api;
@@ -12,7 +13,6 @@ mod psiphon;
 mod rules;
 mod store;
 mod tricks;
-mod trojan;
 mod utls;
 
 use crate::core::hcommon::Empty;

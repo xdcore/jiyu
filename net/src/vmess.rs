@@ -176,6 +176,8 @@ enum Length {
     Sealed(Counted),
     /// Trojan's datagrams, each after the address it goes to (or is from), its length and a line's end
     Addressed(Vec<u8>),
+    /// XUDP's (Xray's common/xudp): a Mux connection's frames, the first with the address they go to
+    Xudp { to: Vec<u8>, skip: bool },
 }
 
 /// One way of a connection: its chunks' lengths and cipher.
@@ -242,6 +244,16 @@ impl Body {
         Body { length: Length::Addressed(address), cipher: None }
     }
 
+    /// A datagram after its length (VLESS's).
+    pub(crate) fn sized() -> Body {
+        Body { length: Length::Plain, cipher: None }
+    }
+
+    /// XUDP's datagrams to `to`, a port and an address.
+    pub(crate) fn xudp(to: Vec<u8>) -> Body {
+        Body { length: Length::Xudp { to, skip: false }, cipher: None }
+    }
+
     /// `data` as it goes on the wire, added to `out`; empty data is the end (v2ray reads an empty
     /// chunk as it).
     fn chunk(&mut self, data: &[u8], out: &mut Buffer) {
@@ -257,6 +269,17 @@ impl Body {
                 out.put(address);
                 out.put(&size.to_be_bytes());
                 out.put(b"\r\n");
+            }
+            Length::Xudp { to, .. } => {
+                // the frame's own length, its session (0), new or keep, with data; UDP to where
+                let new = !to.is_empty();
+                out.put(&(if new { 5 + to.len() as u16 } else { 4 }).to_be_bytes());
+                out.put(&[0, 0, if new { 1 } else { 2 }, 1]);
+                if new {
+                    out.put(&[2]);
+                    out.put(&std::mem::take(to));
+                }
+                out.put(&size.to_be_bytes());
             }
             Length::Sealed(c) => {
                 let mut length = (size - TAG as u16).to_be_bytes();
@@ -290,6 +313,17 @@ impl Body {
                 [3, name, ..] => 2 + usize::from(*name) + 6,
                 _ => return Err(other("trojan: a datagram from no kind of address")),
             },
+            // the frame's length and it, then its data's length when it has any
+            Length::Xudp { .. } => match there {
+                [high, low, rest @ ..] => {
+                    let frame = usize::from(u16::from_be_bytes([*high, *low]));
+                    if frame < 4 {
+                        return Err(io::ErrorKind::UnexpectedEof.into());
+                    }
+                    2 + frame + if rest.get(3).is_some_and(|options| options & 1 == 1) { 2 } else { 0 }
+                }
+                _ => 2,
+            },
         })
     }
 
@@ -302,6 +336,15 @@ impl Body {
         }
         if let (Length::Addressed(_), [.., high, low, b'\r', b'\n']) = (&self.length, &*prefix) {
             return Ok(usize::from(u16::from_be_bytes([*high, *low])));
+        }
+        if let Length::Xudp { skip, .. } = &mut self.length {
+            // kept on (2), or alive (4, with data that is no datagram); the end, or another session
+            *skip = match prefix[4] {
+                2 => false,
+                4 => true,
+                _ => return Err(io::ErrorKind::UnexpectedEof.into()),
+            };
+            return Ok(if prefix[5] & 1 == 1 { usize::from(u16::from_be_bytes([prefix[prefix.len() - 2], prefix[prefix.len() - 1]])) } else { 0 });
         }
         let mask = if let Length::Masked(shake) = &mut self.length { shake.next() } else { 0 };
         Ok(usize::from(u16::from_be_bytes([prefix[0], prefix[1]]) ^ mask))
@@ -323,9 +366,11 @@ pub struct Sender<W> {
     out: Buffer,
 }
 
-/// What the server's bytes are: VMess's begin with a header of its own.
+/// What the server's bytes are: VMess's and VLESS's begin with a header of its own.
 enum Opening {
     Header(Keys),
+    /// VLESS's: a version and addons, then the body
+    Answer(Option<Body>),
     Body(Body),
 }
 
@@ -345,12 +390,11 @@ pub struct Receiver<R> {
 }
 
 impl Client {
-    /// A client for the user's `uuid` with sing-box's security names (auto: AES-128-GCM on this CPU, or
-    /// none under TLS, which seals it all already) and authenticated_length.
-    pub fn new(uuid: &str, security: &str, sealed_length: bool, tls: bool) -> Result<Client, String> {
+    /// A client for the user's `uuid` with sing-box's security names (auto: AES-128-GCM on this CPU, in TLS
+    /// too: sing-box has none there, which Xray's servers refuse since 26.11) and authenticated_length.
+    pub fn new(uuid: &str, security: &str, sealed_length: bool) -> Result<Client, String> {
         let id = parse_uuid(uuid).ok_or("vmess: a user ID that is not a UUID")?;
         let security = match security {
-            "" | "auto" if tls => Security::None,
             "" | "auto" if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) => Security::Aes128Gcm,
             "" | "auto" | "chacha20-poly1305" => Security::Chacha20Poly1305,
             "aes-128-gcm" => Security::Aes128Gcm,
@@ -419,7 +463,7 @@ impl<W: AsyncWrite + Unpin> Sender<W> {
             self.upstream.write_all(data).await?;
             return self.upstream.flush().await;
         }
-        let whole = matches!(self.body.length, Length::Addressed(_));
+        let whole = matches!(self.body.length, Length::Addressed(_) | Length::Xudp { .. });
         for part in data.chunks(if whole { usize::MAX } else { CHUNK }) {
             self.body.chunk(part, &mut self.out);
         }
@@ -445,6 +489,11 @@ impl<W: AsyncWrite + Unpin> Sender<W> {
 impl<R: AsyncRead + Unpin> Receiver<R> {
     pub(crate) fn new(upstream: R, body: Body) -> Receiver<R> {
         Receiver::opening(upstream, Opening::Body(body))
+    }
+
+    /// With VLESS's answer before the body.
+    pub(crate) fn answered(upstream: R, body: Body) -> Receiver<R> {
+        Receiver::opening(upstream, Opening::Answer(Some(body)))
     }
 
     fn opening(upstream: R, opening: Opening) -> Receiver<R> {
@@ -488,6 +537,7 @@ impl<R: AsyncRead + Unpin> Receiver<R> {
         match self.eof {
             false => Ok(false),
             true if matches!(self.opening, Opening::Header(_)) => Err(other("vmess: the server closed the connection")),
+            true if matches!(self.opening, Opening::Answer(_)) => Err(crate::vless::closed()),
             true if !self.buf.is_empty() || self.part.is_some() => Err(io::ErrorKind::UnexpectedEof.into()),
             true => Ok(true),
         }
@@ -513,6 +563,11 @@ impl<R: AsyncRead + Unpin> Receiver<R> {
                     self.part = None;
                     self.buf.take(size);
                 }
+                (_, Opening::Answer(body)) => {
+                    let Some(length) = crate::vless::answer(unread)? else { return Ok(None) };
+                    self.opening = Opening::Body(body.take().expect("one answer"));
+                    self.buf.take(length);
+                }
                 (None, Opening::Body(body)) => {
                     if matches!(body.length, Length::Raw) {
                         let there = unread.len();
@@ -524,12 +579,15 @@ impl<R: AsyncRead + Unpin> Receiver<R> {
                     let size = body.size(length)?;
                     self.buf.take(prefix);
                     // an empty datagram is nothing; an empty chunk is the end
-                    self.part = (size > 0 || !matches!(body.length, Length::Addressed(_))).then_some(size);
+                    self.part = (size > 0 || !matches!(body.length, Length::Addressed(_) | Length::Xudp { .. })).then_some(size);
                 }
                 (Some(size), Opening::Body(body)) => {
                     let length = body.open(&mut unread[..size])?;
                     self.part = None;
                     let chunk = self.buf.take(size);
+                    if matches!(body.length, Length::Xudp { skip: true, .. }) {
+                        continue;
+                    }
                     return Ok(Some(chunk.start..chunk.start + length));
                 }
             }
@@ -551,7 +609,10 @@ impl<R: AsyncRead + Unpin> Receiver<R> {
                         break;
                     }
                     Poll::Ready(Ok(_)) => {}
-                    Poll::Ready(Err(e)) if self.buf.len() == before => return Poll::Ready(Err(e)),
+                    Poll::Ready(Err(e)) if self.buf.len() == before => {
+                        let unanswered = matches!(self.opening, Opening::Answer(_));
+                        return Poll::Ready(Err(if unanswered { crate::vless::refused(e) } else { e }));
+                    }
                     Poll::Ready(Err(e)) => {
                         self.failed = Some(e);
                         break;
@@ -567,7 +628,7 @@ impl<R: AsyncRead + Unpin> Receiver<R> {
 }
 
 /// sing's PortThenAddress: the port, then 1 IPv4, 3 IPv6 or 2 a name with its length.
-fn address(out: &mut Vec<u8>, target: &Target) -> io::Result<()> {
+pub(crate) fn address(out: &mut Vec<u8>, target: &Target) -> io::Result<()> {
     match target {
         Target::Ip(a) => {
             out.extend(a.port().to_be_bytes());
@@ -583,7 +644,7 @@ fn address(out: &mut Vec<u8>, target: &Target) -> io::Result<()> {
             }
         }
         Target::Name(name, port) => {
-            let len = u8::try_from(name.len()).map_err(|_| other("vmess: a name over 255 bytes"))?;
+            let len = u8::try_from(name.len()).map_err(|_| other("a name over 255 bytes"))?;
             out.extend(port.to_be_bytes());
             out.push(2);
             out.push(len);
@@ -597,7 +658,7 @@ fn fnv1a(data: &[u8]) -> u32 {
     data.iter().fold(0x811c_9dc5u32, |h, b| (h ^ u32::from(*b)).wrapping_mul(0x0100_0193))
 }
 
-fn parse_uuid(text: &str) -> Option<[u8; 16]> {
+pub(crate) fn parse_uuid(text: &str) -> Option<[u8; 16]> {
     let hex: String = text.trim().chars().filter(|c| *c != '-').collect();
     if hex.len() != 32 {
         return None;

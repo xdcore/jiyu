@@ -516,9 +516,9 @@ async fn probe(o: &Options, reach: &Reach, server: &Conn) -> Result<IpAddr, Stri
         }
         let at_once = addresses.len();
         first(addresses, at_once, |ip| async move {
-            let tls = Tls { server_name: server.server.clone(), insecure: false, hello: o.hello, tricks: o.tricks.clone(), ech: None };
+            let tls = Tls { server_name: server.server.clone(), insecure: false, hello: o.hello, tricks: o.tricks.clone(), ech: None, reality: None, pins: vec![] };
             let host = if server.port == 443 { server.server.clone() } else { format!("{}:{}", server.server, server.port) };
-            let way = Outbound::new(vec![SocketAddr::new(ip, server.port)], Some(tls), Transport::WebSocket { path: "/".into(), host, headers: vec![] }, reach.dial.clone());
+            let way = Outbound::new(vec![SocketAddr::new(ip, server.port)], Some(tls), Transport::WebSocket { path: "/".into(), host, headers: vec![], early: None }, reach.dial.clone());
             way.open().await.map(|_| ip).map_err(|e| e.to_string())
         })
         .await
@@ -584,7 +584,7 @@ pub struct Session {
 impl Session {
     fn new(o: &Options, reach: &Reach, conn: Conn) -> Result<Session, String> {
         let ip = conn.ip.ok_or("the server's address is not known")?;
-        let tls = Tls { server_name: conn.host.clone(), insecure: false, hello: o.hello, tricks: o.tricks.clone(), ech: None };
+        let tls = Tls { server_name: conn.host.clone(), insecure: false, hello: o.hello, tricks: o.tricks.clone(), ech: None, reality: None, pins: vec![] };
         let transport = if conn.grpc {
             Transport::Grpc { service: conn.grpc_service.clone() }
         } else {
@@ -592,9 +592,9 @@ impl Session {
                 "" => conn.host.clone(),
                 h => h.to_string(),
             };
-            Transport::WebSocket { path: conn.ws_path.clone(), host, headers: conn.headers.clone() }
+            Transport::WebSocket { path: conn.ws_path.clone(), host, headers: conn.headers.clone(), early: None }
         };
-        let client = Client::Vmess(vmess::Client::new(&conn.uuid, "auto", false, true)?);
+        let client = Client::Vmess(vmess::Client::new(&conn.uuid, "none", false)?);
         Ok(Session { client, way: Outbound::new(vec![SocketAddr::new(ip, conn.port)], Some(tls), transport, reach.dial.clone()), conn, hello: o.hello })
     }
 
@@ -933,7 +933,7 @@ mod tests {
             let wanted = if grpc {
                 Transport::Grpc { service: "svc".into() }
             } else {
-                Transport::WebSocket { path: "/w".into(), host: "front.test".into(), headers: vec![("Host".into(), "front.test".into()), ("X".into(), "1".into())] }
+                Transport::WebSocket { path: "/w".into(), host: "front.test".into(), headers: vec![("Host".into(), "front.test".into()), ("X".into(), "1".into())], early: None }
             };
             assert_eq!(session.way.transport, wanted);
         }
@@ -980,7 +980,7 @@ mod tests {
             // DNS over the tunnel's UDP
             let (client, way) = session.tunnel();
             let dns = async {
-                let (mut send, mut receive) = client.connect(way.open().await?, &Target::Ip("1.1.1.1:53".parse().unwrap()), true)?;
+                let (mut send, mut receive) = client.open(way, &Target::Ip("1.1.1.1:53".parse().unwrap()), true).await?;
                 send.send(&crate::ech::query("example.com", 1, 7)).await?;
                 receive.receive().await.map(<[u8]>::len)
             };

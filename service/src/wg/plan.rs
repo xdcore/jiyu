@@ -1,7 +1,7 @@
 //! What a connect runs: the Rust engine when the profile is plain WireGuard (a WireGuard config, or
-//! Proton over UDP, TCP or Stealth with a browser's TLS), WARP, MHR, one VMess or Trojan outbound or
+//! Proton over UDP, TCP or Stealth with a browser's TLS), WARP, MHR, one VMess, Trojan or VLESS outbound or
 //! Argo, in VPN mode with rules on names and addresses only; the Go engine module for everything else
-//! (but Trojan, which it does not know: what is not here yet is the app's error). The values are the core's (config/builder.go, proton.go, wireguard_chain.go,
+//! (but Trojan and VLESS, which it does not know: what is not here yet is the app's error). The values are the core's (config/builder.go, proton.go, wireguard_chain.go,
 //! wireguard_noise.go), so a profile runs the same tunnel either way.
 
 use jiyu_net::dns::Server;
@@ -72,7 +72,7 @@ pub enum Proxy {
     Fixed(Fixed),
 }
 
-/// A VMess or Trojan config's server, user and way.
+/// A VMess, Trojan or VLESS config's server, user and way.
 #[derive(Clone)]
 pub struct Fixed {
     pub server: String,
@@ -82,6 +82,8 @@ pub struct Fixed {
     /// its ECH config, put in `tls` at the start
     pub ech: jiyu_net::masque::Ech,
     pub transport: jiyu_net::v2ray::Transport,
+    /// the way XHTTP's download goes, when another
+    pub download: Option<Box<Fixed>>,
 }
 
 // the server and the user are the config's secrets: never printed
@@ -130,16 +132,21 @@ fn cidr(text: &str) -> Option<(IpAddr, u8)> {
     (prefix <= max).then_some((ip, prefix))
 }
 
-/// Whether a connect is through Trojan, its config's or a chain hop's: never the Go engine's.
-pub fn trojan(start: &AdminBgStartRequest) -> bool {
+/// Trojan or VLESS, when a connect is through one, its config's or a chain hop's: never the Go engine's.
+pub fn own(start: &AdminBgStartRequest) -> Option<&'static str> {
     let has = |config: &str| {
         let config: Value = serde_json::from_str(config).unwrap_or_default();
-        config.get("outbounds").and_then(Value::as_array).is_some_and(|all| all.iter().any(|o| str_of(o, "type") == "trojan"))
+        let all = config.get("outbounds").and_then(Value::as_array)?;
+        all.iter().find_map(|o| match str_of(o, "type") {
+            "trojan" => Some("Trojan"),
+            "vless" => Some("VLESS"),
+            _ => None,
+        })
     };
     let s: Value = serde_json::from_str(&start.settings_json).unwrap_or_default();
     let hops = if matches!(str_of(&s, "chain-status"), "" | "off") { &[][..] } else { &["unblocker", "extra-security"] };
-    str_of(&s, "builtin-profile").is_empty() && has(&start.config_content)
-        || hops.iter().any(|hop| has(s.get(*hop).and_then(|h| h.get("profile")).map_or("", |p| str_of(p, "config"))))
+    let main = if str_of(&s, "builtin-profile").is_empty() { has(&start.config_content) } else { None };
+    main.or_else(|| hops.iter().find_map(|hop| has(s.get(*hop).and_then(|h| h.get("profile")).map_or("", |p| str_of(p, "config")))))
 }
 
 /// The Rust engine's plan for a start, or why the Go engine runs it.
@@ -233,9 +240,19 @@ fn connections(proxy: Option<Proxy>) -> Result<Plan, String> {
     Ok(Plan { peers: vec![peer], addresses: vec![address], mtu: LOCAL_MTU, proxy, ..empty_plan() })
 }
 
-/// A profile's config that is one VMess or Trojan outbound (None: another kind, wireguard_config's to read),
-/// of what the Rust client does: Err, the Go engine's.
-// shortcut: packet_encoding xudp goes as plain UDP, a flow to one address; add XUDP if apps need full cone
+/// An option not known here that is set (not empty, false or 0) is the Go engine's, or the app's error.
+fn only(v: &Value, what: &str, known: &[&str]) -> Result<(), String> {
+    let unset = |v: &Value| matches!(v, Value::Null | Value::Bool(false)) || v == 0 || v == "" || v.as_array().is_some_and(Vec::is_empty) || v.as_object().is_some_and(|o| o.is_empty() || o.get("enabled") == Some(&Value::Bool(false)));
+    match v.as_object().into_iter().flatten().find(|(k, v)| !known.contains(&k.as_str()) && !unset(v)) {
+        Some((k, _)) => Err(format!("{what} with {k}")),
+        None => Ok(()),
+    }
+}
+
+/// A profile's config that is one VMess, Trojan or VLESS outbound (None: another kind, wireguard_config's to
+/// read), of what the Rust client does: Err, the Go engine's.
+// shortcut: packet_encoding xudp goes as plain UDP but with Vision, a flow to one address; add it if apps need
+// full cone. multiplex is the client's choice, which the servers of it take without: not used
 fn proxy_config(content: &str, settings: &Value) -> Result<Option<Fixed>, String> {
     let Ok(c) = serde_json::from_str::<Value>(content) else { return Ok(None) };
     let list = |k: &str| c.get(k).and_then(Value::as_array).cloned().unwrap_or_default();
@@ -243,24 +260,37 @@ fn proxy_config(content: &str, settings: &Value) -> Result<Option<Fixed>, String
     let [o] = outbounds.as_slice() else { return Ok(None) };
     let (kind, own) = match str_of(o, "type") {
         "vmess" => ("VMess", &["uuid", "security", "authenticated_length", "packet_encoding"][..]),
-        "trojan" => ("Trojan", &["password", "network"][..]),
+        "trojan" => ("Trojan", &["password", "network", "multiplex"][..]),
+        "vless" => ("VLESS", &["uuid", "flow", "encryption", "network", "packet_encoding", "multiplex"][..]),
         _ => return Ok(None),
     };
     if !list("endpoints").is_empty() {
         return Ok(None);
     }
-    // an option not known here that is set (not empty, false or 0) is the Go engine's
-    let only = |v: &Value, what: &str, known: &[&str]| -> Result<(), String> {
-        let unset = |v: &Value| matches!(v, Value::Null | Value::Bool(false)) || v == 0 || v == "" || v.as_array().is_some_and(Vec::is_empty) || v.as_object().is_some_and(|o| o.is_empty() || o.get("enabled") == Some(&Value::Bool(false)));
-        match v.as_object().into_iter().flatten().find(|(k, v)| !known.contains(&k.as_str()) && !unset(v)) {
-            Some((k, _)) => Err(format!("{what} with {k}")),
-            None => Ok(()),
-        }
-    };
     only(o, kind, &[&["type", "tag", "server", "server_port", "tls", "transport", "tls_fragment", "tcp_fast_open"], own].concat())?;
     if str_of(o, "packet_encoding") == "packetaddr" {
-        return Err("VMess's packetaddr".into());
+        return Err(format!("{kind}'s packetaddr"));
     }
+    let client = match kind {
+        "VMess" => Client::Vmess(jiyu_net::vmess::Client::new(str_of(o, "uuid"), str_of(o, "security"), bool_of(o, "authenticated_length"))?),
+        "Trojan" => Client::Trojan(jiyu_net::trojan::Client::new(str_of(o, "password"))),
+        _ => Client::Vless(jiyu_net::vless::Client::new(str_of(o, "uuid"), str_of(o, "flow"), str_of(o, "encryption"))?),
+    };
+    let way = way(o, kind, client, settings)?;
+    if let Client::Vless(c) = &way.client
+        && c.vision()
+        && !c.encrypted()
+        && (way.tls.is_none() || way.transport != jiyu_net::v2ray::Transport::Tcp)
+    {
+        return Err("VLESS's Vision is for TLS or REALITY on TCP, or for its own encryption".into());
+    }
+    Ok(Some(way))
+}
+
+/// The way to an outbound's server: its address, TLS and transport.
+fn way(o: &Value, kind: &str, client: Client, settings: &Value) -> Result<Fixed, String> {
+    use jiyu_net::v2ray::{Early, Transport as Over};
+    use jiyu_net::xhttp;
     let server = str_of(o, "server").trim().trim_matches(['[', ']']).to_string();
     let port = o.get("server_port").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok()).unwrap_or(0);
     if server.is_empty() || port == 0 {
@@ -268,8 +298,9 @@ fn proxy_config(content: &str, settings: &Value) -> Result<Option<Fixed>, String
     }
     let null = Value::Null;
     let (t, w) = (o.get("tls").unwrap_or(&null), o.get("transport").unwrap_or(&null));
+    let texts = |v: &Value| -> Vec<String> { v.as_str().map(|s| vec![s.to_string()]).unwrap_or_else(|| v.as_array().into_iter().flatten().filter_map(|s| s.as_str().map(String::from)).collect()) };
     let tls = if bool_of(t, "enabled") {
-        only(t, &format!("{kind}'s TLS"), &["enabled", "server_name", "insecure", "alpn", "utls", "ech"])?;
+        only(t, &format!("{kind}'s TLS"), &["enabled", "server_name", "insecure", "alpn", "utls", "ech", "reality", "certificate_sha256"])?;
         let name = str_of(t, "server_name");
         let mut tricks = jiyu_net::fragment::Tricks::from_settings(settings, false)?;
         // the config's own fragment, where the settings have none
@@ -278,12 +309,26 @@ fn proxy_config(content: &str, settings: &Value) -> Result<Option<Fixed>, String
             let own = serde_json::json!({"fragment-size": f["size"], "fragment-sleep": f["sleep"], "fragment-method": f["method"], "fragment-max-split": f["max_split"]});
             tricks = jiyu_net::fragment::Tricks::from_settings(&serde_json::json!({"tls-tricks": own}), true)?;
         }
+        let r = t.get("reality").unwrap_or(&null);
+        let reality = if bool_of(r, "enabled") {
+            only(r, "REALITY", &["enabled", "public_key", "short_id", "mldsa65_verify", "key_share"])?;
+            Some(jiyu_net::reality::Reality::new(str_of(r, "public_key"), str_of(r, "short_id"), str_of(r, "mldsa65_verify"))?)
+        } else {
+            None
+        };
+        let pin = |text: String| -> Result<[u8; 32], String> {
+            let hex = |t: &str| -> Option<Vec<u8>> { (t.len() == 64).then(|| (0..32).map(|i| u8::from_str_radix(t.get(2 * i..2 * i + 2)?, 16).ok()).collect()).flatten() };
+            let bytes = hex(&text.replace(':', "")).or_else(|| base64::engine::general_purpose::STANDARD.decode(&text).ok());
+            bytes.and_then(|b| b.try_into().ok()).ok_or_else(|| format!("{kind}'s pinned certificate, which is not a SHA-256"))
+        };
         Some(jiyu_net::v2ray::Tls {
             server_name: if name.is_empty() { server.clone() } else { name.into() },
             insecure: bool_of(t, "insecure"),
             hello: jiyu_net::tls::hello(str_of(settings, "tls-fingerprint")),
             tricks,
             ech: None,
+            reality,
+            pins: texts(t.get("certificate_sha256").unwrap_or(&null)).into_iter().map(pin).collect::<Result<_, _>>()?,
         })
     } else {
         None
@@ -303,36 +348,66 @@ fn proxy_config(content: &str, settings: &Value) -> Result<Option<Fixed>, String
             (config, _) => Ech::Config(jiyu_net::ech::parse(config).ok_or("an ECH config that does not parse")?),
         }
     };
-    let text = |v: &Value| v.as_str().or_else(|| v.as_array()?.first()?.as_str()).unwrap_or("").to_string();
+    let text = |v: &Value| texts(v).into_iter().next().unwrap_or_default();
     let headers = |w: &Value| -> Vec<(String, String)> { w.get("headers").and_then(Value::as_object).into_iter().flatten().map(|(k, v)| (k.clone(), text(v))).collect() };
     let host_in = |headers: &[(String, String)]| headers.iter().find(|h| h.0.eq_ignore_ascii_case("host") && !h.1.is_empty()).map(|h| h.1.clone());
     let address = if server.contains(':') { format!("[{server}]:{port}") } else { format!("{server}:{port}") };
+    // a request's Host when the config has none: TLS's name, or the address
+    let name = tls.as_ref().map_or(server.clone(), |t| t.server_name.clone());
+    let mut download = None;
     let transport = match str_of(w, "type") {
-        "" => jiyu_net::v2ray::Transport::Tcp,
+        "" => Over::Tcp,
+        // Xray's HTTP header, which is HTTP/1.1 in TLS too; else v2ray's HTTP/2
+        "http" if tls.is_none() || w.get("version") == Some(&Value::from(1)) => {
+            only(w, "HTTP", &["type", "version", "method", "host", "path", "headers"])?;
+            let headers: Vec<_> = headers(w).into_iter().filter(|h| h.0.eq_ignore_ascii_case("user-agent")).collect();
+            Over::Http { hosts: texts(&w["host"]), paths: texts(&w["path"]).iter().flat_map(|p| p.split(',')).map(String::from).collect(), headers }
+        }
+        "http" => {
+            only(w, "HTTP", &["type", "version", "method", "host", "path", "headers", "idle_timeout", "ping_timeout"])?;
+            let host = texts(&w["host"]).into_iter().find(|h| !h.is_empty()).unwrap_or(name);
+            Over::Xhttp(xhttp::Config::v2ray_http(w, &host)?.into())
+        }
         "ws" => {
-            // early data is the client's choice: without it the server upgrades as well
             only(w, "WebSocket", &["type", "path", "headers", "max_early_data", "early_data_header_name"])?;
             let headers = headers(w);
-            jiyu_net::v2ray::Transport::WebSocket { path: str_of(w, "path").into(), host: host_in(&headers).unwrap_or(address), headers }
+            let most = w.get("max_early_data").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let early = (most > 0).then(|| Early { most, header: str_of(w, "early_data_header_name").into() });
+            Over::WebSocket { path: str_of(w, "path").into(), host: host_in(&headers).unwrap_or(address), headers, early }
         }
         "httpupgrade" => {
             only(w, "HTTPUpgrade", &["type", "path", "host", "headers"])?;
             let headers = headers(w);
             let name = tls.as_ref().map_or(address, |t| t.server_name.clone());
             let host = Some(str_of(w, "host").to_string()).filter(|h| !h.is_empty()).or_else(|| host_in(&headers)).unwrap_or(name);
-            jiyu_net::v2ray::Transport::HttpUpgrade { path: str_of(w, "path").into(), host, headers }
+            Over::HttpUpgrade { path: str_of(w, "path").into(), host, headers }
         }
         "grpc" => {
             only(w, "gRPC", &["type", "service_name", "idle_timeout", "ping_timeout", "permit_without_stream"])?;
-            jiyu_net::v2ray::Transport::Grpc { service: str_of(w, "service_name").into() }
+            Over::Grpc { service: str_of(w, "service_name").into() }
+        }
+        "xhttp" => {
+            let d = w.get("download").filter(|d| d.is_object());
+            if let Some(d) = d {
+                // sing-box's has its transport's options beside the server's
+                let mut d = d.clone();
+                if d.get("transport").is_none() {
+                    d["transport"] = d.clone();
+                    d["transport"]["type"] = "xhttp".into();
+                }
+                download = Some(Box::new(way(&d, kind, client.clone(), settings)?));
+            }
+            let alpn = tls.is_some().then(|| texts(t.get("alpn").unwrap_or(&null)));
+            let reality = tls.as_ref().is_some_and(|t| t.reality.is_some());
+            let config = xhttp::Config::parse(w, &name, alpn.as_deref(), reality)?;
+            if config.version == xhttp::Version::H3 && tls.as_ref().is_some_and(|t| !t.pins.is_empty()) {
+                return Err(format!("{kind} over HTTP/3 with a pinned certificate"));
+            }
+            Over::Xhttp(config.into())
         }
         other => return Err(format!("{kind} over {other}")),
     };
-    let client = match kind {
-        "VMess" => Client::Vmess(jiyu_net::vmess::Client::new(str_of(o, "uuid"), str_of(o, "security"), bool_of(o, "authenticated_length"), tls.is_some())?),
-        _ => Client::Trojan(jiyu_net::trojan::Client::new(str_of(o, "password"))),
-    };
-    Ok(Some(Fixed { server, port, client, tls, ech, transport }))
+    Ok(Fixed { server, port, client, tls, ech, transport, download })
 }
 
 /// A profile's config: one WireGuard endpoint, a full tunnel to one peer.
@@ -521,14 +596,14 @@ mod tests {
         };
         let v = vmess(with(&|_| {}));
         assert_eq!((v.server.as_str(), v.port, v.tls.unwrap().server_name.as_str()), ("vm.test", 443, "front.test"));
-        assert_eq!(v.transport, Over::WebSocket { path: "/w?x=1".into(), host: "cdn.test".into(), headers: vec![("Host".into(), "cdn.test".into())] });
+        assert_eq!(v.transport, Over::WebSocket { path: "/w?x=1".into(), host: "cdn.test".into(), headers: vec![("Host".into(), "cdn.test".into())], early: Some(jiyu_net::v2ray::Early { most: 2048, header: String::new() }) }, "sing-box's early data");
         assert_eq!(vmess(with(&|o| o["transport"] = json!({"type": "grpc", "service_name": "s"}))).transport, Over::Grpc { service: "s".into() });
         let plain = vmess(with(&|o| (o["transport"], o["tls"]) = (json!(null), json!({"enabled": false, "ech": {"enabled": true}}))));
         assert!(plain.tls.is_none() && plain.transport == Over::Tcp);
         // what the Rust client lacks is the Go engine's
         for (why, change) in [
-            ("a transport", &(|o: &mut Value| o["transport"] = json!({"type": "xhttp"})) as &dyn Fn(&mut Value)),
-            ("REALITY", &|o| o["tls"]["reality"] = json!({"enabled": true, "public_key": "k"})),
+            ("a transport", &(|o: &mut Value| o["transport"] = json!({"type": "quic"})) as &dyn Fn(&mut Value)),
+            ("a bad REALITY key", &|o| o["tls"]["reality"] = json!({"enabled": true, "public_key": "k"})),
             ("alterId", &|o| o["alter_id"] = json!(4)),
             ("mux", &|o| o["multiplex"] = json!({"enabled": true})),
             ("a detour", &|o| o["detour"] = json!("x")),
@@ -564,20 +639,66 @@ mod tests {
         // what is not here yet is no engine's: told by name
         let why = |s: Value, c: Value| {
             let s = start(s, c);
-            assert!(trojan(&s));
+            assert_eq!(own(&s), Some("Trojan"));
             plan(&s).err().unwrap()
         };
-        assert_eq!(why(vpn(), config(&|o| o["multiplex"] = json!({"enabled": true}))), "Trojan with multiplex");
-        assert_eq!(why(vpn(), config(&|o| o["tls"]["reality"] = json!({"enabled": true}))), "Trojan's TLS with reality");
+        assert_eq!(why(vpn(), config(&|o| o["tls"]["disable_sni"] = json!(true))), "Trojan's TLS with disable_sni");
+        assert_eq!(why(vpn(), config(&|o| o["tls"]["certificate_sha256"] = json!(["ab"]))), "Trojan's pinned certificate, which is not a SHA-256");
+        assert!(fixed(config(&|o| o["multiplex"] = json!({"enabled": true}))).tls.is_some(), "the server takes it without");
+        assert_eq!(fixed(config(&|o| o["tls"]["certificate_sha256"] = json!(["AB".repeat(32)]))).tls.unwrap().pins, [[0xab; 32]]);
         let mut chained = vpn();
         chained["chain-status"] = json!("extra_security");
         assert_eq!(why(chained.clone(), config(&|_| {})), "a chain hop");
         chained["extra-security"] = json!({"profile": {"config": config(&|_| {}).to_string()}});
-        assert_eq!(why(chained, json!({"outbounds": [{"type": "vless"}]})), "a chain hop");
+        assert_eq!(own(&start(chained, json!({"outbounds": [{"type": "shadowsocks"}]}))), Some("Trojan"), "a hop's");
         let mut argo = vpn();
         argo["builtin-profile"] = json!("argo");
-        assert!(!trojan(&start(argo, config(&|_| {}))), "a built-in's own");
-        assert!(!trojan(&start(vpn(), json!({"outbounds": [{"type": "vmess"}]}))));
+        assert_eq!(own(&start(argo, config(&|_| {}))), None, "a built-in's own");
+        assert_eq!(own(&start(vpn(), json!({"outbounds": [{"type": "vmess"}]}))), None);
+    }
+
+    #[test]
+    fn a_vless_config_runs_on_rust_alone() {
+        use jiyu_net::v2ray::Transport as Over;
+        use jiyu_net::xhttp::{Mode, Version};
+        let key = "jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0";
+        let encryption = format!("mlkem768x25519plus.native.0rtt.{key}");
+        let base = json!({"type": "vless", "tag": "v", "server": "v.test", "server_port": 443, "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811", "packet_encoding": "xudp"});
+        let with = |more: Value| {
+            let mut o = base.clone();
+            o.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            let s = start(vpn(), json!({"outbounds": [o]}));
+            assert_eq!(own(&s), Some("VLESS"));
+            plan(&s)
+        };
+        let fixed = |more: Value| match with(more).unwrap().proxy {
+            Some(Proxy::Fixed(p)) => p,
+            other => panic!("{other:?}"),
+        };
+        let reality = json!({"enabled": true, "server_name": "s.test", "reality": {"enabled": true, "public_key": key, "short_id": "ab"}});
+        let v = fixed(json!({"flow": "xtls-rprx-vision", "tls": reality, "multiplex": {"enabled": true}}));
+        assert_eq!((v.client.name(), v.tls.unwrap().reality.is_some(), v.transport), ("VLESS", true, Over::Tcp));
+        // the download goes to a server of its own, in TLS of its own
+        let v = fixed(json!({"encryption": encryption, "transport": {"type": "xhttp", "mode": "stream-up", "path": "/x", "host": "h.test",
+            "download": {"server": "d.test", "server_port": 8443, "tls": {"enabled": true, "server_name": "d.test", "alpn": ["h3"]}, "transport": {"type": "xhttp", "path": "/x"}}}}));
+        let d = v.download.unwrap();
+        let http = |t: &Over| match t {
+            Over::Xhttp(c) => (c.mode, c.version),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!((http(&v.transport), http(&d.transport).1, d.server.as_str(), d.port), ((Mode::StreamUp, Version::H1), Version::H3, "d.test", 8443));
+        let header = json!({"type": "http", "version": 1, "host": ["a.test", "b.test"], "path": "/a,/b"});
+        assert_eq!(fixed(json!({"transport": header, "tls": {"enabled": true}})).transport, Over::Http { hosts: vec!["a.test".into(), "b.test".into()], paths: vec!["/a".into(), "/b".into()], headers: vec![] });
+        assert_eq!(http(&fixed(json!({"transport": {"type": "http", "path": "/p"}, "tls": {"enabled": true}})).transport), (Mode::StreamOne, Version::H2), "v2ray's HTTP/2");
+        for (why, more) in [
+            ("VLESS's Vision is for TLS or REALITY on TCP, or for its own encryption", json!({"flow": "xtls-rprx-vision"})),
+            ("VLESS: the flow xtls-rprx-direct", json!({"flow": "xtls-rprx-direct"})),
+            ("VLESS over kcp", json!({"transport": {"type": "kcp"}})),
+            ("VLESS with finalmask", json!({"finalmask": {"udp": [1]}})),
+            ("VLESS with detour", json!({"detour": "x"})),
+        ] {
+            assert_eq!(with(more).err().unwrap(), why);
+        }
     }
 
     #[test]
@@ -597,7 +718,7 @@ mod tests {
         let mut warp = vpn();
         warp["builtin-profile"] = json!("wireguard");
         assert!(plan(&start(warp, wg(peer.clone()))).is_err());
-        assert!(plan(&start(vpn(), json!({"outbounds": [{"type": "vless", "tag": "v"}]}))).is_err());
+        assert!(plan(&start(vpn(), json!({"outbounds": [{"type": "shadowsocks", "tag": "v"}]}))).is_err());
         assert!(plan(&start(vpn(), wg(json!({"address": "auto", "port": 0, "public_key": KEY}))))
             .is_err_and(|e| e.contains("WARP")));
         let mut guarded = vpn();

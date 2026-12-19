@@ -288,7 +288,7 @@ impl Core {
     /// Reads a profile: its Trojans here, the rest, when there is any, with the core's parser, which checks
     /// that it can run it.
     pub async fn parse(&self, content: &str) -> Result<String, String> {
-        match crate::trojan::take(content) {
+        match crate::own::take(content) {
             Some(taken) => {
                 let parsed = match &taken.rest {
                     Some(rest) => Some(self.parse_others(rest).await?),
@@ -486,29 +486,34 @@ mod tests {
         status.lines().find_map(|l| l.strip_prefix("VmRSS:")).and_then(|v| v.split_whitespace().next()?.parse().ok()).unwrap_or(0)
     }
 
-    /// Trojans among what the core reads, in every form it comes in: each back in its place, read here, and no
+    /// Trojans and VLESSes among what the core reads, in every form it comes in: each back in its place, read here, and no
     /// core for a profile of them alone. Run it as module_on_demand.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore]
-    async fn trojans_beside_the_cores() {
+    async fn ours_beside_the_cores() {
         let core = Core::start().await.expect("JiyuCli");
         core.parse("trojan://p@t.test:443#alone").await.unwrap();
         assert!(core.0.module.lock().await.is_none(), "no core for a Trojan");
-        let vless = "vless://00000000-0000-0000-0000-000000000000@10.0.0.1:443?security=tls&sni=example.com&type=tcp";
-        let links = format!("{vless}#a\ntrojan://p@t.test:443?type=ws&path=/w#same\n{vless}#b -> trojan://p@t2.test:443#same");
+        let hy2 = "hy2://p@10.0.0.1:443?sni=example.com";
+        let links = format!("{hy2}#a\ntrojan://p@t.test:443?type=ws&path=/w#same\n{hy2}#b -> trojan://p@t2.test:443#same");
         let clash = "proxies:\n  - {name: same, type: trojan, server: t.test, port: 443, password: p}\n  - {name: s, type: ss, server: 10.0.0.2, port: 1, cipher: aes-128-gcm, password: p, dialer-proxy: same}\n  - {name: same, type: trojan, server: t2.test, port: 443, password: p}\n";
         let xray = r#"{"outbounds":[{"protocol":"trojan","tag":"same","settings":{"servers":[{"address":"t.test","port":443,"password":"p"}]},"streamSettings":{"security":"tls"}},{"protocol":"shadowsocks","tag":"s","settings":{"address":"10.0.0.2","port":1,"method":"aes-128-gcm","password":"p"}}]}"#;
         let sing_box = r#"{"outbounds":[{"type":"socks","tag":"s","server":"10.0.0.2","server_port":1,"detour":"same"},{"type":"trojan","tag":"same","server":"t.test","server_port":443,"password":"p"}]}"#;
-        for (content, trojans) in [(links.as_str(), 2), (clash, 2), (xray, 1), (sing_box, 1)] {
+        // the same with each a VLESS
+        let vless = |content: &str| content.replace("trojan://p@", "vless://p@").replace("\"trojan\"", "\"vless\"").replace("type: trojan", "type: vless").replace("port: 443, password: p", "port: 443, uuid: p").replace("\"port\":443,\"password\":\"p\"}]", "\"port\":443,\"id\":\"p\"}]").replace("\"server_port\":443,\"password\"", "\"server_port\":443,\"uuid\"");
+        let vless = [(links.as_str(), 2), (clash, 2), (xray, 1), (sing_box, 1)].map(|(content, n)| (vless(content), n));
+        let vless = vless.iter().map(|(content, n)| (content.as_str(), *n));
+        for (content, trojans) in [(links.as_str(), 2), (clash, 2), (xray, 1), (sing_box, 1)].into_iter().chain(vless) {
             let parsed: serde_json::Value = serde_json::from_str(&core.parse(content).await.unwrap_or_else(|e| panic!("{content}: {e}"))).unwrap();
             let all = parsed["outbounds"].as_array().unwrap();
             println!("{}", serde_json::to_string(all).unwrap());
-            let ours: Vec<_> = all.iter().filter(|o| o["type"] == "trojan").collect();
+            let own = |o: &serde_json::Value| o["type"] == "trojan" || o["type"] == "vless";
+            let ours: Vec<_> = all.iter().filter(|o| own(o)).collect();
             assert_eq!(ours.len(), trojans, "{content}");
-            assert!(ours.iter().all(|o| o["password"] == "p" && o["server"].as_str().unwrap().ends_with(".test") && o["tag"].as_str().unwrap().starts_with("same")));
+            assert!(ours.iter().all(|o| (o["password"] == "p" || o["uuid"] == "p") && o["server"].as_str().unwrap().ends_with(".test") && o["tag"].as_str().unwrap().starts_with("same")));
             assert!(trojans < 2 || ours[0]["tag"] != ours[1]["tag"], "each its own name");
-            assert!(!parsed.to_string().contains("jiyu_trojan"), "no placeholder left");
-            let others = all.iter().filter(|o| o["type"] != "trojan").count();
+            assert!(!parsed.to_string().contains("jiyu_own"), "no placeholder left");
+            let others = all.iter().filter(|o| !own(o)).count();
             assert!(others > 0, "{content}");
             // what goes through one still does
             for o in all.iter().filter(|o| o.get("detour").is_some()) {
@@ -530,20 +535,20 @@ mod tests {
         assert!(core.0.module.lock().await.is_none(), "settings start no core");
 
         let began = Instant::now();
-        let parsed = core.parse("vless://00000000-0000-0000-0000-000000000000@10.0.0.1:443?security=tls&sni=example.com&type=tcp#probe").await;
+        let parsed = core.parse("hy2://p@10.0.0.1:443?sni=example.com#probe").await;
         println!("first call, core started, ms: {}", began.elapsed().as_millis());
         assert!(parsed.expect("parse").contains("10.0.0.1"));
         let pid = core.0.module.lock().await.as_ref().and_then(|m| m.process.id()).unwrap();
         println!("core rss after a parse kb: {}", rss_kb(pid));
         let began = Instant::now();
-        core.parse("vless://00000000-0000-0000-0000-000000000000@10.0.0.2:443?security=tls&sni=example.com&type=tcp#b").await.unwrap();
+        core.parse("hy2://p@10.0.0.2:443?sni=example.com#b").await.unwrap();
         println!("next call, core running, ms: {}", began.elapsed().as_millis());
 
         tokio::time::sleep(IDLE_AFTER * 2 + Duration::from_secs(1)).await;
         assert!(core.0.module.lock().await.is_none(), "the idle core stopped");
         assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists(), "its process is gone");
         // and starts again, with the settings it was given
-        core.parse("vless://00000000-0000-0000-0000-000000000000@10.0.0.3:443?security=tls&sni=example.com&type=tcp#c").await.unwrap();
+        core.parse("hy2://p@10.0.0.3:443?sni=example.com#c").await.unwrap();
         core.close().await;
     }
 }

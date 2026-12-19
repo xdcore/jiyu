@@ -828,6 +828,7 @@ fn generate_bindings(config: &Config) -> Result<PathBuf, Box<dyn std::error::Err
         "hrss.h",
         "md4.h",
         "md5.h",
+        "mldsa.h", // Jiyu: REALITY's ML-DSA-65
         "mlkem.h",
         "obj_mac.h",
         "objects.h",

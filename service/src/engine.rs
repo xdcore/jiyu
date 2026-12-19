@@ -114,16 +114,18 @@ impl Engine {
     }
 
     /// Starts the Rust engine for a start the plan takes: Ok(true) when it runs, Ok(false) for the
-    /// Go module to run it. What ran before is stopped first, either way. WARP, MHR, Argo and Trojan are
-    /// Rust's alone: when they cannot start, the app hears why (Err), and no Go engine runs them.
+    /// Go module to run it. What ran before is stopped first, either way. WARP, MHR, Argo, Trojan and
+    /// VLESS are Rust's alone: when they cannot start, the app hears why (Err), and no Go engine runs them.
     async fn start_rust_locked(&self, start: &AdminBgStartRequest) -> Result<bool, Status> {
         self.stop_rust().await;
         let mut plan = match crate::wg::plan::plan(start) {
             Ok(plan) => plan,
             // what Argo's settings lack, or a DNS server's address, is the user's to set, whichever engine
             Err(why) if why.starts_with("Argo: ") || why.starts_with("DNS: ") => return Err(Status::unavailable(why)),
-            Err(why) if crate::wg::plan::trojan(start) => return Err(Status::unavailable(format!("Trojan: not on Jiyu's engine yet: {why}"))),
             Err(why) => {
+                if let Some(own) = crate::wg::plan::own(start) {
+                    return Err(Status::unavailable(format!("{own}: not on Jiyu's engine yet: {why}")));
+                }
                 eprintln!("{SERVICE}: the Go engine runs this connect: {why}");
                 return Ok(false);
             }
@@ -132,7 +134,7 @@ impl Engine {
         // whose failure is the app's error, with no Go engine after it
         let alone = match &plan.proxy {
             Some(crate::wg::plan::Proxy::Argo(_)) => "Argo",
-            Some(crate::wg::plan::Proxy::Fixed(p)) if matches!(p.client, jiyu_net::relay::Client::Trojan(_)) => "Trojan",
+            Some(crate::wg::plan::Proxy::Fixed(p)) if !matches!(p.client, jiyu_net::relay::Client::Vmess(_)) => p.client.name(),
             _ if plan.warp.is_some() => "WARP",
             _ if plan.mhr.is_some() => "MHR",
             _ => "",

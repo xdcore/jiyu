@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
-use tokio::io::{AsyncRead, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// A buffer's size: the longest VMess chunk fits, its length and tag with it
 pub const SIZE: usize = 68 << 10;
@@ -114,6 +114,19 @@ impl Buffer {
     pub async fn fill<R: AsyncRead + Unpin>(&mut self, from: &mut R, most: usize) -> io::Result<usize> {
         std::future::poll_fn(|cx| self.poll_fill(from, cx, most)).await
     }
+}
+
+/// Writes what is in `out`, all of it.
+pub fn drain<S: AsyncWrite + Unpin>(io: &mut S, out: &mut Buffer, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    while !out.is_empty() {
+        let n = ready!(Pin::new(&mut *io).poll_write(cx, out.bytes()))?;
+        if n == 0 {
+            return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+        }
+        out.take(n);
+    }
+    out.rest();
+    Poll::Ready(Ok(()))
 }
 
 impl Drop for Buffer {
