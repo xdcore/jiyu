@@ -3,39 +3,28 @@
 //! (authenticated_length), or none's bytes as they are. TCP and plain UDP (command 2, a datagram a
 //! chunk) over any stream: TCP, TLS, WebSocket or gRPC (crate::v2ray).
 
-use crate::tun::UdpFlow;
+use crate::pool::{self, Buffer};
+use crate::relay::Target;
 use btls::hash::MessageDigest;
 use btls::symm::{Cipher, Crypter, Mode};
 use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
 use std::io::{self, IoSlice};
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::ops::Range;
-use std::pin::Pin;
 use std::task::Poll;
-use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 
 const TAG: usize = 16;
 /// sing-vmess's WriteChunkSize: its reader takes chunks up to 16 KiB
 const CHUNK: usize = 15000;
 /// An app's bytes sent at once at most: more chunks to a write for a connection that is busy
-const SEND: usize = 4 * CHUNK;
-/// What a connection's reads take at once: at first, and once it is busy (the longest chunk fits)
-const READ_FIRST: usize = 16 << 10;
-const READ: usize = 68 << 10;
+pub(crate) const SEND: usize = 4 * CHUNK;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Security {
     Aes128Gcm,
     Chacha20Poly1305,
     None,
-}
-
-/// Where a connection goes: an address, or a name the server looks up.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Target {
-    Ip(SocketAddr),
-    Name(String, u16),
 }
 
 #[derive(Clone)]
@@ -185,10 +174,12 @@ enum Length {
     Plain,
     Masked(Box<Shake>),
     Sealed(Counted),
+    /// Trojan's datagrams, each after the address it goes to (or is from), its length and a line's end
+    Addressed(Vec<u8>),
 }
 
 /// One way of a connection: its chunks' lengths and cipher.
-struct Body {
+pub(crate) struct Body {
     length: Length,
     cipher: Option<Counted>,
 }
@@ -241,41 +232,65 @@ impl Keys {
 }
 
 impl Body {
+    /// The connection's bytes as they are.
+    pub(crate) fn raw() -> Body {
+        Body { length: Length::Raw, cipher: None }
+    }
+
+    /// Trojan's datagrams to `address`.
+    pub(crate) fn datagrams(address: Vec<u8>) -> Body {
+        Body { length: Length::Addressed(address), cipher: None }
+    }
+
     /// `data` as it goes on the wire, added to `out`; empty data is the end (v2ray reads an empty
     /// chunk as it).
-    fn chunk(&mut self, data: &[u8], out: &mut Vec<u8>) {
+    fn chunk(&mut self, data: &[u8], out: &mut Buffer) {
         if data.is_empty() && self.cipher.is_none() {
             return;
         }
         let size = (data.len() + if self.cipher.is_some() { TAG } else { 0 }) as u16;
         match &mut self.length {
             Length::Raw => {}
-            Length::Plain => out.extend(size.to_be_bytes()),
-            Length::Masked(shake) => out.extend((size ^ shake.next()).to_be_bytes()),
+            Length::Plain => out.put(&size.to_be_bytes()),
+            Length::Masked(shake) => out.put(&(size ^ shake.next()).to_be_bytes()),
+            Length::Addressed(address) => {
+                out.put(address);
+                out.put(&size.to_be_bytes());
+                out.put(b"\r\n");
+            }
             Length::Sealed(c) => {
                 let mut length = (size - TAG as u16).to_be_bytes();
                 let nonce = Nonce::assume_unique_for_key(c.next());
                 let tag = c.cipher.seal_in_place_separate_tag(nonce, Aad::empty(), &mut length).expect("seal");
-                out.extend(length);
-                out.extend(tag.as_ref());
+                out.put(&length);
+                out.put(tag.as_ref());
             }
         }
         let start = out.len();
-        out.extend_from_slice(data);
+        out.put(data);
         if let Some(c) = &mut self.cipher {
             let nonce = Nonce::assume_unique_for_key(c.next());
-            let tag = c.cipher.seal_in_place_separate_tag(nonce, Aad::empty(), &mut out[start..]).expect("seal");
-            out.extend(tag.as_ref());
+            let tag = c.cipher.seal_in_place_separate_tag(nonce, Aad::empty(), &mut out.bytes_mut()[start..]).expect("seal");
+            out.put(tag.as_ref());
         }
     }
 
-    /// How many bytes before a chunk's data say its length.
-    fn prefix(&self) -> usize {
-        match self.length {
+    /// How many bytes before a chunk's data say its length, as far as those there tell.
+    fn prefix(&self, there: &[u8]) -> io::Result<usize> {
+        Ok(match self.length {
             Length::Raw => 0,
             Length::Plain | Length::Masked(_) => 2,
             Length::Sealed(_) => 2 + TAG,
-        }
+            // the address's kind, itself, its port; the length and the line's end
+            Length::Addressed(_) => match there {
+                [] => 1,
+                [1, ..] => 1 + 4 + 6,
+                [4, ..] => 1 + 16 + 6,
+                [3] => 2,
+                [3, name, ..] => 2 + usize::from(*name) + 6,
+                _ => return Err(other("trojan: a datagram from no kind of address")),
+            },
+        })
     }
 
     /// A chunk's size on the wire after its prefix, its tag with it.
@@ -284,6 +299,9 @@ impl Body {
             let nonce = c.next();
             let length = open(&c.cipher, &nonce, &[], prefix)?;
             return Ok(usize::from(u16::from_be_bytes([length[0], length[1]])) + TAG);
+        }
+        if let (Length::Addressed(_), [.., high, low, b'\r', b'\n']) = (&self.length, &*prefix) {
+            return Ok(usize::from(u16::from_be_bytes([*high, *low])));
         }
         let mask = if let Length::Masked(shake) = &mut self.length { shake.next() } else { 0 };
         Ok(usize::from(u16::from_be_bytes([prefix[0], prefix[1]]) ^ mask))
@@ -297,22 +315,26 @@ impl Body {
     }
 }
 
-/// A connection's way out, its request written.
+/// A connection's way out.
 pub struct Sender<W> {
     upstream: W,
     body: Body,
-    out: Vec<u8>,
+    /// what goes out next: the request, until something goes with it
+    out: Buffer,
 }
 
-/// Its way back: the server's header is read with the first chunk.
+/// What the server's bytes are: VMess's begin with a header of its own.
+enum Opening {
+    Header(Keys),
+    Body(Body),
+}
+
+/// Its way back.
 pub struct Receiver<R> {
     upstream: R,
-    keys: Keys,
-    body: Option<Body>,
-    /// what was read and not taken yet is at start..end; the chunks are opened in it
-    buf: Vec<u8>,
-    start: usize,
-    end: usize,
+    opening: Opening,
+    /// what was read and not taken yet; the chunks are opened in it
+    buf: Buffer,
     /// the size of the part (the server's header, or a chunk) whose length is known
     part: Option<usize>,
     /// the stream's end, and the empty chunk's
@@ -338,8 +360,9 @@ impl Client {
         Ok(Client { key: md5(&[&id, b"c48619fe-8f02-49e0-b9e9-edf763e17e21"]), security, sealed_length })
     }
 
-    /// Writes the request for `target` (UDP: plain, a datagram a chunk) on `upstream`.
-    pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(&self, mut upstream: S, target: &Target, udp: bool) -> io::Result<(Sender<WriteHalf<S>>, Receiver<ReadHalf<S>>)> {
+    /// A connection to `target` (UDP: plain, a datagram a chunk) on `upstream`; the request goes with the
+    /// first bytes sent.
+    pub fn connect<S: AsyncRead + AsyncWrite + Unpin>(&self, upstream: S, target: &Target, udp: bool) -> io::Result<(Sender<WriteHalf<S>>, Receiver<ReadHalf<S>>)> {
         let mut random = [0u8; 16 + 16 + 1 + 1 + 4 + 8 + 15];
         getrandom::fill(&mut random).map_err(other)?;
         let request_nonce: [u8; 16] = random[..16].try_into().unwrap();
@@ -376,47 +399,63 @@ impl Client {
         let at = |salt: &str| kdf(&self.key, salt, &[&auth, connection_nonce]);
         seal(&gcm(&at("VMess Header AEAD Key_Length")[..16]), &at("VMess Header AEAD Nonce_Length"), &auth, &mut length);
         seal(&gcm(&at("VMess Header AEAD Key")[..16]), &at("VMess Header AEAD Nonce"), &auth, &mut header);
-        let mut request = auth;
-        request.extend(length);
-        request.extend_from_slice(connection_nonce);
-        request.extend(header);
-        upstream.write_all(&request).await?;
-        upstream.flush().await?;
+        let mut request = Buffer::default();
+        for part in [&auth[..], &length, connection_nonce, &header] {
+            request.put(part);
+        }
         let (read, write) = tokio::io::split(upstream);
-        let body = keys.body(&request_key, &request_nonce);
-        Ok((Sender { upstream: write, body, out: Vec::new() }, Receiver::new(read, keys)))
+        Ok((Sender::new(write, keys.body(&request_key, &request_nonce), request), Receiver::opening(read, Opening::Header(keys))))
     }
 }
 
 impl<W: AsyncWrite + Unpin> Sender<W> {
-    /// Sends `data` as chunks (UDP: one datagram, one chunk); empty is the end.
+    pub(crate) fn new(upstream: W, body: Body, request: Buffer) -> Sender<W> {
+        Sender { upstream, body, out: request }
+    }
+
+    /// Sends `data` as chunks (UDP: one datagram, one chunk), the request before the first.
     pub async fn send(&mut self, data: &[u8]) -> io::Result<()> {
-        if matches!(self.body.length, Length::Raw) {
+        if self.out.is_empty() && matches!(self.body.length, Length::Raw) {
             self.upstream.write_all(data).await?;
             return self.upstream.flush().await;
         }
-        self.out.clear();
-        if data.is_empty() {
-            self.body.chunk(data, &mut self.out);
-        }
-        for part in data.chunks(CHUNK) {
+        let whole = matches!(self.body.length, Length::Addressed(_));
+        for part in data.chunks(if whole { usize::MAX } else { CHUNK }) {
             self.body.chunk(part, &mut self.out);
         }
-        self.upstream.write_all(&self.out).await?;
+        self.request().await
+    }
+
+    /// Sends the request alone, when nothing goes with it.
+    pub(crate) async fn request(&mut self) -> io::Result<()> {
+        let sent = self.upstream.write_all(self.out.bytes()).await;
+        self.out.clear();
+        sent?;
         self.upstream.flush().await
+    }
+
+    /// The end of what is sent: v2ray reads the empty chunk as it, sing-vmess only the stream's close.
+    pub(crate) async fn end(&mut self) -> io::Result<()> {
+        self.body.chunk(&[], &mut self.out);
+        self.request().await?;
+        self.upstream.shutdown().await
     }
 }
 
 impl<R: AsyncRead + Unpin> Receiver<R> {
-    fn new(upstream: R, keys: Keys) -> Receiver<R> {
-        Receiver { upstream, keys, body: None, buf: vec![0; READ_FIRST], start: 0, end: 0, part: None, eof: false, over: false, failed: None }
+    pub(crate) fn new(upstream: R, body: Body) -> Receiver<R> {
+        Receiver::opening(upstream, Opening::Body(body))
+    }
+
+    fn opening(upstream: R, opening: Opening) -> Receiver<R> {
+        Receiver { upstream, opening, buf: Buffer::default(), part: None, eof: false, over: false, failed: None }
     }
 
     /// The next chunk from the server (UDP: a datagram); empty at its end.
     pub async fn receive(&mut self) -> io::Result<&[u8]> {
         loop {
             if let Some(chunk) = self.chunk()? {
-                return Ok(&self.buf[chunk]);
+                return Ok(self.buf.at(chunk));
             }
             if self.ended()? {
                 return Ok(&[]);
@@ -426,7 +465,7 @@ impl<R: AsyncRead + Unpin> Receiver<R> {
     }
 
     /// Every chunk that is there, waiting for one at least; none at the server's end.
-    async fn receive_all(&mut self) -> io::Result<Vec<IoSlice<'_>>> {
+    pub(crate) async fn receive_all(&mut self) -> io::Result<Vec<IoSlice<'_>>> {
         let mut chunks: Vec<Range<usize>> = Vec::new();
         while !self.over {
             while let Some(chunk) = self.chunk()? {
@@ -441,15 +480,15 @@ impl<R: AsyncRead + Unpin> Receiver<R> {
             }
             self.fill().await?;
         }
-        Ok(chunks.into_iter().map(|chunk| IoSlice::new(&self.buf[chunk])).collect())
+        Ok(chunks.into_iter().map(|chunk| IoSlice::new(self.buf.at(chunk))).collect())
     }
 
     /// Whether the stream ended where it may: between chunks.
     fn ended(&self) -> io::Result<bool> {
         match self.eof {
             false => Ok(false),
-            true if self.body.is_none() => Err(other("vmess: the server closed the connection")),
-            true if self.start < self.end || self.part.is_some() => Err(io::ErrorKind::UnexpectedEof.into()),
+            true if matches!(self.opening, Opening::Header(_)) => Err(other("vmess: the server closed the connection")),
+            true if !self.buf.is_empty() || self.part.is_some() => Err(io::ErrorKind::UnexpectedEof.into()),
             true => Ok(true),
         }
     }
@@ -457,39 +496,41 @@ impl<R: AsyncRead + Unpin> Receiver<R> {
     /// The next chunk, opened, when all of it is there; the server's header is read before the first.
     fn chunk(&mut self) -> io::Result<Option<Range<usize>>> {
         loop {
-            let unread = &mut self.buf[self.start..self.end];
-            match (self.part, &mut self.body) {
+            let unread = self.buf.bytes_mut();
+            match (self.part, &mut self.opening) {
                 (Some(size), _) if unread.len() < size => return Ok(None),
-                (None, None) => {
+                (None, Opening::Header(keys)) => {
                     let Some(length) = unread.get_mut(..2 + TAG) else { return Ok(None) };
-                    let (key, nonce) = self.keys.response();
+                    let (key, nonce) = keys.response();
                     let length = open(&gcm(&kdf(&key, "AEAD Resp Header Len Key", &[])[..16]), &kdf(&nonce, "AEAD Resp Header Len IV", &[]), &[], length)?;
                     self.part = Some(usize::from(u16::from_be_bytes([length[0], length[1]])) + TAG);
-                    self.start += 2 + TAG;
+                    self.buf.take(2 + TAG);
                 }
-                (Some(size), None) => {
-                    let (key, nonce) = self.keys.response();
+                (Some(size), Opening::Header(keys)) => {
+                    let (key, nonce) = keys.response();
                     open(&gcm(&kdf(&key, "AEAD Resp Header Key", &[])[..16]), &kdf(&nonce, "AEAD Resp Header IV", &[]), &[], &mut unread[..size])?;
-                    self.body = Some(self.keys.body(&key, &nonce));
+                    self.opening = Opening::Body(keys.body(&key, &nonce));
                     self.part = None;
-                    self.start += size;
+                    self.buf.take(size);
                 }
-                (None, Some(body)) => {
+                (None, Opening::Body(body)) => {
                     if matches!(body.length, Length::Raw) {
-                        let all = self.start..self.end;
-                        self.start = self.end;
+                        let there = unread.len();
+                        let all = self.buf.take(there);
                         return Ok((!all.is_empty()).then_some(all));
                     }
-                    let prefix = body.prefix();
+                    let prefix = body.prefix(unread)?;
                     let Some(length) = unread.get_mut(..prefix) else { return Ok(None) };
-                    self.part = Some(body.size(length)?);
-                    self.start += prefix;
+                    let size = body.size(length)?;
+                    self.buf.take(prefix);
+                    // an empty datagram is nothing; an empty chunk is the end
+                    self.part = (size > 0 || !matches!(body.length, Length::Addressed(_))).then_some(size);
                 }
-                (Some(size), Some(body)) => {
-                    let data = self.start..self.start + body.open(&mut unread[..size])?;
+                (Some(size), Opening::Body(body)) => {
+                    let length = body.open(&mut unread[..size])?;
                     self.part = None;
-                    self.start += size;
-                    return Ok(Some(data));
+                    let chunk = self.buf.take(size);
+                    return Ok(Some(chunk.start..chunk.start + length));
                 }
             }
         }
@@ -500,31 +541,22 @@ impl<R: AsyncRead + Unpin> Receiver<R> {
         if let Some(e) = self.failed.take() {
             return Err(e);
         }
-        // a read that filled the buffer: the connection is busy
-        let busy = self.end == self.buf.len();
-        self.buf.copy_within(self.start..self.end, 0);
-        (self.start, self.end) = (0, self.end - self.start);
-        let part = self.part.unwrap_or(0);
-        if busy || part > self.buf.len() {
-            self.buf.resize((self.buf.len() * 2).max(part).min(READ), 0);
-        }
-        let before = self.end;
+        let before = self.buf.len();
         std::future::poll_fn(|cx| {
             // a TLS record or a WebSocket message a read: all that are there go on together
-            while self.end < self.buf.len() {
-                let mut room = ReadBuf::new(&mut self.buf[self.end..]);
-                match Pin::new(&mut self.upstream).poll_read(cx, &mut room) {
-                    Poll::Ready(Ok(())) if room.filled().is_empty() => {
+            while self.buf.len() < pool::SIZE {
+                match self.buf.poll_fill(&mut self.upstream, cx, pool::SIZE) {
+                    Poll::Ready(Ok(0)) => {
                         self.eof = true;
                         break;
                     }
-                    Poll::Ready(Ok(())) => self.end += room.filled().len(),
-                    Poll::Ready(Err(e)) if self.end == before => return Poll::Ready(Err(e)),
+                    Poll::Ready(Ok(_)) => {}
+                    Poll::Ready(Err(e)) if self.buf.len() == before => return Poll::Ready(Err(e)),
                     Poll::Ready(Err(e)) => {
                         self.failed = Some(e);
                         break;
                     }
-                    Poll::Pending if self.end == before => return Poll::Pending,
+                    Poll::Pending if self.buf.len() == before => return Poll::Pending,
                     Poll::Pending => break,
                 }
             }
@@ -577,97 +609,11 @@ fn parse_uuid(text: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
-/// How long a connection whose app has sent its all may stay with no answer
-const HALF_CLOSED: Duration = Duration::from_secs(60);
-
-/// A TCP connection carried both ways: `local`'s bytes to `target` through `upstream`, and back.
-pub async fn relay<S, L>(client: &Client, upstream: S, target: &Target, local: L) -> io::Result<()>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-    L: AsyncRead + AsyncWrite + Unpin,
-{
-    let (mut send, mut receive) = client.connect(upstream, target, false).await?;
-    let (mut local_read, mut local_write) = tokio::io::split(local);
-    let up = async {
-        let mut buf = vec![0u8; CHUNK];
-        loop {
-            let n = local_read.read(&mut buf).await?;
-            send.send(&buf[..n]).await?;
-            // the end: v2ray reads the empty chunk as it, sing-vmess only the stream's close
-            if n == 0 {
-                return send.upstream.shutdown().await;
-            }
-            if n == CHUNK {
-                buf.resize(SEND, 0);
-            }
-        }
-    };
-    let down = async {
-        loop {
-            let mut chunks = receive.receive_all().await?;
-            if chunks.is_empty() {
-                return local_write.shutdown().await;
-            }
-            let mut left = &mut chunks[..];
-            while !left.is_empty() {
-                match local_write.write_vectored(left).await? {
-                    0 => return Err(io::ErrorKind::WriteZero.into()),
-                    n => IoSlice::advance_slices(&mut left, n),
-                }
-            }
-        }
-    };
-    tokio::pin!(up, down);
-    // the server's end is the connection's; the app's leaves the answer its time
-    tokio::select! {
-        r = &mut down => r,
-        r = &mut up => {
-            r?;
-            tokio::time::timeout(HALF_CLOSED, down).await.unwrap_or(Ok(()))
-        }
-    }
-}
-
-/// A UDP flow carried both ways (plain UDP, its destination fixed) until either side ends it, or
-/// nothing comes or goes for `idle`.
-pub async fn relay_udp<S>(client: &Client, upstream: S, mut flow: UdpFlow, idle: Duration) -> io::Result<()>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let (mut send, mut receive) = client.connect(upstream, &Target::Ip(flow.dst), true).await?;
-    let reply = flow.reply();
-    let last = std::sync::Mutex::new(Instant::now());
-    let up = async {
-        while let Some(datagram) = flow.datagrams.recv().await {
-            *last.lock().unwrap() = Instant::now();
-            send.send(&datagram).await?;
-        }
-        io::Result::Ok(())
-    };
-    let down = async {
-        loop {
-            let datagram = receive.receive().await?;
-            if datagram.is_empty() || !reply.send(datagram) {
-                return io::Result::Ok(());
-            }
-            *last.lock().unwrap() = Instant::now();
-        }
-    };
-    let quiet = async {
-        loop {
-            let since = last.lock().unwrap().elapsed();
-            if since >= idle {
-                return;
-            }
-            tokio::time::sleep(idle - since).await;
-        }
-    };
-    tokio::select! { r = up => r, r = down => r, _ = quiet => Ok(()) }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::pin::Pin;
+    use tokio::io::ReadBuf;
 
     #[test]
     fn small_parts() {
@@ -708,8 +654,9 @@ mod tests {
     #[tokio::test]
     async fn an_error_after_bytes_waits_for_them() {
         let keys = Keys { key: [7; 16], nonce: [9; 16], security: Security::Aes128Gcm, sealed_length: false, udp: false };
-        let mut wire = Vec::new();
+        let mut wire = Buffer::default();
         keys.body(&[7; 16], &[9; 16]).chunk(b"last words", &mut wire);
+        let wire = wire.bytes().to_vec();
         struct Broken(Vec<u8>);
         impl AsyncRead for Broken {
             fn poll_read(mut self: Pin<&mut Self>, _: &mut std::task::Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
@@ -720,10 +667,10 @@ mod tests {
                 Poll::Ready(Ok(()))
             }
         }
-        let mut r = Receiver { body: Some(keys.body(&[7; 16], &[9; 16])), ..Receiver::new(Broken(wire.clone()), keys) };
+        let mut r = Receiver::new(Broken(wire.clone()), keys.body(&[7; 16], &[9; 16]));
         assert_eq!(&*r.receive_all().await.unwrap()[0], b"last words");
         assert_eq!(r.receive_all().await.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
-        let mut r = Receiver { body: Some(keys.body(&[7; 16], &[9; 16])), ..Receiver::new(pieces(&wire[..9], 4), keys) };
+        let mut r = Receiver::new(pieces(&wire[..9], 4), keys.body(&[7; 16], &[9; 16]));
         assert_eq!(r.receive_all().await.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
     }
 
@@ -733,11 +680,12 @@ mod tests {
             for (sealed_length, udp) in [(false, false), (true, false), (false, true)] {
                 let keys = Keys { key: [7; 16], nonce: [9; 16], security, sealed_length, udp };
                 let mut w = keys.body(&[7; 16], &[9; 16]);
-                let (mut wire, long) = (Vec::new(), vec![3u8; 40000]);
+                let (mut wire, long) = (Buffer::default(), vec![3u8; 40000]);
                 w.chunk(b"hello", &mut wire);
                 w.chunk(&long, &mut wire);
                 w.chunk(&[], &mut wire);
-                let receiver = |wire| Receiver { body: Some(keys.body(&[7; 16], &[9; 16])), ..Receiver::new(wire, keys) };
+                let wire = wire.bytes().to_vec();
+                let receiver = |wire| Receiver::new(wire, keys.body(&[7; 16], &[9; 16]));
                 if security != Security::None || udp {
                     let mut r = receiver(pieces(&wire, 7));
                     assert_eq!(r.receive().await.unwrap(), b"hello", "{security:?}");
@@ -760,129 +708,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    /// VMess against sing-box's own server (the core's `srun`), every security and transport, TCP and UDP:
-    /// `cargo test -p jiyu-net vmess -- --ignored` with the core built in target/core (or $JIYU_CORE).
-    #[tokio::test]
-    #[ignore]
-    async fn against_sing_box() {
-        let core = std::env::var("JIYU_CORE").unwrap_or(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/core/JiyuCli").into());
-        let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let echo_at = echo.local_addr().unwrap();
-        tokio::spawn(async move {
-            loop {
-                let (mut s, _) = echo.accept().await.unwrap();
-                tokio::spawn(async move {
-                    let (mut r, mut w) = s.split();
-                    let _ = tokio::io::copy(&mut r, &mut w).await;
-                });
-            }
-        });
-        let udp_echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let udp_at = udp_echo.local_addr().unwrap();
-        tokio::spawn(async move {
-            let mut buf = [0u8; 2048];
-            loop {
-                let (n, from) = udp_echo.recv_from(&mut buf).await.unwrap();
-                udp_echo.send_to(&buf[..n], from).await.unwrap();
-            }
-        });
-        let free = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let (port, ws_port, grpc_port) = (free(), free(), free());
-        let group = btls::ec::EcGroup::from_curve_name(btls::nid::Nid::X9_62_PRIME256V1).unwrap();
-        let identity = crate::tls::Identity::self_signed(&btls::ec::EcKey::generate(&group).unwrap().private_key_to_der().unwrap()).unwrap();
-        let text = |pem: Vec<u8>| String::from_utf8(pem).unwrap();
-        let tls = |alpn: &str| serde_json::json!({"enabled": true, "server_name": "argo.test", "alpn": [alpn],
-            "certificate": text(identity.cert.to_pem().unwrap()), "key": text(identity.key.private_key_to_pem_pkcs8().unwrap())});
-        let uuid = "b831381d-6324-4d53-ad4f-8cda48b30811";
-        let dir = std::env::temp_dir().join(format!("jiyu-vmess-{port}"));
-        std::fs::create_dir_all(&dir).unwrap();
-        let config = serde_json::json!({
-            "log": {"level": "warn"},
-            "inbounds": [
-                {"type": "vmess", "tag": "tcp", "listen": "127.0.0.1", "listen_port": port, "users": [{"uuid": uuid, "alterId": 0}]},
-                {"type": "vmess", "tag": "ws", "listen": "127.0.0.1", "listen_port": ws_port, "users": [{"uuid": uuid, "alterId": 0}],
-                 "tls": tls("http/1.1"), "transport": {"type": "ws", "path": "/w", "headers": {"Host": "argo.test"}}},
-                {"type": "vmess", "tag": "grpc", "listen": "127.0.0.1", "listen_port": grpc_port, "users": [{"uuid": uuid, "alterId": 0}],
-                 "tls": tls("h2"), "transport": {"type": "grpc", "service_name": "svc"}}
-            ],
-            "outbounds": [{"type": "direct"}]
-        });
-        std::fs::write(dir.join("c.json"), config.to_string()).unwrap();
-        struct Server(std::process::Child);
-        impl Drop for Server {
-            fn drop(&mut self) {
-                let _ = self.0.kill();
-            }
-        }
-        let _server = Server(
-            std::process::Command::new(&core)
-                .args(["srun", "-c"])
-                .arg(dir.join("c.json"))
-                .current_dir(&dir)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .expect("the core"),
-        );
-        for _ in 0..50 {
-            if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        use crate::v2ray::{Outbound, Tls, Transport};
-        let to = |port: u16, tls: bool, transport: Transport| {
-            let tls = tls.then(|| Tls { server_name: "argo.test".into(), insecure: true, hello: crate::tls::hello("chrome"), tricks: Default::default() });
-            std::sync::Arc::new(Outbound::new(vec![SocketAddr::from(([127, 0, 0, 1], port))], tls, transport, crate::mhr::plain_dial()))
-        };
-        let ways = [
-            to(port, false, Transport::Tcp),
-            to(ws_port, true, Transport::WebSocket { path: "/w".into(), host: "argo.test".into(), headers: vec![("X-Extra".into(), "1".into())] }),
-            to(grpc_port, true, Transport::Grpc { service: "svc".into() }),
-        ];
-        let five = Duration::from_secs(5);
-        let big: Vec<u8> = (0..3_000_000u32).map(|i| (i * 7 >> 3) as u8).collect();
-        for way in &ways {
-            for (security, sealed) in [("aes-128-gcm", false), ("aes-128-gcm", true), ("chacha20-poly1305", false), ("chacha20-poly1305", true), ("none", false)] {
-                let what = format!("{:?} {security} {sealed}", way.transport);
-                let client = Client::new(uuid, security, sealed, false).unwrap();
-                // TCP, 3 MB each way at once, two connections side by side
-                let carry = || async {
-                    let (app, ours) = tokio::io::duplex(1 << 16);
-                    let way_is_ws = matches!(way.transport, Transport::WebSocket { .. });
-                    let (client, way) = (client.clone(), way.clone());
-                    let target = Target::Name("localhost".into(), echo_at.port());
-                    let relayed = tokio::spawn(async move { relay(&client, way.open().await?, &target, ours).await });
-                    let mut back = vec![0u8; big.len()];
-                    let (mut app_r, mut app_w) = tokio::io::split(app);
-                    let both = async { tokio::join!(async { app_w.write_all(&big).await?; app_w.shutdown().await }, app_r.read_exact(&mut back)) };
-                    let (w, r) = tokio::time::timeout(five * 4, both).await.unwrap_or_else(|_| panic!("{what}: stuck"));
-                    if w.is_err() || r.is_err() {
-                        panic!("{what}: {w:?} {r:?}: {:?}", relayed.await);
-                    }
-                    assert!(back == big, "{what}");
-                    drop((app_r, app_w));
-                    // a WebSocket is not half closed: its end is not waited for
-                    if !way_is_ws {
-                        tokio::time::timeout(five, relayed).await.unwrap_or_else(|_| panic!("{what}: no end")).unwrap().unwrap();
-                    }
-                };
-                tokio::join!(carry(), carry());
-                // UDP: datagrams there and back, whole
-                let (mut send, mut receive) = client.connect(way.open().await.unwrap(), &Target::Ip(udp_at), true).await.unwrap();
-                for datagram in [&b"ping"[..], &[5u8; 1400][..]] {
-                    send.send(datagram).await.unwrap();
-                    assert_eq!(tokio::time::timeout(five, receive.receive()).await.unwrap().unwrap(), datagram, "{what} UDP");
-                }
-            }
-        }
-        // a user the server does not know: an error, not a wait
-        let stranger = Client::new("b831381d-6324-4d53-ad4f-000000000000", "auto", false, true).unwrap();
-        let (_app, ours) = tokio::io::duplex(64);
-        let refused = tokio::time::timeout(Duration::from_secs(30), relay(&stranger, ways[2].open().await.unwrap(), &Target::Ip(echo_at), ours)).await;
-        assert!(matches!(refused, Ok(Err(_))), "{refused:?}");
-        let _ = std::fs::remove_dir_all(dir);
     }
 }

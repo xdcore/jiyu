@@ -1,17 +1,20 @@
 #!/bin/sh
-# VMess on the Rust engine end to end, in namespaces of its own (as wg.sh: no password, the host's network
-# untouched): sing-box's VMess server (the core's `srun`) over TCP, WebSocket in TLS and gRPC in TLS, a DNS
-# and a web server in one network namespace; the service, driven by examples/probe.rs, in another.
+# VMess, or Trojan, on the Rust engine end to end, in namespaces of its own (as wg.sh: no password, the host's
+# network untouched): sing-box's VMess server (the core's `srun`) over TCP, WebSocket in TLS and gRPC in TLS, or
+# Xray's Trojan server (xray.sh) over TLS, WebSocket in TLS and gRPC in TLS, a DNS and a web server in one network
+# namespace; the service, driven by examples/probe.rs, in another.
 # Usage: service/tests/vmess.sh [go]   (go: the same proxies on the Go engine module)
+#        PROXY=trojan service/tests/vmess.sh   (Rust's alone: the Go core does not know it)
 # SERVICE_BIN: another build of the service (target/release/jiyu-service, for the numbers)
-# WAYS: only these of "tcp ws grpc"
+# WAYS: only these of "tcp ws grpc"; MEMORY=1: the service's memory with many connections, not the speeds
 set -eu
 if [ "${VMESS_TEST_INNER:-}" != 1 ]; then
   cd "$(dirname "$0")/../.."
   export PATH="$HOME/.cargo/bin:$PATH"
   . service/tests/cores.sh
   cargo build -q -p jiyu-service --bins --example probe
-  export root="$PWD" mode="${1:-rust}" work="$(mktemp -d)"
+  export root="$PWD" mode="${1:-rust}" work="$(mktemp -d)" PROXY="${PROXY:-vmess}"
+  [ "$PROXY" = vmess ] || service/tests/xray.sh
   trap 'rm -rf "$work"' EXIT
   mkdir -p "$work/data" "$work/run" "$work/empty" "$work/www" "$work/box"
   head -c 48 /dev/urandom | base64 | tr -d '\n=' >"$work/data/control.secret"
@@ -63,6 +66,8 @@ $S python3 -I -m http.server --bind 203.0.113.80 -d "$work/www" 8080 2>"$work/ht
 bg="$bg $!"
 $S python3 -I "$helpers" sink 203.0.113.80 8081 &
 bg="$bg $!"
+$S python3 -I "$helpers" hold 203.0.113.80 8082 &
+bg="$bg $!"
 # a container of this host's: its packets are forwarded, not sent by a socket here
 unshare -n sleep 300 &
 guest=$!
@@ -88,7 +93,20 @@ cat >"$work/box/c.json" <<CONFIG
 {"type":"vmess","tag":"grpc","listen":"10.99.0.1","listen_port":1003,$user,$(tls h2),$grpc}],
 "outbounds":[{"type":"direct"}]}
 CONFIG
-(cd "$work/box" && exec $S "$root/target/core/JiyuCli" srun -D "$work/box" -c "$work/box/c.json" >"$work/box.log" 2>&1) &
+if [ "$PROXY" = trojan ]; then
+  xtls="\"security\":\"tls\",\"tlsSettings\":{\"certificates\":[{\"certificateFile\":\"$work/tls.crt\",\"keyFile\":\"$work/tls.key\"}]}"
+  xin() { echo "{\"listen\":\"10.99.0.1\",\"port\":$1,\"protocol\":\"trojan\",\"settings\":{\"clients\":[{\"password\":\"$uuid\"}]},\"streamSettings\":{$xtls,$2}}"; }
+  cat >"$work/box/x.json" <<CONFIG
+{"log":{"loglevel":"warning"},"inbounds":[
+$(xin 1001 '"network":"raw"'),
+$(xin 1002 '"network":"ws","wsSettings":{"path":"/w"}'),
+$(xin 1003 '"network":"grpc","grpcSettings":{"serviceName":"svc"}')],
+"outbounds":[{"protocol":"freedom","settings":{"finalRules":[{"action":"allow"}]}}]}
+CONFIG
+  $S "$root/target/xray" run -c "$work/box/x.json" >"$work/box.log" 2>&1 &
+else
+  (cd "$work/box" && exec $S "$root/target/core/JiyuCli" srun -D "$work/box" -c "$work/box/c.json" >"$work/box.log" 2>&1) &
+fi
 bg="$bg $!"
 
 # the service
@@ -113,22 +131,27 @@ settings="{\"enable-tun\":true,\"chain-status\":\"off\",\"log-level\":\"warn\",\
 client_tls='"tls":{"enabled":true,"insecure":true,"server_name":"front.test","utls":{"enabled":true,"fingerprint":"chrome"}}'
 for way in ${WAYS:-tcp ws grpc}; do
   case $way in
-    tcp) more='"server_port":1001,"security":"auto","authenticated_length":true' ;;
-    ws) more="\"server_port\":1002,\"security\":\"auto\",$client_tls,$ws,\"headers\":{\"Host\":\"front.test\"}}" ;;
-    grpc) more="\"server_port\":1003,\"security\":\"chacha20-poly1305\",$client_tls,$grpc" ;;
+    tcp) more='"server_port":1001' own='"security":"auto","authenticated_length":true' ;;
+    ws) more="\"server_port\":1002,$client_tls,$ws,\"headers\":{\"Host\":\"front.test\"}}" own='"security":"auto"' ;;
+    grpc) more="\"server_port\":1003,$client_tls,$grpc" own='"security":"chacha20-poly1305"' ;;
   esac
+  name=VMess user="\"uuid\":\"$uuid\",\"packet_encoding\":\"xudp\",$own"
+  if [ "$PROXY" = trojan ]; then
+    name=Trojan user="\"password\":\"$uuid\""
+    [ $way = tcp ] && more="$more,$client_tls"
+  fi
   # by name over WebSocket: asked of the remote DNS before the tunnel is up
   host=10.99.0.1
   [ $way = ws ] && [ "$mode" = rust ] && host=vm.test
-  export CONFIG="{\"outbounds\":[{\"type\":\"vmess\",\"tag\":\"v\",\"server\":\"$host\",\"uuid\":\"$uuid\",\"packet_encoding\":\"xudp\",$more}]}"
-  echo "--- VMess over $way ($mode engine)"
+  export CONFIG="{\"outbounds\":[{\"type\":\"$PROXY\",\"tag\":\"v\",\"server\":\"$host\",$user,$more}]}"
+  echo "--- $name over $way ($mode engine)"
   # both DNS servers over TCP in one of them
   export SETTINGS="$settings"
   [ $way = grpc ] && SETTINGS=$(echo "$settings" | sed 's,udp://,tcp://,g')
   $probe start
   check "web through the proxy" '[ "$(curl -s -m 8 http://203.0.113.80:8080/hello)" = hello ]'
   if [ "$mode" = rust ]; then
-    check "on the Rust engine, the kernel's TCP" "grep 'Rust engine: VMess over' '$work/service.log' | tail -1 | grep -q \"the kernel's TCP on the loopback\""
+    check "on the Rust engine, the kernel's TCP" "grep 'Rust engine: $name over' '$work/service.log' | tail -1 | grep -q \"the kernel's TCP on the loopback\""
     check "a container's, through the TUN, whole" "$G curl -s -m 30 http://203.0.113.80:8080/random | cmp - '$work/www/random'"
     check "two connections from one port, to two sites" "python3 -I '$helpers' oneport 203.0.113.80 8080 8081"
     check "DNS through the proxy" '[ "$(dig +short +tries=1 +time=5 @172.19.0.53 site.test)" = 203.0.113.80 ]'
@@ -152,7 +175,8 @@ for way in ${WAYS:-tcp ws grpc}; do
     check "nothing of it through the TUN" "awk '/tun-jiyu:/ {b = \$2 + \$10} END {exit !(b && b < 10000000)}' /proc/net/dev"
     check "on more than one thread" "grep -q 'threads: 2' '$work/service.log'"
   fi
-  numbers
+  [ -z "${MEMORY:-}" ] || memory 203.0.113.80
+  [ -n "${MEMORY:-}" ] || numbers
   $probe stop
   check "the TUN gone" '! ip link show tun-jiyu'
 done

@@ -719,10 +719,16 @@ impl Authority {
 }
 
 /// A stream whose first bytes were read already, given back first.
-struct Rewind<S> {
+pub(crate) struct Rewind<S> {
     prefix: Vec<u8>,
     pos: usize,
     inner: S,
+}
+
+impl<S> Rewind<S> {
+    pub(crate) fn new(prefix: Vec<u8>, inner: S) -> Rewind<S> {
+        Rewind { prefix, pos: 0, inner }
+    }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for Rewind<S> {
@@ -770,7 +776,7 @@ where
     if n == 0 {
         return Ok(());
     }
-    let stream = Rewind { prefix: first.to_vec(), pos: 0, inner: stream };
+    let stream = Rewind::new(first.to_vec(), stream);
     if first[0] != 0x16 {
         return http(relay, TokioIo::new(stream), "http", fallback, port).await;
     }

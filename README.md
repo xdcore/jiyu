@@ -16,15 +16,18 @@ Direct, Fragment, WARP or MHR (the route needs a core with FetchUrl's route fiel
 In `service/src/wg/` and the crate `net/`. On Linux, in VPN mode, these run with no Go:
 
 - WireGuard, WARP (WireGuard, or MASQUE over HTTP/2 and HTTP/3), Proton (UDP, TCP, Stealth)
-- VMess over TCP, WebSocket and gRPC; Argo; MHR
+- VMess and Trojan over TCP, WebSocket, HTTPUpgrade and gRPC, in TLS (with ECH) or not; Argo; MHR
 - DNS over UDP, TCP, TLS, QUIC, HTTPS and HTTP/3
 
-Still Go's: VLESS, Trojan, Hysteria, Psiphon, OpenVPN, AmneziaWG, REALITY, chains, the proxy modes, rules
-by process or port, and reading links and subscriptions.
+Still Go's: VLESS, Hysteria, Psiphon, OpenVPN, AmneziaWG, REALITY, chains, the proxy modes, rules by process
+or port, and reading links and subscriptions, but for their Trojans: those are read here (`src/trojan.rs`), as
+the Go core does not know Trojan at all. A Trojan with what is not here yet (a chain, a proxy mode, multiplex,
+REALITY, XHTTP, a pinned certificate) is refused with its reason.
 
 How it stays light: WireGuard's packets go in batches (the TUN's and UDP's segmentation offloads); one
 thread does the work and another comes only once it is full; the apps' TCP reaches a proxy over the
-loopback, past the TUN.
+loopback, past the TUN; a connection holds a buffer only while there is something in it (`net/src/pool.rs`),
+and what ended ones leave goes back to the system.
 
 ### Against the Go core
 
@@ -42,10 +45,21 @@ pinned to its fast cores, the middle of five runs. The ceiling of a machine, not
 | VMess gRPC, down | 1068 | 785 | 94 | 227 |
 | VMess gRPC, up | 829 | 785 | 118 | 185 |
 | VMess TCP, 8 downloads (one run) | 3893 | 3355 | 56 | 132 |
+| Trojan TLS, down | 1700 | 1015 | 46 | 104 |
+| Trojan TLS, up | 2406 | 1477 | 37 | 68 |
+| Trojan WebSocket, down | 961 | 515 | 78 | 186 |
+| Trojan WebSocket, up | 1959 | 1373 | 40 | 74 |
+| Trojan gRPC, down | 1523 | 921 | 58 | 216 |
+| Trojan gRPC, up | 1373 | 855 | 70 | 208 |
+| Trojan TLS, 8 downloads (one run) | 3330 | 2687 | 80 | 178 |
 
-Memory while connected over WireGuard: 13 MB against 183 MB. Not compared yet: upstream sing-box itself,
-and memory with the other protocols. To measure: `service/tests/vmess.sh` and `service/tests/wg.sh`, with
-`go` for the Go core, and `SERVICE_BIN=target/release/jiyu-service`.
+Trojan: 0.9.8 against the Go core before it lost Trojan, both with Xray as the server.
+
+Memory while connected over WireGuard: 13 MB against 183 MB. With VMess over WebSocket and 200 connections
+open and quiet, then closed, twice: 38 then 20 MB, 21 then 17 MB (0.9.7.1: 84, 84, 151, 151). Not compared
+yet: upstream sing-box itself, and the Go core's memory with the other protocols. To measure:
+`service/tests/vmess.sh` (`PROXY=trojan`, `MEMORY=1`) and `service/tests/wg.sh`, with `go` for the Go core
+(not Trojan), and `SERVICE_BIN=target/release/jiyu-service`.
 
 ## Build and run
 

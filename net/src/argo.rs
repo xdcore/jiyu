@@ -7,7 +7,8 @@ use crate::fragment::Tricks;
 use crate::mhr::Dial;
 use crate::tls::Hello;
 use crate::v2ray::{Outbound, Tls, Transport, USER_AGENT};
-use crate::vmess::{self, Target};
+use crate::relay::{Client, Target, relay};
+use crate::vmess;
 use base64::Engine as _;
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use futures_util::StreamExt;
@@ -515,7 +516,7 @@ async fn probe(o: &Options, reach: &Reach, server: &Conn) -> Result<IpAddr, Stri
         }
         let at_once = addresses.len();
         first(addresses, at_once, |ip| async move {
-            let tls = Tls { server_name: server.server.clone(), insecure: false, hello: o.hello, tricks: o.tricks.clone() };
+            let tls = Tls { server_name: server.server.clone(), insecure: false, hello: o.hello, tricks: o.tricks.clone(), ech: None };
             let host = if server.port == 443 { server.server.clone() } else { format!("{}:{}", server.server, server.port) };
             let way = Outbound::new(vec![SocketAddr::new(ip, server.port)], Some(tls), Transport::WebSocket { path: "/".into(), host, headers: vec![] }, reach.dial.clone());
             way.open().await.map(|_| ip).map_err(|e| e.to_string())
@@ -556,7 +557,7 @@ async fn authenticate(o: &Options, reach: &Reach, conn: &mut Conn, auth_key: &st
     let ip = conn.ip.ok_or("the server's address is not known")?;
     let tcp = (reach.dial)(SocketAddr::new(ip, conn.port)).await.map_err(|e| e.to_string())?;
     let alpn: &[u8] = if conn.grpc { b"\x02h2" } else { b"\x08http/1.1" };
-    let tls = crate::tls::connect_alpn(o.tricks.wrap(tcp), &conn.host, o.hello, insecure, Some(alpn)).await.map_err(|e| e.to_string())?;
+    let tls = crate::tls::connect_alpn(o.tricks.wrap(tcp), &conn.host, o.hello, insecure, Some(alpn), None).await.map_err(|e| e.to_string())?;
     let h2 = tls.ssl().selected_alpn_protocol() == Some(b"h2");
     let body = get(tls, h2, conn, &auth.header).await?;
     auth.open(std::str::from_utf8(&body).map_err(|e| e.to_string())?, conn)
@@ -575,7 +576,7 @@ where
 /// A session at a server: the tunnel.
 pub struct Session {
     conn: Conn,
-    client: vmess::Client,
+    client: Client,
     way: Outbound,
     hello: &'static Hello,
 }
@@ -583,7 +584,7 @@ pub struct Session {
 impl Session {
     fn new(o: &Options, reach: &Reach, conn: Conn) -> Result<Session, String> {
         let ip = conn.ip.ok_or("the server's address is not known")?;
-        let tls = Tls { server_name: conn.host.clone(), insecure: false, hello: o.hello, tricks: o.tricks.clone() };
+        let tls = Tls { server_name: conn.host.clone(), insecure: false, hello: o.hello, tricks: o.tricks.clone(), ech: None };
         let transport = if conn.grpc {
             Transport::Grpc { service: conn.grpc_service.clone() }
         } else {
@@ -593,12 +594,12 @@ impl Session {
             };
             Transport::WebSocket { path: conn.ws_path.clone(), host, headers: conn.headers.clone() }
         };
-        let client = vmess::Client::new(&conn.uuid, "auto", false, true)?;
+        let client = Client::Vmess(vmess::Client::new(&conn.uuid, "auto", false, true)?);
         Ok(Session { client, way: Outbound::new(vec![SocketAddr::new(ip, conn.port)], Some(tls), transport, reach.dial.clone()), conn, hello: o.hello })
     }
 
     /// The tunnel's two parts, for what rides on it.
-    pub fn tunnel(&self) -> (&vmess::Client, &Outbound) {
+    pub fn tunnel(&self) -> (&Client, &Outbound) {
         (&self.client, &self.way)
     }
 
@@ -616,9 +617,7 @@ impl Session {
         let (ours, inner) = tokio::io::duplex(64 << 10);
         let session = self.clone();
         tokio::spawn(async move {
-            if let Ok(upstream) = session.way.open().await {
-                let _ = vmess::relay(&session.client, upstream, &target, inner).await;
-            }
+            let _ = relay(&session.client, &session.way, &target, inner).await;
         });
         ours
     }
@@ -981,7 +980,7 @@ mod tests {
             // DNS over the tunnel's UDP
             let (client, way) = session.tunnel();
             let dns = async {
-                let (mut send, mut receive) = client.connect(way.open().await?, &Target::Ip("1.1.1.1:53".parse().unwrap()), true).await?;
+                let (mut send, mut receive) = client.connect(way.open().await?, &Target::Ip("1.1.1.1:53".parse().unwrap()), true)?;
                 send.send(&crate::ech::query("example.com", 1, 7)).await?;
                 receive.receive().await.map(<[u8]>::len)
             };

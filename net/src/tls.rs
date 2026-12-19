@@ -333,16 +333,17 @@ pub async fn connect_http1<S>(stream: S, server_name: &str, hello: &Hello) -> io
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
 {
-    connect_alpn(stream, server_name, hello, false, Some(b"\x08http/1.1")).await
+    connect_alpn(stream, server_name, hello, false, Some(b"\x08http/1.1"), None).await
 }
 
 /// A handshake as `hello` offering `alpn` (wire format; None: the hello's own), the certificate
-/// checked against the system's roots, or not at all when `insecure` (a proxy's own setting).
-pub async fn connect_alpn<S>(stream: S, server_name: &str, hello: &Hello, insecure: bool, alpn: Option<&[u8]>) -> io::Result<TlsStream<S>>
+/// checked against the system's roots, or not at all when `insecure` (a proxy's own setting); `ech`: an
+/// ECHConfigList to hide the server name in.
+pub async fn connect_alpn<S>(stream: S, server_name: &str, hello: &Hello, insecure: bool, alpn: Option<&[u8]>, ech: Option<&[u8]>) -> io::Result<TlsStream<S>>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
 {
-    let ssl = ssl(server_name, hello, if insecure { Verify::Nothing } else { Verify::Roots }, None, false, None, alpn)?;
+    let ssl = ssl(server_name, hello, if insecure { Verify::Nothing } else { Verify::Roots }, None, false, ech, alpn)?;
     let mut tls = TlsStream::new(ssl, stream).map_err(other)?;
     Pin::new(&mut tls).connect().await.map_err(other)?;
     Ok(tls)

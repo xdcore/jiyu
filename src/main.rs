@@ -12,6 +12,7 @@ mod psiphon;
 mod rules;
 mod store;
 mod tricks;
+mod trojan;
 mod utls;
 
 use crate::core::hcommon::Empty;

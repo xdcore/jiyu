@@ -114,34 +114,33 @@ impl Engine {
     }
 
     /// Starts the Rust engine for a start the plan takes: Ok(true) when it runs, Ok(false) for the
-    /// Go module to run it. What ran before is stopped first, either way. WARP and MHR are Rust's
-    /// alone: when they cannot start, the app hears why (Err), and no Go engine runs them.
+    /// Go module to run it. What ran before is stopped first, either way. WARP, MHR, Argo and Trojan are
+    /// Rust's alone: when they cannot start, the app hears why (Err), and no Go engine runs them.
     async fn start_rust_locked(&self, start: &AdminBgStartRequest) -> Result<bool, Status> {
         self.stop_rust().await;
         let mut plan = match crate::wg::plan::plan(start) {
             Ok(plan) => plan,
             // what Argo's settings lack, or a DNS server's address, is the user's to set, whichever engine
             Err(why) if why.starts_with("Argo: ") || why.starts_with("DNS: ") => return Err(Status::unavailable(why)),
+            Err(why) if crate::wg::plan::trojan(start) => return Err(Status::unavailable(format!("Trojan: not on Jiyu's engine yet: {why}"))),
             Err(why) => {
                 eprintln!("{SERVICE}: the Go engine runs this connect: {why}");
                 return Ok(false);
             }
         };
         self.unload_locked().await;
-        let (warp, mhr) = (plan.warp.is_some(), plan.mhr.is_some());
-        let argo = matches!(plan.proxy, Some(crate::wg::plan::Proxy::Argo(_)));
+        // whose failure is the app's error, with no Go engine after it
+        let alone = match &plan.proxy {
+            Some(crate::wg::plan::Proxy::Argo(_)) => "Argo",
+            Some(crate::wg::plan::Proxy::Fixed(p)) if matches!(p.client, jiyu_net::relay::Client::Trojan(_)) => "Trojan",
+            _ if plan.warp.is_some() => "WARP",
+            _ if plan.mhr.is_some() => "MHR",
+            _ => "",
+        };
         let fallback = |e: String| {
-            if warp {
-                eprintln!("{SERVICE}: WARP did not start: {e}");
-                return Err(Status::unavailable(if e.starts_with("WARP") || e.starts_with("MASQUE") { e } else { format!("WARP: {e}") }));
-            }
-            if mhr {
-                eprintln!("{SERVICE}: MHR did not start: {e}");
-                return Err(Status::unavailable(if e.starts_with("MHR") { e } else { format!("MHR: {e}") }));
-            }
-            if argo {
-                eprintln!("{SERVICE}: Argo did not start: {e}");
-                return Err(Status::unavailable(if e.starts_with("Argo") { e } else { format!("Argo: {e}") }));
+            if !alone.is_empty() {
+                eprintln!("{SERVICE}: {alone} did not start: {e}");
+                return Err(Status::unavailable(if e.starts_with(alone) || e.starts_with("MASQUE") { e } else { format!("{alone}: {e}") }));
             }
             eprintln!("{SERVICE}: the Rust engine did not start ({e}): the Go engine runs this connect");
             Ok(false)

@@ -372,7 +372,7 @@ impl Client {
         let alpn: &[u8] = if self.server.kind == Kind::Tls { b"\x03dot" } else { b"\x02h2" };
         let stream: crate::v2ray::Stream = match self.server.kind {
             Kind::Tcp => Box::new(tcp),
-            _ => Box::new(crate::tls::connect_alpn(self.tricks.wrap(tcp), &self.server.host, self.hello, false, Some(alpn)).await.map_err(|e| e.to_string())?),
+            _ => Box::new(crate::tls::connect_alpn(self.tricks.wrap(tcp), &self.server.host, self.hello, false, Some(alpn), None).await.map_err(|e| e.to_string())?),
         };
         if let Kind::Tcp | Kind::Tls = self.server.kind {
             let (mut read, write) = tokio::io::split(stream);

@@ -64,3 +64,8 @@ numbers() { # down, up, many, and a real line's cost
   echo "8 downloads MB/s: $(many)"
   echo "100 MB at 200 Mbit/s, CPU ms: $(line 200)"
 }
+memory() { # $1: the site; the service's memory with many connections open, twice: the second time nothing should grow
+  for count in 200 200; do
+    echo "memory MB: $(python3 -I "$helpers" held "$1" 8082 $count "$(cat /proc/$svc/task/*/children | awk -v s="$svc" '{print $1} END {if (!NR) print s}' | head -1)")"
+  done
+}

@@ -531,6 +531,18 @@ where
     })
 }
 
+/// What ended connections left goes back to the system: glibc's allocator keeps it for itself, and a burst of
+/// them stayed in the engine's memory for good.
+fn trim() {
+    // SAFETY: both only look at the allocator and give back what is free in it
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        if libc::mallinfo2().fordblks > 8 << 20 {
+            libc::malloc_trim(0);
+        }
+    }
+}
+
 /// A proxy: each connection taken, carried.
 async fn carry<S>(taker: Arc<Shared>, mut stop: watch::Receiver<bool>, proxy: Arc<Carrier>, mut accepted: tokio::sync::mpsc::UnboundedReceiver<(S, SocketAddr, SocketAddr)>)
 where
@@ -1469,6 +1481,9 @@ impl Running {
                     n += 1;
                     if n % 8 == 0 {
                         expire_flows(&shared.stats);
+                    }
+                    if n % 40 == 0 {
+                        trim();
                     }
                 }
             }));

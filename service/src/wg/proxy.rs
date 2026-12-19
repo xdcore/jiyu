@@ -1,13 +1,14 @@
 //! Layer-4 proxies on the Rust engine: what Jiyu TUN takes of the apps' TCP and UDP, each connection
-//! carried to its address by VMess, a config's own or Argo's (signed in to here, its session kept alive
-//! and signed out); the DNS rides on it too.
+//! carried to its address by a config's VMess or Trojan, or Argo's VMess (signed in to here, its session
+//! kept alive and signed out); the DNS rides on it too.
 
 use super::plan::Proxy;
+use jiyu_net::masque::Ech;
 use jiyu_net::dns::{Client, Kind, Server, Ways};
 use jiyu_net::argo::{self, Files, Reach, Refused, Session};
 use jiyu_net::tun::UdpFlow;
+use jiyu_net::relay::{self, Target};
 use jiyu_net::v2ray::Outbound;
-use jiyu_net::vmess::{self, Target};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, RwLock};
@@ -23,12 +24,12 @@ const GOODBYE: Duration = Duration::from_secs(3);
 /// The proxy the tunnel's connections go through now.
 #[derive(Clone)]
 enum Way {
-    Fixed(Arc<(vmess::Client, Outbound)>),
+    Fixed(Arc<(relay::Client, Outbound)>),
     Argo(Arc<Session>),
 }
 
 impl Way {
-    fn parts(&self) -> (&vmess::Client, &Outbound) {
+    fn parts(&self) -> (&relay::Client, &Outbound) {
         match self {
             Way::Fixed(p) => (&p.0, &p.1),
             Way::Argo(s) => s.tunnel(),
@@ -68,6 +69,7 @@ impl Carrier {
     pub async fn start(proxy: &Proxy, ways: Ways, remote: &Server, (hello, tricks): &(&'static jiyu_net::tls::Hello, jiyu_net::fragment::Tricks), direct_dns: &Arc<Client>, remote_dns: &Arc<Client>) -> Result<Arc<Carrier>, String> {
         let dial = ways.tcp.clone();
         let servers = [Client::new(remote.clone(), ways, hello, tricks.clone(), Some(direct_dns.clone())), direct_dns.clone()];
+        let past = servers.clone();
         let lookup = move |name: String| -> std::pin::Pin<Box<dyn Future<Output = Result<Vec<IpAddr>, String>> + Send>> {
             let servers = servers.clone();
             Box::pin(async move { jiyu_net::dns::lookup(&servers, &name).await })
@@ -75,13 +77,19 @@ impl Carrier {
         let reach = Reach { dial, lookup: Arc::new(lookup) };
         let (way, argo) = match proxy {
             Proxy::Argo(o) => (Way::Argo(argo::connect(o, &reach, &files()).await?), Some(o.clone())),
-            Proxy::Vmess(v) => {
+            Proxy::Fixed(v) => {
+                let mut tls = v.tls.clone();
+                match (&v.ech, &mut tls) {
+                    (Ech::Off, _) | (_, None) => {}
+                    (Ech::Config(list), Some(tls)) => tls.ech = Some(list.clone()),
+                    (Ech::Lookup(name), Some(tls)) => tls.ech = Some(past[0].ech(name).await?),
+                }
                 let ips = match v.server.parse::<IpAddr>() {
                     Ok(ip) => vec![ip],
                     Err(_) => (reach.lookup)(v.server.clone()).await?,
                 };
                 let addresses = ips.into_iter().map(|ip| SocketAddr::new(ip, v.port)).collect();
-                (Way::Fixed(Arc::new((v.client.clone(), Outbound::new(addresses, v.tls.clone(), v.transport.clone(), reach.dial.clone())))), None)
+                (Way::Fixed(Arc::new((v.client.clone(), Outbound::new(addresses, tls, v.transport.clone(), reach.dial.clone())))), None)
             }
         };
         Ok(Arc::new(Carrier { way: RwLock::new(way), argo, reach, remote_dns: remote_dns.clone(), dns: Mutex::default() }))
@@ -89,7 +97,7 @@ impl Carrier {
 
     pub fn name(&self) -> String {
         match &*self.way.read().unwrap() {
-            Way::Fixed(p) => format!("VMess over {}", transport(&p.1)),
+            Way::Fixed(p) => format!("{} over {}", p.0.name(), transport(&p.1)),
             Way::Argo(s) => format!("Argo over {}", if s.grpc() { "gRPC" } else { "WebSocket" }),
         }
     }
@@ -105,7 +113,7 @@ impl Carrier {
     {
         let way = self.way();
         let (client, outbound) = way.parts();
-        let carried = async { vmess::relay(client, outbound.open().await?, &Target::Ip(to), stream).await };
+        let carried = async { relay::relay(client, outbound, &Target::Ip(to), stream).await };
         match carried.await {
             // an app that closes or resets its connection is no failure of the tunnel
             Err(e) if !matches!(e.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::UnexpectedEof) => Err(way.hidden(&e)),
@@ -117,7 +125,7 @@ impl Carrier {
         let way = self.way();
         let (client, outbound) = way.parts();
         let idle = if flow.dst.port() == 53 { DNS_IDLE } else { UDP_IDLE };
-        let carried = async { vmess::relay_udp(client, outbound.open().await?, flow, idle).await };
+        let carried = async { relay::relay_udp(client, outbound, flow, idle).await };
         carried.await.map_err(|e| way.hidden(&e))
     }
 
@@ -162,7 +170,7 @@ impl Carrier {
         let (client, outbound) = way.parts();
         let Ok(server) = self.remote_dns.at().await else { return };
         let Ok(upstream) = outbound.open().await else { return };
-        let Ok((mut send, mut receive)) = client.connect(upstream, &Target::Ip(server), true).await else { return };
+        let Ok((mut send, mut receive)) = client.connect(upstream, &Target::Ip(server), true) else { return };
         // each under an id of the link's own, as two apps may ask with the same
         let pending: Mutex<HashMap<u16, ([u8; 2], oneshot::Sender<Vec<u8>>)>> = Mutex::default();
         let up = async {
@@ -255,6 +263,7 @@ fn transport(outbound: &Outbound) -> String {
     let over = match outbound.transport {
         Transport::Tcp => "TCP",
         Transport::WebSocket { .. } => "WebSocket",
+        Transport::HttpUpgrade { .. } => "HTTPUpgrade",
         Transport::Grpc { .. } => "gRPC",
     };
     match &outbound.tls {

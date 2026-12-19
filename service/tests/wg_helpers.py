@@ -7,12 +7,16 @@
                                 their CRC-32
   oneport ADDRESS WEB SINK      a client: two connections at once from the same port, to the web server and
                                 to the sink, each answered by its own
+  hold ADDRESS PORT             sends 1 MB to each client and takes what it sends, until it hangs up
+  held ADDRESS PORT COUNT PID   a client of hold's: COUNT connections at once, 1 MB down and 300 KB up on
+                                each, then all quiet and open, then closed; PID's memory (MB) at each step
 """
 import socket
 import ssl
 import struct
 import sys
 import threading
+import time
 import zlib
 
 
@@ -183,5 +187,46 @@ def one_port(address, web_port, sink_port):
             got += part
 
 
+def hold(address, port):
+    def serve(conn):
+        with conn:
+            try:
+                conn.sendall(bytes(1 << 20))
+                while conn.recv(1 << 16):
+                    pass
+            except OSError:
+                pass
+
+    server = socket.create_server((address, int(port)), backlog=1024)
+    while True:
+        threading.Thread(target=serve, args=(server.accept()[0],), daemon=True).start()
+
+
+def held(address, port, count, pid):
+    def rss():
+        with open(f"/proc/{pid}/status") as status:
+            return "%.1f" % (int(next(line for line in status if line.startswith("VmRSS:")).split()[1]) / 1024)
+
+    def use(conns):
+        conn = socket.create_connection((address, int(port)), timeout=30)
+        assert len(read(conn, 1 << 20)) == 1 << 20
+        conn.sendall(bytes(300000))
+        conns.append(conn)
+
+    before, conns = rss(), []
+    threads = [threading.Thread(target=use, args=(conns,)) for _ in range(int(count))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(conns) == int(count), len(conns)
+    time.sleep(3)
+    quiet = rss()
+    for conn in conns:
+        conn.close()
+    time.sleep(12)
+    print(before, "before,", quiet, "with", count, "open and quiet,", rss(), "12 s after they closed")
+
+
 if __name__ == "__main__":
-    {"dns": lambda a: dns(a[0], a[1:]), "relay": lambda a: relay(*a), "sink": lambda a: sink(*a), "oneport": lambda a: one_port(*a)}[sys.argv[1]](sys.argv[2:])
+    {"dns": lambda a: dns(a[0], a[1:]), "relay": lambda a: relay(*a), "sink": lambda a: sink(*a), "oneport": lambda a: one_port(*a), "hold": lambda a: hold(*a), "held": lambda a: held(*a)}[sys.argv[1]](sys.argv[2:])
