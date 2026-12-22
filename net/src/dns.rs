@@ -138,18 +138,35 @@ impl Ways {
 
 type Waiting = Arc<Mutex<Option<HashMap<u16, oneshot::Sender<Vec<u8>>>>>>;
 
+/// A VPN carrier for encrypted DNS and TCP. QUIC uses a connected loopback
+/// datagram pair so Quinn never opens a direct connection to the resolver.
+pub trait Tunnel: Send + Sync {
+    fn stream(&self, to: SocketAddr) -> tokio::io::DuplexStream;
+    fn datagrams(&self, to: SocketAddr, socket: UdpSocket) -> tokio::task::JoinHandle<()>;
+}
+
+/// Ends what it forwards for when dropped.
+pub struct Forwarder(tokio::task::JoinHandle<()>);
+
+impl Drop for Forwarder {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// The connection the questions share, while it lasts.
 enum Link {
     /// TCP, or TLS on it: the questions waiting, by the id theirs has on the connection; None once it ended
     Stream { write: WriteHalf<crate::v2ray::Stream>, waiting: Waiting, next: u16 },
     H2(hyper::client::conn::http2::SendRequest<http_body_util::Full<bytes::Bytes>>),
     /// DNS over QUIC, or HTTP/3 with its control stream (its end would be the connection's)
-    Quic { conn: quinn::Connection, _endpoint: quinn::Endpoint, _control: Option<quinn::SendStream> },
+    Quic { conn: quinn::Connection, _endpoint: quinn::Endpoint, _control: Option<quinn::SendStream>, _forward: Option<Forwarder> },
 }
 
 pub struct Client {
     server: Server,
     ways: Ways,
+    tunnel: Option<Arc<dyn Tunnel>>,
     /// TLS's hello, a browser's, and the TLS tricks' fragments (QUIC's has none)
     hello: &'static Hello,
     tricks: Tricks,
@@ -161,7 +178,17 @@ pub struct Client {
 
 impl Client {
     pub fn new(server: Server, ways: Ways, hello: &'static Hello, tricks: Tricks, by: Option<Arc<Client>>) -> Arc<Client> {
-        Arc::new(Client { server, ways, hello, tricks, by, at: OnceCell::new(), link: Default::default() })
+        Arc::new(Client { server, ways, tunnel: None, hello, tricks, by, at: OnceCell::new(), link: Default::default() })
+    }
+
+    /// Reuse the resolver configuration with a carrier-specific connection.
+    /// Plain UDP is handled by the carrier's existing datagram path.
+    pub fn through(&self, tunnel: Arc<dyn Tunnel>) -> Arc<Client> {
+        Arc::new(Client {
+            server: self.server.clone(), ways: self.ways.clone(), tunnel: Some(tunnel),
+            hello: self.hello, tricks: self.tricks.clone(), by: self.by.clone(),
+            at: self.at.clone(), link: Default::default(),
+        })
     }
 
     /// The settings' two servers, the direct one first, both over `ways`: the remote one's own name is
@@ -172,6 +199,28 @@ impl Client {
         let direct = Client::new(Server::from_settings(s, "direct-dns-address")?, ways.clone(), hello, tricks.clone(), None);
         let remote = Client::new(Server::from_settings(s, "remote-dns-address")?, ways.clone(), hello, tricks, Some(direct.clone()));
         Ok([direct, remote])
+    }
+
+    /// Where a program that speaks UDP alone asks it: at the server's own address, or at a socket of ours that asks it its
+    /// way, as long as the second lives.
+    pub async fn over_udp_alone(self: &Arc<Self>) -> Result<(SocketAddr, Option<Forwarder>), String> {
+        if matches!(self.server.kind, Kind::Local | Kind::Udp) {
+            return Ok((self.at().await?, None));
+        }
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.map_err(|e| e.to_string())?);
+        let (at, client) = (socket.local_addr().map_err(|e| e.to_string())?, self.clone());
+        let forwarded = tokio::spawn(async move {
+            let mut query = [0; 4096];
+            while let Ok((n, from)) = socket.recv_from(&mut query).await {
+                let (client, socket, query) = (client.clone(), socket.clone(), query[..n].to_vec());
+                tokio::spawn(async move {
+                    if let Ok(answer) = client.ask(&query).await {
+                        let _ = socket.send_to(&answer, from).await;
+                    }
+                });
+            }
+        });
+        Ok((at, Some(Forwarder(forwarded))))
     }
 
     pub fn server(&self) -> &Server {
@@ -237,6 +286,7 @@ impl Client {
     }
 
     async fn over_udp(&self, to: SocketAddr, query: &[u8]) -> Result<Vec<u8>, String> {
+        if self.tunnel.is_some() { return Err("UDP DNS requires the carrier datagram path".into()); }
         let failed = |e: std::io::Error| format!("{}: {e}", self.server);
         let socket = (self.ways.udp)(to).map_err(failed)?;
         let mut buf = vec![0u8; 65535];
@@ -349,7 +399,16 @@ impl Client {
 
     async fn over_quic(&self, to: SocketAddr, http3: bool) -> Result<Link, String> {
         let ssl = crate::tls::quic_ssl_checked(&self.server.host, self.hello, if http3 { b"\x02h3" } else { b"\x03doq" }).map_err(|e| e.to_string())?;
-        let socket = (self.ways.udp)(to).and_then(UdpSocket::into_std).map_err(|e| e.to_string())?;
+        let (socket, to, forward) = if let Some(tunnel) = &self.tunnel {
+            let client = UdpSocket::bind("127.0.0.1:0").await.map_err(|e| e.to_string())?;
+            let relay = UdpSocket::bind("127.0.0.1:0").await.map_err(|e| e.to_string())?;
+            let peer = relay.local_addr().map_err(|e| e.to_string())?;
+            relay.connect(client.local_addr().map_err(|e| e.to_string())?).await.map_err(|e| e.to_string())?;
+            (client, peer, Some(Forwarder(tunnel.datagrams(to, relay))))
+        } else {
+            ((self.ways.udp)(to).map_err(|e| e.to_string())?, to, None)
+        };
+        let socket = socket.into_std().map_err(|e| e.to_string())?;
         let endpoint = quinn::Endpoint::new(quinn::EndpointConfig::default(), None, socket, Arc::new(quinn::TokioRuntime)).map_err(|e| e.to_string())?;
         let config = quinn::ClientConfig::new(crate::quic::Client::new(ssl));
         // quinn wants a name; the hello's is the SSL's own
@@ -361,18 +420,24 @@ impl Client {
         } else {
             None
         };
-        Ok(Link::Quic { conn, _endpoint: endpoint, _control: control })
+        Ok(Link::Quic { conn, _endpoint: endpoint, _control: control, _forward: forward })
+    }
+
+    async fn secure<S>(&self, tcp: S) -> Result<crate::v2ray::Stream, String>
+    where S: crate::v2ray::Io + std::fmt::Debug + 'static {
+        if self.server.kind == Kind::Tcp { return Ok(Box::new(tcp)); }
+        let alpn: &[u8] = if self.server.kind == Kind::Tls { b"\x03dot" } else { b"\x02h2" };
+        Ok(Box::new(crate::tls::connect_alpn(self.tricks.wrap(tcp), &self.server.host, self.hello, false, Some(alpn), None)
+            .await.map_err(|e| e.to_string())?))
     }
 
     async fn connect(&self, to: SocketAddr) -> Result<Link, String> {
         if let Kind::Quic | Kind::Http3(_) = self.server.kind {
             return self.over_quic(to, self.server.kind != Kind::Quic).await;
         }
-        let tcp = (self.ways.tcp)(to).await.map_err(|e| e.to_string())?;
-        let alpn: &[u8] = if self.server.kind == Kind::Tls { b"\x03dot" } else { b"\x02h2" };
-        let stream: crate::v2ray::Stream = match self.server.kind {
-            Kind::Tcp => Box::new(tcp),
-            _ => Box::new(crate::tls::connect_alpn(self.tricks.wrap(tcp), &self.server.host, self.hello, false, Some(alpn), None).await.map_err(|e| e.to_string())?),
+        let stream = match &self.tunnel {
+            Some(tunnel) => self.secure(tunnel.stream(to)).await?,
+            None => self.secure((self.ways.tcp)(to).await.map_err(|e| e.to_string())?).await?,
         };
         if let Kind::Tcp | Kind::Tls = self.server.kind {
             let (mut read, write) = tokio::io::split(stream);
@@ -404,6 +469,12 @@ impl Client {
         if found.is_empty() { Err("the DNS gives no address".into()) } else { Ok(found) }
     }
 
+    pub(crate) async fn addresses_v6(&self, name: &str) -> Result<Vec<IpAddr>, String> {
+        let answer = self.ask(&crate::ech::query(name, 28, random_id())).await?;
+        let found = crate::ech::address_records(&answer, 28).unwrap_or_default();
+        if found.is_empty() { Err("the DNS gives no IPv6 address".into()) } else { Ok(found) }
+    }
+
     /// `name`'s ECH config, in its HTTPS record.
     pub async fn ech(&self, name: &str) -> Result<Vec<u8>, String> {
         let answer = self.ask(&crate::ech::query(name, 65, random_id())).await.map_err(|e| format!("ECH: {e}"))?;
@@ -414,10 +485,25 @@ impl Client {
 /// The network's own DNS server: the first resolved has from the network (DHCP's), or the system's file.
 /// Asked before a tunnel is up, as both name the tunnel's then.
 // shortcut: a change of network while connected keeps the old one; look again on a network change if it matters
+#[cfg(target_os = "android")]
+static NETWORK_DNS: Mutex<Option<IpAddr>> = Mutex::new(None);
+
+#[cfg(target_os = "android")]
+pub fn set_network_dns(address: &str) {
+    *NETWORK_DNS.lock().unwrap() = address.parse().ok();
+}
+
+#[cfg(target_os = "android")]
+fn network_server() -> Option<IpAddr> {
+    *NETWORK_DNS.lock().unwrap()
+}
+
+#[cfg(not(target_os = "android"))]
 fn network_server() -> Option<IpAddr> {
     ["/run/systemd/resolve/resolv.conf", "/etc/resolv.conf"].iter().find_map(|file| name_server(&std::fs::read_to_string(file).ok()?))
 }
 
+#[cfg(any(test, not(target_os = "android")))]
 fn name_server(resolv_conf: &str) -> Option<IpAddr> {
     // resolved's own stub, and a tunnel's, ask back here
     let ours = ["127.0.0.53", "127.0.0.54", "172.19.0.53"].map(|ip| ip.parse::<IpAddr>().unwrap());
@@ -450,6 +536,31 @@ pub async fn lookup(servers: &[Arc<Client>], name: &str) -> Result<Vec<IpAddr>, 
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    struct LocalTunnel;
+    impl Tunnel for LocalTunnel {
+        fn stream(&self, to: SocketAddr) -> tokio::io::DuplexStream {
+            let (client, mut relay) = tokio::io::duplex(65536);
+            tokio::spawn(async move {
+                let mut tcp = tokio::net::TcpStream::connect(to).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut relay, &mut tcp).await;
+            });
+            client
+        }
+        fn datagrams(&self, to: SocketAddr, relay: UdpSocket) -> tokio::task::JoinHandle<()> {
+            tokio::spawn(async move {
+                let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                udp.connect(to).await.unwrap();
+                let (mut up, mut down) = ([0; 4096], [0; 4096]);
+                loop {
+                    tokio::select! {
+                        Ok(n) = relay.recv(&mut up) => { udp.send(&up[..n]).await.unwrap(); }
+                        Ok(n) = udp.recv(&mut down) => { relay.send(&down[..n]).await.unwrap(); }
+                    }
+                }
+            })
+        }
+    }
 
     #[test]
     fn the_address_says_the_way() {
@@ -572,6 +683,7 @@ mod tests {
                 tls.write_all(&[&(m.len() as u16).to_be_bytes()[..], &m].concat()).await.unwrap();
             }
         });
+        let dns = dns.through(Arc::new(LocalTunnel));
         for _ in 0..2 {
             assert_eq!(dns.addresses("a.test").await, Ok(vec!["104.18.0.3".parse().unwrap()]));
         }
@@ -632,6 +744,9 @@ mod tests {
         for (text, ip) in [(format!("quic://{at}"), "104.18.0.4"), (format!("h3://{at}/q"), "104.18.0.5")] {
             connections.store(0, SeqCst);
             let dns = client(text.clone(), None);
+            let via = dns.through(Arc::new(LocalTunnel));
+            assert_eq!(via.addresses("via.test").await.unwrap()[0].to_string(), ip);
+            connections.store(0, SeqCst);
             let (a, b) = tokio::join!(dns.addresses("a.test"), dns.addresses("b.test"));
             assert_eq!((a, b), (Ok(vec![ip.parse().unwrap()]), Ok(vec![ip.parse().unwrap()])), "{text}");
             assert_eq!(dns.ask(&crate::ech::query("a.test", 1, 0xabcd)).await.unwrap()[..2], [0xab, 0xcd], "{text}");
@@ -706,6 +821,7 @@ mod tests {
         }
         assert_eq!(dns.ask(&crate::ech::query("a.test", 1, 0xabcd)).await.unwrap()[..2], [0xab, 0xcd]);
         assert_eq!(connections.load(SeqCst), 1);
+        assert_eq!(dns.through(Arc::new(LocalTunnel)).addresses("via.test").await.unwrap()[0].to_string(), "104.18.0.2");
         // a certificate of another name: no answer, not a question in the clear
         let other = client(format!("https://other.test:{port}/q"), Some(direct));
         assert!(other.addresses("a.test").await.is_err());

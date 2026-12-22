@@ -71,6 +71,10 @@ pub fn from_answer(msg: &[u8]) -> Option<Vec<u8>> {
 
 /// The A records of an answer.
 pub(crate) fn a_records(msg: &[u8]) -> Option<Vec<IpAddr>> {
+    address_records(msg, 1)
+}
+
+pub(crate) fn address_records(msg: &[u8], query_type: u16) -> Option<Vec<IpAddr>> {
     let (mut at, mut found) = (12, Vec::new());
     for _ in 0..u16_at(msg, 4)? {
         at = skip_name(msg, at)? + 4;
@@ -79,8 +83,12 @@ pub(crate) fn a_records(msg: &[u8]) -> Option<Vec<IpAddr>> {
         at = skip_name(msg, at)?;
         let (kind, len) = (u16_at(msg, at)?, usize::from(u16_at(msg, at + 8)?));
         let data = msg.get(at + 10..at + 10 + len)?;
-        if let (1, Ok(ip)) = (kind, <[u8; 4]>::try_from(data)) {
-            found.push(IpAddr::from(ip));
+        if kind == query_type {
+            match (kind, data) {
+                (1, &[a, b, c, d]) => found.push(IpAddr::from([a, b, c, d])),
+                (28, data) if let Ok(ip) = <[u8; 16]>::try_from(data) => found.push(IpAddr::from(ip)),
+                _ => (),
+            }
         }
         at += 10 + len;
     }

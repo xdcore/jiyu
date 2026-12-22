@@ -10,8 +10,8 @@ use std::time::SystemTime;
 /// The built-in profiles: the core's key (config BuiltinProfile) and the name the list shows.
 /// The built-in profiles, as the current app lists them (BuiltinProfile): the core builds each from its
 /// settings page's (Fragment's from the TLS tricks).
-pub const BUILTINS: [(&str, &str); 6] =
-    [("warp", "WARP"), ("psiphon", "Psiphon"), ("proton", "Proton"), ("mhr", "MHR"), ("fragment", "Fragment"), ("argo", "Argo")];
+pub const BUILTINS: [(&str, &str); 7] =
+    [("warp", "WARP"), ("psiphon", "Psiphon"), ("proton", "Proton"), ("mhr", "MHR"), ("fragment", "Fragment"), ("dnstt", "DNSTT"), ("argo", "Argo")];
 
 /// A built-in profile's config: one proxy that goes nowhere, so it reads as a single config, and should
 /// the core ever run it in place of what the settings build, nothing leaves unprotected.
@@ -193,6 +193,8 @@ pub struct Tester {
     reach: jiyu_net::argo::Reach,
     remote: Remote,
     url: String,
+    /// for the service's test, where the spoof is root's to send
+    core: serde_json::Value,
 }
 
 impl Tester {
@@ -200,15 +202,20 @@ impl Tester {
         let mut settings = settings.clone();
         // the public servers are tested whichever network connects
         settings.argo.network = "public".into();
+        settings.argo_list = std::fs::read_to_string(list_file()).map_err(|e| format!("Argo's server list: {e}"))?;
         let core = core_settings(&settings)?;
-        let text = std::fs::read_to_string(list_file()).map_err(|e| format!("Argo's server list: {e}"))?;
-        Ok(Tester { options: jiyu_net::argo::Options::from_settings(&core)?, reach: jiyu_net::argo::Reach::past_tunnel(&core), remote: Remote::parse(&text)?, url: settings.url_test })
+        Ok(Tester { options: jiyu_net::argo::Options::from_settings(&core)?, reach: jiyu_net::argo::Reach::past_tunnel(&core), remote: Remote::parse(&settings.argo_list)?, url: settings.url_test, core })
     }
 
     /// The server's delay in ms, -1 when it did not work, and why.
     pub async fn test(&self, server: &str) -> (i32, String) {
-        match jiyu_net::argo::delay(&self.options, &self.reach, &self.remote, server, &self.url).await {
-            Ok(delay) => (i32::try_from(delay.as_millis()).unwrap_or(i32::MAX).max(1), String::new()),
+        let delay = if self.options.wants_root() {
+            crate::core::service_delay(&self.core, "", server).await
+        } else {
+            jiyu_net::argo::delay(&self.options, &self.reach, &self.remote, server, &self.url).await.map(|d| d.as_millis() as u64)
+        };
+        match delay {
+            Ok(ms) => (i32::try_from(ms).unwrap_or(i32::MAX).max(1), String::new()),
             Err(e) => (-1, e),
         }
     }

@@ -12,7 +12,7 @@ message AdminBgStartRequest {
     string server_password = 4;
     bool strict_route = 5;
     bool endpoint_independent_nat = 6;
-    string stack = 7;
+    reserved 7;
     // Full-core start (macOS root daemon): config snapshot, settings, and local resources.
     string config_content = 8;
     string config_name = 9;

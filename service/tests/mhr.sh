@@ -42,7 +42,7 @@ i=0
 while [ $i -lt 50 ] && ! nc -z 10.99.0.1 443 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
 
 export JIYU_SERVICE_DATA="$work/data" HIDDIFY_ADMIN_BG_DATA="$work/data" JIYU_SERVICE_RUN="$work/run" SSL_CERT_FILE="$work/ca/ca.crt"
-export JIYU_SERVICE_LISTEN=127.0.0.1:18030 JIYU_CORE="$root/target/core/JiyuCli" JIYU_ENGINE_NO_RESOLVED=1
+export JIYU_SERVICE_LISTEN=127.0.0.1:18030 JIYU_ENGINE_NO_RESOLVED=1
 "${SERVICE_BIN:-$root/target/debug/jiyu-service}" run >"$work/service.log" 2>&1 &
 svc=$!
 i=0

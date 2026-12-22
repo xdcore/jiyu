@@ -1,5 +1,5 @@
-//! VMess's client as sing-vmess makes it (hiddify-sing-box replace/sing-vmess): the AEAD header (no
-//! alterId), then chunks in AES-128-GCM or ChaCha20-Poly1305, their length masked (SHAKE128) or sealed
+//! VMess's client as sing-vmess makes it (hiddify-sing-box replace/sing-vmess): the AEAD header, or the one before it for a
+//! user with alterId (MD5 and AES-CFB), then chunks in AES-128-GCM or ChaCha20-Poly1305, their length masked (SHAKE128) or sealed
 //! (authenticated_length), or none's bytes as they are. TCP and plain UDP (command 2, a datagram a
 //! chunk) over any stream: TCP, TLS, WebSocket or gRPC (crate::v2ray).
 
@@ -33,13 +33,52 @@ pub struct Client {
     security: Security,
     /// authenticated_length: the chunks' length sealed, not masked
     sealed_length: bool,
+    /// the ID a server of alterId knows the user by, in the old header
+    alter: Option<[u8; 16]>,
+}
+
+/// AES-128 in CFB, a stream's bytes in order.
+struct Cfb {
+    block: aes::Aes128,
+    last: [u8; 16],
+    at: usize,
+}
+
+impl Cfb {
+    fn new(key: &[u8; 16], iv: [u8; 16]) -> Cfb {
+        use aes::cipher::{BlockEncrypt, KeyInit};
+        let block = aes::Aes128::new(key.into());
+        let mut last = iv;
+        block.encrypt_block((&mut last).into());
+        Cfb { block, last, at: 0 }
+    }
+
+    /// `sealing`: the bytes are plain, and what comes out feeds the next.
+    fn apply(&mut self, data: &mut [u8], sealing: bool) {
+        use aes::cipher::BlockEncrypt;
+        for byte in data {
+            if self.at == 16 {
+                self.block.encrypt_block((&mut self.last).into());
+                self.at = 0;
+            }
+            let came = *byte;
+            *byte ^= self.last[self.at];
+            self.last[self.at] = if sealing { *byte } else { came };
+            self.at += 1;
+        }
+    }
+}
+
+fn hmac_md5(key: &[u8; 16], message: &[u8]) -> [u8; 16] {
+    let pad = |x: u8| -> [u8; 64] { std::array::from_fn(|i| key.get(i).copied().unwrap_or(0) ^ x) };
+    md5(&[&pad(0x5c), &md5(&[&pad(0x36), message])])
 }
 
 fn other(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
 
-fn md5(parts: &[&[u8]]) -> [u8; 16] {
+pub(crate) fn md5(parts: &[&[u8]]) -> [u8; 16] {
     let mut h = btls::hash::Hasher::new(MessageDigest::md5()).expect("md5");
     for p in parts {
         h.update(p).expect("md5");
@@ -194,6 +233,8 @@ struct Keys {
     security: Security,
     sealed_length: bool,
     udp: bool,
+    /// the old header's, with the byte the server answers with
+    old: Option<u8>,
 }
 
 impl Keys {
@@ -207,6 +248,9 @@ impl Keys {
 
     /// The key and nonce of the server's way.
     fn response(&self) -> ([u8; 16], [u8; 16]) {
+        if self.old.is_some() {
+            return (md5(&[&self.key]), md5(&[&self.nonce]));
+        }
         let half = |x: &[u8]| -> [u8; 16] { ring::digest::digest(&ring::digest::SHA256, x).as_ref()[..16].try_into().unwrap() };
         (half(&self.key), half(&self.nonce))
     }
@@ -401,7 +445,13 @@ impl Client {
             "none" | "zero" => Security::None,
             other => return Err(format!("vmess: the security {other}")),
         };
-        Ok(Client { key: md5(&[&id, b"c48619fe-8f02-49e0-b9e9-edf763e17e21"]), security, sealed_length })
+        Ok(Client { key: md5(&[&id, b"c48619fe-8f02-49e0-b9e9-edf763e17e21"]), security, sealed_length, alter: None })
+    }
+
+    /// The same user of a server with alterId, whatever its number: the first of its other IDs.
+    pub fn with_alter_id(self, uuid: &str) -> Client {
+        let alter = parse_uuid(uuid).map(|id| md5(&[&id, b"16167dc8-16b6-4e6d-b8bb-65dd68113a81"]));
+        Client { alter, ..self }
     }
 
     /// A connection to `target` (UDP: plain, a datagram a chunk) on `upstream`; the request goes with the
@@ -412,7 +462,7 @@ impl Client {
         let request_nonce: [u8; 16] = random[..16].try_into().unwrap();
         let request_key: [u8; 16] = random[16..32].try_into().unwrap();
         let (response_byte, padding) = (random[32], usize::from(random[33] % 16));
-        let keys = Keys { key: request_key, nonce: request_nonce, security: self.security, sealed_length: self.sealed_length, udp };
+        let keys = Keys { key: request_key, nonce: request_nonce, security: self.security, sealed_length: self.sealed_length, udp, old: self.alter.map(|_| response_byte) };
         let mut header = vec![1u8];
         header.extend(request_nonce);
         header.extend(request_key);
@@ -430,6 +480,15 @@ impl Client {
         header.extend(fnv1a(&header).to_be_bytes());
         // the AEAD header: auth ID, its length sealed, the nonce, the header sealed
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(other)?.as_secs();
+        if let Some(alter) = &self.alter {
+            let time = now.to_be_bytes();
+            Cfb::new(&self.key, md5(&[&time, &time, &time, &time])).apply(&mut header, true);
+            let mut request = Buffer::default();
+            request.put(&hmac_md5(alter, &time));
+            request.put(&header);
+            let (read, write) = tokio::io::split(upstream);
+            return Ok((Sender::new(write, keys.body(&request_key, &request_nonce), request), Receiver::opening(read, Opening::Header(keys))));
+        }
         let mut id = now.to_be_bytes().to_vec();
         id.extend_from_slice(&random[34..38]);
         id.extend(crc32fast::hash(&id).to_be_bytes());
@@ -549,6 +608,21 @@ impl<R: AsyncRead + Unpin> Receiver<R> {
             let unread = self.buf.bytes_mut();
             match (self.part, &mut self.opening) {
                 (Some(size), _) if unread.len() < size => return Ok(None),
+                // the old header: its first byte the request's, its last the length of a command to skip
+                (None, Opening::Header(keys)) if let Some(byte) = keys.old => {
+                    let Some(head) = unread.get(..4) else { return Ok(None) };
+                    let (key, nonce) = keys.response();
+                    let mut head: [u8; 4] = head.try_into().expect("4 bytes");
+                    Cfb::new(&key, nonce).apply(&mut head, false);
+                    if head[0] != byte {
+                        return Err(other("vmess: an answer that is not to this request (wrong UUID?)"));
+                    }
+                    if unread.len() < 4 + usize::from(head[3]) {
+                        return Ok(None);
+                    }
+                    self.opening = Opening::Body(keys.body(&key, &nonce));
+                    self.buf.take(4 + usize::from(head[3]));
+                }
                 (None, Opening::Header(keys)) => {
                     let Some(length) = unread.get_mut(..2 + TAG) else { return Ok(None) };
                     let (key, nonce) = keys.response();
@@ -654,7 +728,7 @@ pub(crate) fn address(out: &mut Vec<u8>, target: &Target) -> io::Result<()> {
     Ok(())
 }
 
-fn fnv1a(data: &[u8]) -> u32 {
+pub(crate) fn fnv1a(data: &[u8]) -> u32 {
     data.iter().fold(0x811c_9dc5u32, |h, b| (h ^ u32::from(*b)).wrapping_mul(0x0100_0193))
 }
 
@@ -714,7 +788,7 @@ mod tests {
     /// Bytes that came before an error are not lost with it, and a chunk cut short is one.
     #[tokio::test]
     async fn an_error_after_bytes_waits_for_them() {
-        let keys = Keys { key: [7; 16], nonce: [9; 16], security: Security::Aes128Gcm, sealed_length: false, udp: false };
+        let keys = Keys { key: [7; 16], nonce: [9; 16], security: Security::Aes128Gcm, sealed_length: false, udp: false, old: None };
         let mut wire = Buffer::default();
         keys.body(&[7; 16], &[9; 16]).chunk(b"last words", &mut wire);
         let wire = wire.bytes().to_vec();
@@ -739,7 +813,7 @@ mod tests {
     async fn chunks_round_trip() {
         for security in [Security::Aes128Gcm, Security::Chacha20Poly1305, Security::None] {
             for (sealed_length, udp) in [(false, false), (true, false), (false, true)] {
-                let keys = Keys { key: [7; 16], nonce: [9; 16], security, sealed_length, udp };
+                let keys = Keys { key: [7; 16], nonce: [9; 16], security, sealed_length, udp, old: None };
                 let mut w = keys.body(&[7; 16], &[9; 16]);
                 let (mut wire, long) = (Buffer::default(), vec![3u8; 40000]);
                 w.chunk(b"hello", &mut wire);

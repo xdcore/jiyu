@@ -1,8 +1,7 @@
 //! Jiyu's VPN service, JiyuAdminBG: run as root by systemd, started by its socket at a connect and
 //! stopped when idle. It holds what outlives an engine (the kill switch, the service's own life) and
-//! starts the engine, the Go core (`JiyuCli core-service`), as a module: at a connect, ended at the
-//! disconnect, so no Go runs while Jiyu is not connected. Jiyu reaches the engine's API through it
-//! (the allowed calls only), with the same secret and port as the Go service it replaces.
+//! runs the engine (wg/) from a connect to its disconnect. Jiyu reaches the engine's API through it
+//! (the allowed calls only), with the same secret and port as the Go service it replaced.
 
 mod engine;
 mod install;
@@ -47,13 +46,13 @@ pub fn run_dir() -> PathBuf {
     std::env::var_os("JIYU_SERVICE_RUN").map(PathBuf::from).unwrap_or_else(|| "/run/jiyu-service".into())
 }
 
-/// The Go core, beside this binary (/opt/jiyu).
-pub fn cli() -> PathBuf {
-    if let Some(path) = std::env::var_os("JIYU_CORE") {
+/// Psiphon's program, the one part in Go, beside this binary (/opt/jiyu).
+pub fn psiphon_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("JIYU_PSIPHON") {
         return path.into();
     }
     let exe = std::env::current_exe().unwrap_or_else(|_| "/opt/jiyu/jiyu-service".into());
-    exe.with_file_name("JiyuCli")
+    exe.with_file_name("jiyu-psiphon")
 }
 
 pub fn secret_path() -> PathBuf {
@@ -187,7 +186,6 @@ fn run() -> ExitCode {
         state.activity.touch();
         // an engine killed with the service (a crash, SIGKILL) left its TUN's routing behind: the host
         // has no network until the next connect, so undo it before waiting for the app
-        engine::cleanup_leftovers().await;
         wg::net::cleanup_leftovers();
         state.kill_switch.restore();
         eprintln!("{SERVICE}: listening on {:?} (from systemd: {on_demand})", listener.local_addr().ok());

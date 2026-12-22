@@ -7,8 +7,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use sha2::{Digest, Sha256};
+#[cfg(not(target_os = "android"))]
 use std::collections::HashMap;
 use std::io::Read;
+#[cfg(not(target_os = "android"))]
 use std::path::PathBuf;
 use std::time::UNIX_EPOCH;
 
@@ -144,6 +146,7 @@ pub fn route_rule(rules: &[Rule]) -> Value {
 }
 
 /// The rule-sets the enabled rules use, each once.
+#[cfg(not(target_os = "android"))]
 pub fn rule_sets(rules: &[Rule]) -> Vec<String> {
     let mut urls: Vec<String> = vec![];
     for rule in rules.iter().filter(|r| r.enabled) {
@@ -166,6 +169,7 @@ pub fn file_name(url: &str) -> String {
 }
 
 /// Where the copies live: rule-sets/ in the core's working folder, where the core finds them.
+#[cfg(not(target_os = "android"))]
 pub fn file(url: &str) -> PathBuf {
     crate::store::data_dir().join("working").join("rule-sets").join(file_name(url))
 }
@@ -177,18 +181,23 @@ pub fn short_name(url: &str) -> String {
 }
 
 /// When the copy of url was downloaded, in ms since 1970, if there is one.
-pub fn downloaded_at(url: &str) -> Option<i64> {
-    let modified = std::fs::metadata(file(url)).ok()?.modified().ok()?;
+pub fn file_date(path: &std::path::Path) -> Option<i64> {
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
     Some(modified.duration_since(UNIX_EPOCH).ok()?.as_millis() as i64)
 }
 
+#[cfg(not(target_os = "android"))]
+pub fn downloaded_at(url: &str) -> Option<i64> { file_date(&file(url)) }
+
 /// The core's "rule-set-files": the copies there are, by URL, with when each was downloaded.
+#[cfg(not(target_os = "android"))]
 pub fn rule_set_files(urls: &[String]) -> HashMap<String, i64> {
     urls.iter().filter_map(|u| Some((u.clone(), downloaded_at(u)?))).collect()
 }
 
 /// The copies for the VPN service, which cannot read Jiyu's files: it keeps them among its resources,
 /// where the core looks for them too.
+#[cfg(not(target_os = "android"))]
 pub fn resources(urls: &[String]) -> HashMap<String, Vec<u8>> {
     urls.iter()
         .filter_map(|u| Some((format!("rule-set-{}", file_name(u)), std::fs::read(file(u)).ok()?)))
@@ -203,9 +212,9 @@ pub fn check(url: &str, bytes: &[u8]) -> Result<(), String> {
         serde_json::from_slice::<Value>(bytes).is_ok_and(|v| v["rules"].is_array())
     } else if bytes.len() > 10 && &bytes[..3] == b"SRS" {
         let mut data = vec![];
-        let unpacked = flate2::read::ZlibDecoder::new(&bytes[4..]).read_to_end(&mut data).is_ok();
+        let unpacked = flate2::read::ZlibDecoder::new(&bytes[4..]).take((128 << 20) + 1).read_to_end(&mut data).is_ok();
         let n = bytes.len();
-        unpacked && adler32(&data) == u32::from_be_bytes([bytes[n - 4], bytes[n - 3], bytes[n - 2], bytes[n - 1]])
+        unpacked && data.len() <= 128 << 20 && adler32(&data) == u32::from_be_bytes([bytes[n - 4], bytes[n - 3], bytes[n - 2], bytes[n - 1]])
     } else {
         false
     };
@@ -223,18 +232,17 @@ fn adler32(data: &[u8]) -> u32 {
 
 /// Downloads the rule-set at url into its file; progress gets the part done, None while the size is
 /// unknown. The copy there stays until a whole new one replaces it.
-pub async fn download(url: &str, mut progress: impl FnMut(Option<f32>)) -> Result<(), String> {
+#[cfg(not(target_os = "android"))]
+pub async fn download(url: &str, mut progress: impl FnMut(Option<f32>) + Send) -> Result<(), String> {
     let target = file(url);
     let part = target.with_extension("part");
     let result = async {
         std::fs::create_dir_all(target.parent().unwrap()).map_err(|e| e.to_string())?;
-        let mut res = reqwest::get(url).await.and_then(|r| r.error_for_status()).map_err(|e| e.to_string())?;
-        let total = res.content_length().filter(|&t| t > 0);
-        let mut bytes = vec![];
         progress(None);
-        while let Some(chunk) = res.chunk().await.map_err(|e| e.to_string())? {
-            bytes.extend_from_slice(&chunk);
-            progress(total.map(|t| bytes.len() as f32 / t as f32));
+        let way = jiyu_net::fetch::Way::Direct { hello: jiyu_net::tls::hello(""), tricks: &Default::default() };
+        let (status, _, bytes) = jiyu_net::fetch::get_progress(&way, url, &[], std::time::Duration::from_secs(120), Some(&mut progress)).await?;
+        if !(200..300).contains(&status) {
+            return Err(format!("HTTP {status}"));
         }
         check(url, &bytes)?;
         std::fs::write(&part, &bytes).map_err(|e| e.to_string())?;

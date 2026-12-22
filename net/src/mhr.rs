@@ -719,14 +719,14 @@ impl Authority {
 }
 
 /// A stream whose first bytes were read already, given back first.
-pub(crate) struct Rewind<S> {
+pub struct Rewind<S> {
     prefix: Vec<u8>,
     pos: usize,
     inner: S,
 }
 
 impl<S> Rewind<S> {
-    pub(crate) fn new(prefix: Vec<u8>, inner: S) -> Rewind<S> {
+    pub fn new(prefix: Vec<u8>, inner: S) -> Rewind<S> {
         Rewind { prefix, pos: 0, inner }
     }
 }

@@ -5,8 +5,6 @@
 use serde_json::{Map, Value, json};
 
 const LISTS: [&str; 2] = ["outbounds", "endpoints"];
-// not configs: the groups and the special outbounds a parse may hold
-const NOT_PROXIES: [&str; 6] = ["selector", "urltest", "balancer", "direct", "block", "dns"];
 
 /// Where a config is in the parse: which list, and its place there.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -24,7 +22,7 @@ pub fn entries(parsed: &Value) -> Vec<Entry> {
             items
                 .iter()
                 .enumerate()
-                .filter(|(_, o)| !NOT_PROXIES.contains(&o["type"].as_str().unwrap_or("")))
+                .filter(|(_, o)| jiyu_net::config::is_proxy(o))
                 .map(move |(index, _)| Entry { list, index })
                 .collect::<Vec<_>>()
         })
@@ -35,40 +33,38 @@ pub fn get(parsed: &Value, e: Entry) -> &Value {
     &parsed[e.list][e.index]
 }
 
+/// What a config's URL test is kept by: all of it.
+pub fn key(parsed: &Value, e: Entry) -> String {
+    get(parsed, e).to_string()
+}
+
 /// A config's name: its tag without the parser's " § n".
 pub fn name(config: &Value) -> String {
     let tag = config["tag"].as_str().unwrap_or("");
     tag.rsplit_once(" § ").map_or(tag, |(name, _)| name).trim().to_string()
 }
 
-/// type · server:port, as the list shows a config under its name.
+/// A config's protocol, XHTTP mode if present, and address.
 pub fn summary(config: &Value) -> String {
-    let kind = config["type"].as_str().unwrap_or("?");
+    let mut kind = config["type"].as_str().unwrap_or("?").to_string();
+    let transport = &config["transport"];
+    if transport["type"] == "xhttp" {
+        kind.push_str(" · XHTTP");
+        if let Some(mode) = transport["mode"].as_str().filter(|s| !s.is_empty()) {
+            kind.push(' ');
+            kind.push_str(mode);
+        }
+    }
     match (config["server"].as_str().filter(|s| !s.is_empty()), config["server_port"].as_u64()) {
         (Some(server), Some(port)) => format!("{kind} · {server}:{port}"),
         (Some(server), None) => format!("{kind} · {server}"),
-        _ => kind.to_string(),
+        _ => kind,
     }
 }
 
-/// The config at e alone, with the configs it goes through (detour, each in turn), as a profile the
-/// core runs: connected, only it runs.
+/// The config at e alone, with the configs it goes through: connected, only it runs.
 pub fn single(parsed: &Value, e: Entry) -> Value {
-    let mut out = json!({ "outbounds": [], "endpoints": [] });
-    let mut next = Some(get(parsed, e).clone());
-    let mut seen: Vec<String> = vec![];
-    while let Some(config) = next.take() {
-        let tag = config["tag"].as_str().unwrap_or("").to_string();
-        if seen.contains(&tag) {
-            break; // a loop of detours: the core says what is wrong with it
-        }
-        seen.push(tag);
-        let detour = config["detour"].as_str().map(String::from);
-        let list = LISTS.iter().find(|&&l| parsed[l].as_array().is_some_and(|a| a.iter().any(|o| o["tag"] == config["tag"])));
-        out[list.copied().unwrap_or("outbounds")].as_array_mut().unwrap().push(config);
-        next = detour.and_then(|d| LISTS.iter().find_map(|&l| parsed[l].as_array()?.iter().find(|o| o["tag"] == d.as_str()).cloned()));
-    }
-    out
+    jiyu_net::config::single(parsed, e.list, get(parsed, e))
 }
 
 /// A field of a config's page: where it is in the config (dots between keys, numbers for places in
@@ -151,6 +147,17 @@ mod tests {
                 {"type": "warp", "tag": "warp_in_warp § 3", "detour": "m4 § 2"},
             ]
         })
+    }
+
+    #[test]
+    fn summary_includes_xhttp_and_its_mode() {
+        let mut c = parse()["outbounds"][0].clone();
+        c["transport"] = json!({"type": "xhttp"});
+        assert_eq!(summary(&c), "vless · XHTTP · 192.0.2.1:443");
+        c["transport"]["mode"] = json!("stream-up");
+        assert_eq!(summary(&c), "vless · XHTTP stream-up · 192.0.2.1:443");
+        c["transport"] = json!({"type": "ws"});
+        assert_eq!(summary(&c), "vless · 192.0.2.1:443");
     }
 
     #[test]

@@ -1,18 +1,26 @@
 [package]
 name = "jiyu-net"
-version = "0.9.9"
+version = "9.9.37"
 edition = "2024"
 
 # The network code both the UI and the VPN service run: Chrome's TLS, WireGuard's UDP noise,
 # TunSafe's framing, IP packets, and Proton's ways to its servers and their test.
 [dependencies]
-tokio = { version = "1", features = ["net", "io-util", "time", "macros", "sync", "rt"] }
+sha2 = "0.11"
+regex = "1"
+tokio = { version = "1", features = ["net", "io-util", "time", "macros", "sync", "rt", "process"] }
 serde_json = "1"
+serde_yaml_ng = "0.10"
+percent-encoding = "2"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 base64 = "0.22"
 getrandom = "0.3"
 flate2 = "1"
 boringtun = { version = "0.6", default-features = false }
+# AmneziaWG's own MACs, cookies and headers (src/awg.rs)
+blake2 = "0.10"
+chacha20 = "0.9"
+chacha20poly1305 = "0.10"
 # Browsers' TLS (src/tls.rs): BoringSSL, Chrome's own library, as btls (its knobs for other browsers' hellos)
 btls = "0.5.6"
 btls-sys = "0.5.6"
@@ -30,13 +38,18 @@ h2 = "0.4"
 # Proton's SRP (src/srp.rs)
 bcrypt = "0.19"
 # a TCP/IP stack on a tunnel's packets (src/stack.rs)
-smoltcp = { version = "0.14.0", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "socket-dns", "async"] }
+smoltcp = { version = "0.14.0", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-tcp-reno", "socket-udp", "socket-dns", "async"] }
 # MASQUE over HTTP/3 (src/quic.rs, src/h3.rs): quinn's QUIC with BoringSSL's TLS, ring's packet protection
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "ring"] }
 quinn-proto = { version = "0.11", default-features = false, features = ["ring"] }
 ring = "0.17"
-# VMess's auth ID (src/vmess.rs)
+# VMess's auth ID and old header (src/vmess.rs)
 crc32fast = "1"
+aes = "0.8"
+openvpn-connect = { version = "=0.1.2", features = ["vendor", "external-tun", "external-transport"] }
+
+[target.'cfg(any(target_os = "android", target_os = "linux"))'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread"] }

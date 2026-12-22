@@ -1,12 +1,15 @@
 #!/bin/sh
-# Builds dist/jiyu_<version>_amd64.deb: the release binary, its menu entry and icon, its own core
-# (/opt/jiyu) and its own VPN service, JiyuAdminBG on port 18030 (service/, Rust; it starts the core's
-# engine as a module at a connect), beside Hiddify's.
+# Builds dist/jiyu_<version>_amd64.deb: the release binary, its menu entry and icon, its own VPN service
+# (/opt/jiyu), JiyuAdminBG on port 18030 (service/), beside Hiddify's, and Psiphon's program, the one part in Go.
 # Install: sudo apt install ./dist/jiyu_<version>_amd64.deb (apt's password installs the service;
 # without systemd then, Jiyu asks for it at the first connect)
 set -eu
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
+
+# SlipNet's key for its slipnet-enc:// links (net/src/tunnel_links.rs), kept out of git
+SLIPNET_KEY=$(sed -n 's/^slip-enc-key="\{0,1\}\([0-9a-fA-F]\{64\}\)"\{0,1\}[[:space:]]*$/\1/p' ../.env 2>/dev/null || true)
+[ -n "$SLIPNET_KEY" ] && export SLIPNET_KEY || echo "No slip-enc-key in ../.env: this build asks for the key of slipnet-enc:// links" >&2
 
 # Cargo takes three numbers: its 0.9.7-1 is 0.9.7.1
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1 | tr - .)
@@ -14,22 +17,21 @@ name="jiyu_${version}_amd64"
 root="target/deb/$name"
 
 cargo build --release -p jiyu -p jiyu-service
-# the core, named for Jiyu: its service, port, data folder and kill switch are Jiyu's (hcore/serviceid)
-make -C ../hiddify-app-main/hiddify-core linux-amd64 SERVICE_TITLE=Jiyu SERVICE_PORT=18030 BINDIR="$PWD/target/core"
+psiphon="$PWD/target/jiyu-psiphon"
+(cd ../hiddify-app-main/hiddify-core/hiddify-sing-box && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -tags with_utls -gcflags=all=-l -ldflags='-w -s -checklinkname=0 -buildid=' -o "$psiphon" ./cmd/jiyu-psiphon)
 
 rm -rf "$root"
 install -Dm755 target/release/jiyu "$root/usr/bin/jiyu"
 install -Dm644 packaging/jiyu.desktop "$root/usr/share/applications/jiyu.desktop"
 install -Dm644 assets/icon.png "$root/usr/share/icons/hicolor/256x256/apps/jiyu.png"
 install -Dm755 target/release/jiyu-service "$root/opt/jiyu/jiyu-service"
-install -Dm755 target/core/JiyuCli "$root/opt/jiyu/JiyuCli"
-install -Dm644 target/core/lib/jiyu-core.so "$root/opt/jiyu/lib/jiyu-core.so"
+install -Dm755 "$psiphon" "$root/opt/jiyu/jiyu-psiphon"
 
-# the shared libraries the binary and the core link, as packages (dpkg-shlibdeps wants a debian/control beside it)
+# the shared libraries the two binaries link, as packages (dpkg-shlibdeps wants a debian/control beside it)
 work="target/deb/shlibdeps"
 rm -rf "$work" && mkdir -p "$work/debian"
 printf 'Source: jiyu\n\nPackage: jiyu\nArchitecture: amd64\n' >"$work/debian/control"
-libs=$(cd "$work" && dpkg-shlibdeps -O -e"../../../$root/usr/bin/jiyu" -e"../../../$root/opt/jiyu/jiyu-service" -e"../../../$root/opt/jiyu/lib/jiyu-core.so" 2>/dev/null | sed -n 's/^shlibs:Depends=//p')
+libs=$(cd "$work" && dpkg-shlibdeps -O -e"../../../$root/usr/bin/jiyu" -e"../../../$root/opt/jiyu/jiyu-service" 2>/dev/null | sed -n 's/^shlibs:Depends=//p')
 
 # what winit opens at run time (dlopen), which dpkg-shlibdeps cannot see: Wayland, X11 and the keyboard's
 windowing="libwayland-client0, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libx11-xcb1, libxcursor1, libxi6"
@@ -46,8 +48,7 @@ Installed-Size: $(du -sk "$root/usr" "$root/opt" | awk '{s += $1} END {print s}'
 Section: net
 Priority: optional
 Description: Proxy and VPN client
- Jiyu, the Rust UI replacing Hiddify's Flutter one, screen by screen. It brings its own core and
- VPN service (JiyuAdminBG, in Rust), beside Hiddify's.
+ Jiyu, in Rust, with its own VPN service (JiyuAdminBG), beside Hiddify's.
 EOF
 
 # the VPN service, installed as root by the package as Hiddify's is (its linux/packaging/vpn-service.sh),
@@ -73,5 +74,5 @@ chmod 755 "$root/DEBIAN/postinst" "$root/DEBIAN/prerm" "$root/DEBIAN/postrm"
 chmod -R go-w "$root" # the build user's umask may leave /opt and /usr group-writable
 
 mkdir -p dist
-dpkg-deb --root-owner-group -Zxz --build "$root" "dist/$name.deb"
+dpkg-deb --root-owner-group -Zxz -z9 -Sextreme --build "$root" "dist/$name.deb"
 echo "dist/$name.deb"

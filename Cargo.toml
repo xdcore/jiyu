@@ -1,14 +1,18 @@
 [workspace]
-members = [".", "service", "net"]
+members = [".", "service", "net", "android"]
 exclude = ["vendor"]
 
 # btls's BoringSSL with Jiyu's patch (vendor/btls-sys/patches/jiyu.patch): the hellos uTLS sends
 [patch.crates-io]
 btls-sys = { path = "vendor/btls-sys" }
+# smoltcp 0.14.0 whose empty receive buffer starts over ("Jiyu:" in src/socket/tcp.rs), without its tests and examples
+smoltcp = { path = "vendor/smoltcp" }
+# quinn-proto 0.11.19 with packets as small as a DNS question's ("Jiyu:" in src), without its tests
+quinn-proto = { path = "vendor/quinn-proto" }
 
 [package]
 name = "jiyu"
-version = "0.9.9"
+version = "9.9.37"
 edition = "2024"
 
 [dependencies]
@@ -23,7 +27,7 @@ prost-types = "0.14"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 dirs = "6"
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 sha2 = "0.11"
 flate2 = "1"
 base64 = "0.22"
@@ -47,3 +51,48 @@ tonic-prost-build = "0.14"
 [profile.release]
 lto = true
 strip = true
+codegen-units = 1
+
+# The UI's own code and libraries, whose speed is not the engine's: small. The renderer and all of the network's stay fast
+[profile.release.package.i-slint-core]
+opt-level = "s"
+[profile.release.package.i-slint-common]
+opt-level = "s"
+[profile.release.package.i-slint-backend-winit]
+opt-level = "s"
+[profile.release.package.zbus]
+opt-level = "s"
+[profile.release.package.zvariant]
+opt-level = "s"
+[profile.release.package.zbus_names]
+opt-level = "s"
+[profile.release.package.accesskit_unix]
+opt-level = "s"
+[profile.release.package.accesskit_consumer]
+opt-level = "s"
+[profile.release.package.accesskit_atspi_common]
+opt-level = "s"
+[profile.release.package.ksni]
+opt-level = "s"
+[profile.release.package.winit]
+opt-level = "s"
+[profile.release.package.usvg]
+opt-level = "s"
+[profile.release.package.resvg]
+opt-level = "s"
+[profile.release.package.tiny-skia]
+opt-level = "s"
+[profile.release.package.zune-jpeg]
+opt-level = "s"
+[profile.release.package.image-webp]
+opt-level = "s"
+[profile.release.package.parley]
+opt-level = "s"
+[profile.release.package.harfrust]
+opt-level = "s"
+[profile.release.package.skrifa]
+opt-level = "s"
+[profile.release.package.read-fonts]
+opt-level = "s"
+[profile.release.package.jiyu]
+opt-level = "s"

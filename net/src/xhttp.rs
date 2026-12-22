@@ -959,10 +959,16 @@ impl<R: AsyncRead + Unpin> AsyncRead for Answer<R> {
     }
 }
 
-struct H2Down {
+pub(crate) struct H2Down {
     answer: Option<h2::client::ResponseFuture>,
     receive: Option<h2::RecvStream>,
     data: Bytes,
+}
+
+impl H2Down {
+    pub fn new(answer: h2::client::ResponseFuture) -> H2Down {
+        H2Down { answer: Some(answer), receive: None, data: Bytes::new() }
+    }
 }
 
 impl AsyncRead for H2Down {
@@ -995,10 +1001,10 @@ impl AsyncRead for H2Down {
 
 /// A stream the server reset, or a connection that broke.
 fn broken(e: h2::Error) -> io::Error {
-    io::Error::new(io::ErrorKind::ConnectionReset, format!("XHTTP: {e}"))
+    io::Error::new(io::ErrorKind::ConnectionReset, format!("HTTP/2: {e}"))
 }
 
-struct H2Up(h2::SendStream<Bytes>);
+pub(crate) struct H2Up(pub h2::SendStream<Bytes>);
 
 impl AsyncWrite for H2Up {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
@@ -1020,9 +1026,15 @@ impl AsyncWrite for H2Up {
     }
 }
 
-struct H3Up {
+pub(crate) struct H3Up {
     io: quinn::SendStream,
     out: Buffer,
+}
+
+impl H3Up {
+    pub fn new(io: quinn::SendStream) -> H3Up {
+        H3Up { io, out: Buffer::default() }
+    }
 }
 
 impl AsyncWrite for H3Up {
@@ -1051,12 +1063,18 @@ impl AsyncWrite for H3Up {
     }
 }
 
-struct H3Down {
+pub(crate) struct H3Down {
     io: quinn::RecvStream,
     read: Buffer,
     /// what is left of the DATA frame
     left: u64,
     answered: bool,
+}
+
+impl H3Down {
+    pub fn new(io: quinn::RecvStream) -> H3Down {
+        H3Down { io, read: Buffer::default(), left: 0, answered: false }
+    }
 }
 
 impl AsyncRead for H3Down {

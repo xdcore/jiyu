@@ -1,13 +1,15 @@
-//! Proton VPN's API in Rust, spoken as the core's hcore/proton.go speaks it (Proton's Windows app 5.1.10:
-//! the same calls in the same order, its headers, its JSON bodies in declared order with nulls), over
-//! Chrome's TLS (jiyu_net::https). It answers with the core's messages, so Settings > Proton reads either.
-//! Every fetch route runs here (straight, fragment, WARP, MHR); the core's still runs a session opened as
-//! Proton's Android app.
+//! Proton VPN API client shared by the desktop and Android apps. It uses
+//! the session's platform identity and the API route selected in settings.
 
+#[cfg(not(target_os = "android"))]
 use crate::core::hcore::{
     ProtonCertificateResponse, ProtonLoginResponse, ProtonLoginState, ProtonPhysicalServer, ProtonServer, ProtonServersResponse, ProtonSession,
 };
+#[cfg(not(target_os = "android"))]
 use crate::store::Settings;
+#[cfg(target_os = "android")]
+use crate::proton_api::messages::*;
+#[cfg(not(target_os = "android"))]
 use jiyu_net::fragment::Tricks;
 use jiyu_net::tls::Hello;
 use base64::Engine as _;
@@ -37,31 +39,33 @@ const MHR_TIME: Duration = Duration::from_secs(60);
 /// when the bool says so, or MHR: each call relayed by the user's Apps Script (its options, or why
 /// MHR is not set up).
 pub struct Way {
+    #[cfg(target_os = "android")]
+    pub mobile: crate::proton_api::Mobile,
     pub hello: &'static Hello,
+    #[cfg(not(target_os = "android"))]
     pub tricks: Tricks,
+    #[cfg(not(target_os = "android"))]
     pub warp: Option<(Value, bool)>,
-    pub mhr: Option<Result<jiyu_net::mhr::Options, String>>,
+    #[cfg(not(target_os = "android"))]
+    pub mhr: Option<jiyu_net::mhr::Options>,
 }
 
-/// The way this module runs the settings' Proton calls for this session, or None: the core runs them
-/// (an Android session). The core's Proton client takes Auto as Chrome
-/// (hcore/proton.go newProtonClient), and the fragment route as FetchFragmentDialerOptions: the hello's
-/// fragment always, the segments' when on.
-pub fn runs(settings: &Settings, session: Option<&ProtonSession>) -> Option<Way> {
+/// Select the Proton API transport from the app's settings. Session identity
+/// comes from the saved session when the client sends the request.
+#[cfg(not(target_os = "android"))]
+pub fn way(settings: &Settings) -> Result<Way, String> {
     let fingerprint = if settings.tls_fingerprint.is_empty() { "chrome" } else { settings.tls_fingerprint.as_str() };
-    if session.is_some_and(|s| !s.android_device.is_empty()) {
-        return None;
-    }
     let hello = jiyu_net::tls::hello(fingerprint);
-    let core = || serde_json::from_str::<Value>(&settings.core_json(false)).ok();
-    let (tricks, warp, mhr) = match settings.fetch_mode(&settings.proton.fetch_route).as_str() {
+    let config = || serde_json::from_str::<Value>(&settings.core_json(false)).map_err(|e| e.to_string());
+    let route = settings.fetch_mode(&settings.proton.fetch_route);
+    let (tricks, warp, mhr) = match route.as_str() {
         "" | "direct" => (Tricks::default(), None, None),
-        "fragment" => (Tricks::from_settings(&core()?, true).ok()?, None, None),
-        mode @ ("warp" | "warp_masque") => (Tricks::default(), Some((core()?, mode == "warp_masque")), None),
-        "mhr" => (Tricks::default(), None, Some(jiyu_net::mhr::Options::from_settings(&core()?))),
-        _ => return None,
+        "fragment" => (Tricks::from_settings(&config()?, true)?, None, None),
+        "warp" | "warp_masque" => (Tricks::default(), Some((config()?, route == "warp_masque")), None),
+        "mhr" => (Tricks::default(), None, Some(jiyu_net::mhr::Options::from_settings(&config()?)?)),
+        _ => return Err(format!("Proton: unsupported API route {route:?}")),
     };
-    Some(Way { hello, tricks, warp, mhr })
+    Ok(Way { hello, tricks, warp, mhr })
 }
 
 enum Error {
@@ -100,9 +104,13 @@ fn int(v: &Value, name: &str) -> i64 {
 struct Client {
     way: Way,
     /// WARP's tunnel, opened at the first request that goes over it, for the client's calls
+    #[cfg(not(target_os = "android"))]
     stack: tokio::sync::OnceCell<jiyu_net::stack::Stack>,
     /// MHR's relay, the same way
+    #[cfg(not(target_os = "android"))]
     relay: tokio::sync::OnceCell<std::sync::Arc<jiyu_net::mhr::Relay>>,
+    device: String,
+    model: String,
     uid: String,
     access: String,
     refresh: String,
@@ -113,11 +121,16 @@ struct Client {
 impl Client {
     fn new(session: Option<&ProtonSession>, way: Way) -> Self {
         let s = session.cloned().unwrap_or_default();
-        Client { way, stack: Default::default(), relay: Default::default(), uid: s.uid, access: s.access_token, refresh: s.refresh_token, human: String::new() }
+        Client { way,
+            #[cfg(not(target_os = "android"))]
+            stack: Default::default(),
+            #[cfg(not(target_os = "android"))]
+            relay: Default::default(),
+            device: s.android_device, model: s.android_model, uid: s.uid, access: s.access_token, refresh: s.refresh_token, human: String::new() }
     }
 
     fn session(&self) -> ProtonSession {
-        ProtonSession { uid: self.uid.clone(), access_token: self.access.clone(), refresh_token: self.refresh.clone(), ..Default::default() }
+        ProtonSession { android_device: self.device.clone(), android_model: self.model.clone(), uid: self.uid.clone(), access_token: self.access.clone(), refresh_token: self.refresh.clone(), ..Default::default() }
     }
 
     fn take_tokens(&mut self, v: &Value) {
@@ -137,6 +150,14 @@ impl Client {
             ("x-pm-locale", "en-US".into()),
             ("user-agent", USER_AGENT.into()),
         ];
+        if !self.device.is_empty() {
+            headers = vec![
+                ("x-pm-appversion", "android-vpn@5.22.3.0+apk".into()),
+                ("x-pm-locale", "en".into()),
+                ("user-agent", format!("ProtonVPN/5.22.3.0 ({})", self.device)),
+                ("accept", "application/vnd.protonmail.v1+json".into()),
+            ];
+        }
         if !self.uid.is_empty() {
             headers.push(("x-pm-uid", self.uid.clone()));
             headers.push(("authorization", format!("Bearer {}", self.access)));
@@ -150,8 +171,21 @@ impl Client {
         }
         headers.extend(extra.iter().cloned());
         let (url, body) = (format!("{API}{path}"), payload.map(<[u8]>::to_vec));
-        if let Some(mhr) = &self.way.mhr {
-            let options = mhr.as_ref().map_err(|e| Error::Other(e.clone()))?;
+        #[cfg(target_os = "android")]
+        {
+            let request = jiyu_net::mhr::Request {
+                url, method: method.into(), body: body.unwrap_or_default(),
+                content_type: headers.iter().find(|(k,_)| *k == "content-type").map(|(_,v)|v.clone()).unwrap_or_default(),
+                headers: headers.into_iter().map(|(k,v)|(k.to_owned(),v)).collect(),
+            };
+            let mobile = &self.way.mobile;
+            let timeout = if matches!(mobile.route, jiyu_net::fetch::Route::Mhr(_)) { MHR_TIME } else { REQUEST_TIME };
+            return mobile.route.https_request(request, self.way.hello, mobile.dns.as_deref(), timeout).await
+                .map(|(code,_,body)|(code,body)).map_err(Error::Other);
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+        if let Some(options) = &self.way.mhr {
             let relay = self.relay.get_or_init(|| async { jiyu_net::mhr::Relay::new(options.clone(), jiyu_net::mhr::plain_dial()) }).await;
             let content_type = headers.iter().find(|(n, _)| *n == "content-type").map_or(String::new(), |(_, v)| v.clone());
             let request = jiyu_net::mhr::Request {
@@ -173,6 +207,7 @@ impl Client {
             }
         }
         .map_err(|e| Error::Other(format!("proton: {e}")))
+        }
     }
 
     /// One call: its answer's JSON (or a file's bytes: raw), an access token the API refuses refreshed
@@ -221,6 +256,10 @@ impl Client {
             redirect_uri: &'a str,
         }
         let body = json(&Refresh { refresh_token: &self.refresh, response_type: "token", grant_type: "refresh_token", redirect_uri: "https://vpn-api.proton.me" });
+        let body = if self.device.is_empty() { body } else {
+            serde_json::json!({"UID":self.uid, "RefreshToken":self.refresh,"ResponseType":"token",
+                "GrantType":"refresh_token","RedirectURI":"http://protonmail.ch"}).to_string()
+        };
         match self.call("POST", REFRESH_PATH, Some(body), &[]).await {
             Ok(fresh) => {
                 self.take_tokens(&fresh);
@@ -236,10 +275,20 @@ impl Client {
     /// CAPTCHA goes with the one request that asked for it (HumanVerificationHandler).
     async fn login(&mut self, username: &str, password: &str, solved: &str) -> Result<bool, Error> {
         let mut solved = solved.to_string();
+        #[cfg(target_os = "android")]
+        let device = self.way.mobile.device.clone();
+        #[cfg(not(target_os = "android"))]
+        let device: Option<String> = None;
         if self.uid.is_empty() {
             // UnauthSessionManager.CreateIfDoesNotExistAsync
-            let unauth = self.before("auth/v4/sessions", None, &mut solved).await?;
+            let unauth = self.before("auth/v4/sessions", device.clone(), &mut solved).await?;
             self.take_tokens(&unauth);
+        }
+        if username.is_empty() && device.is_some() {
+            self.human = solved;
+            let guest = self.call("POST", "auth/v4/credentialless", device, &[]).await?;
+            self.take_tokens(&guest);
+            return Ok(false);
         }
         #[derive(Serialize)]
         #[serde(rename_all = "PascalCase")]
@@ -272,6 +321,12 @@ impl Client {
             username,
             sso_response_token: None,
         });
+        let body = if let Some(device) = device {
+            let mut auth: Value = serde_json::from_str(&body).map_err(|e| Error::Other(e.to_string()))?;
+            auth.as_object_mut().unwrap().remove("SSOResponseToken");
+            auth["Payload"] = serde_json::from_str::<Value>(&device).map_err(|e| Error::Other(e.to_string()))?["Payload"].clone();
+            auth.to_string()
+        } else { body };
         self.human = solved;
         let answer = self.call("POST", "auth/v4", Some(body), &[]).await;
         self.human.clear();
@@ -306,9 +361,9 @@ impl Client {
     /// What the Windows app fetches once signed in, in its order, then the server list.
     async fn servers(&mut self) -> Result<ProtonServersResponse, Error> {
         let location = self.call("GET", "vpn/v1/location", None, &[]).await?;
-        self.call("GET", "core/v4/users", None, &[]).await?;
+        if self.device.is_empty() { self.call("GET", "core/v4/users", None, &[]).await?; }
         let vpn = self.call("GET", "vpn/v2", None, &[]).await?;
-        self.call("GET", "feature/v2/frontend", None, &[]).await?;
+        if self.device.is_empty() { self.call("GET", "feature/v2/frontend", None, &[]).await?; }
         let mut header: Vec<(&str, String)> = Vec::new();
         for (name, key) in [("x-pm-country", "Country"), ("x-pm-netzone", "IP")] {
             let value = text(&location, key);
@@ -318,7 +373,10 @@ impl Client {
         }
         let config = self.call("GET", "vpn/v2/clientconfig", None, &header).await?;
         header.push(("x-pm-response-truncation-permitted", "true".into()));
-        let list = self.call("GET", LOGICALS_PATH, None, &header).await?;
+        let logicals_path = if self.device.is_empty() { LOGICALS_PATH } else {
+            "vpn/v2/logicals?WithEntriesForProtocols=WireGuardUDP%2CWireGuardTCP%2CWireGuardTLS&WithState=true"
+        };
+        let list = self.call("GET", logicals_path, None, &header).await?;
         let (plan, max_tier) = (text(field(&vpn, "VPN"), "PlanName"), int(field(&vpn, "VPN"), "MaxTier"));
         let mut logicals: Vec<Value> = field(&list, "LogicalServers").as_array().cloned().unwrap_or_default();
         let mut loads_known = logicals.iter().any(|s| int(s, "Load") > 0);
@@ -398,7 +456,7 @@ impl Client {
                 mode: &'a str,
                 features: [u8; 0],
             }
-            let body = json(&Request { client_public_key: &pem, client_public_key_mode: "EC", device_name: "", duration: None, mode: "session", features: [] });
+            let body = json(&Request { client_public_key: &pem, client_public_key_mode: "EC", device_name: &self.model, duration: None, mode: "session", features: [] });
             match self.call("POST", "vpn/v1/certificate", Some(body), &[]).await {
                 Err(Error::Proton { code: CODE_KEY_IN_USE, .. }) if attempt == 0 => seed = None,
                 Err(e) => return Err(e),
@@ -411,6 +469,7 @@ impl Client {
 
 /// A body as Newtonsoft writes it: declared order, nulls, <>& as they are.
 /// WARP for this app's own calls: its device kept in the app's folder; a scan for a peer included, within a minute.
+#[cfg(not(target_os = "android"))]
 async fn open_warp(settings: &Value, masque: bool) -> Result<jiyu_net::stack::Stack, String> {
     let mut store = jiyu_net::warp_link::Store::open(crate::store::data_dir().join("warp.json"));
     tokio::time::timeout(Duration::from_secs(60), jiyu_net::warp_link::open(settings, masque, &mut store))
@@ -538,6 +597,21 @@ pub async fn logout(session: Option<&ProtonSession>, way: Way) -> Result<(), Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn desktop_api_routes_resolve_in_rust_or_report_configuration_errors() {
+        let mut settings = Settings::default();
+        for route in ["", "direct", "fragment", "warp", "warp_masque"] {
+            settings.proton.fetch_route = route.into();
+            assert!(way(&settings).is_ok(), "{route}");
+        }
+        settings.proton.fetch_route = "invalid".into();
+        assert!(way(&settings).err().unwrap().contains("unsupported API route"));
+        settings.proton.fetch_route = "mhr".into();
+        settings.mhr.deployment_ids.clear();
+        assert!(way(&settings).err().unwrap().contains("deployment ID"));
+    }
 
     #[test]
     fn bodies_are_in_declared_order_with_nulls() {

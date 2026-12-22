@@ -54,13 +54,17 @@ pub enum Transport {
     HttpUpgrade { path: String, host: String, headers: Vec<(String, String)> },
     Grpc { service: String },
     Xhttp(Arc<xhttp::Config>),
+    /// mKCP: a reliable stream of its own over UDP
+    Kcp(Arc<crate::kcp::Config>),
+    /// a tunnel in DNS questions, through resolvers
+    Dnstt(Arc<crate::dnstt::Config>),
 }
 
 impl Transport {
     /// Whether the server can be told that no more is to come, the answer still open.
     pub fn half_closes(&self) -> bool {
         match self {
-            Transport::WebSocket { .. } => false,
+            Transport::WebSocket { .. } | Transport::Kcp(_) | Transport::Dnstt(_) => false,
             Transport::Xhttp(c) => c.mode != xhttp::Mode::PacketUp,
             _ => true,
         }
@@ -90,6 +94,17 @@ pub struct Tls {
 }
 
 impl Tls {
+    async fn connect<S: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug>(&self, io: S, alpn: Option<&[u8]>) -> io::Result<TlsStream<S>> {
+        let made = match &self.reality {
+            Some(reality) => crate::reality::connect(io, &self.server_name, self.hello, reality).await,
+            None => crate::tls::connect_alpn(io, &self.server_name, self.hello, self.insecure || !self.pins.is_empty(), alpn, self.ech.as_deref()).await,
+        }?;
+        if self.reality.is_none() && !self.pins.is_empty() && !self.pinned(made.ssl().peer_certificate()) {
+            return Err(other("TLS: the server's certificate is not the one the config has"));
+        }
+        Ok(made)
+    }
+
     fn pinned(&self, cert: Option<btls::x509::X509>) -> bool {
         let Some(hash) = cert.and_then(|c| c.digest(btls::hash::MessageDigest::sha256()).ok()) else { return false };
         self.pins.iter().any(|pin| pin[..] == hash[..])
@@ -112,6 +127,8 @@ pub struct Outbound {
     mux: ByThread<xhttp::Mux>,
     /// XHTTP over HTTP/3's sockets
     pub udp: crate::dns::Udp,
+    pub(crate) chain: Option<crate::chain::Hop>,
+    pub udp_noise: Option<Arc<crate::noise::Noise>>,
     /// the way XHTTP's download goes, when another
     pub download: Option<Box<Outbound>>,
 }
@@ -122,7 +139,7 @@ fn other(e: impl std::fmt::Display) -> io::Error {
 
 impl Outbound {
     pub fn new(addresses: Vec<SocketAddr>, tls: Option<Tls>, transport: Transport, dial: Dial) -> Outbound {
-        Outbound { addresses, tls, transport, dial, grpc: Default::default(), mux: Default::default(), udp: crate::dns::Ways::plain().udp, download: None }
+        Outbound { addresses, tls, transport, dial, grpc: Default::default(), mux: Default::default(), chain: None, udp: crate::dns::Ways::plain().udp, udp_noise: None, download: None }
     }
 
     /// Where the connections are that this thread's streams share.
@@ -171,6 +188,15 @@ impl Outbound {
                 }
                 Transport::Grpc { service } => self.gun(service).await,
                 Transport::Xhttp(config) => self.xhttp(config).await,
+                Transport::Dnstt(config) => crate::dnstt::connect(self, config),
+                Transport::Kcp(config) => {
+                    let address = *self.addresses.first().ok_or_else(|| other("the server has no address"))?;
+                    let io = crate::kcp::connect(self, address, config).await?;
+                    Ok(match &self.tls {
+                        None => Box::new(io) as Stream,
+                        Some(tls) => Box::new(tls.connect(Batched::new(io), None).await?),
+                    })
+                }
             }
         })
         .await
@@ -210,16 +236,14 @@ impl Outbound {
                 return Ok(if self.transport == Transport::Tcp { Box::new(tcp) } else { Box::new(Batched::new(tcp)) });
             };
             // above the tricks: they still see a write for each flush
-            let tcp = Batched::new(tls.tricks.wrap(tcp));
-            let made = match &tls.reality {
-                Some(reality) => crate::reality::connect(tcp, &tls.server_name, tls.hello, reality).await,
-                None => crate::tls::connect_alpn(tcp, &tls.server_name, tls.hello, tls.insecure || !tls.pins.is_empty(), alpn, tls.ech.as_deref()).await,
+            let tcp = match tls.tricks.begin(tcp, tls.hello).await {
+                Ok(tcp) => Batched::new(tcp),
+                Err(e) => {
+                    failed = e;
+                    continue;
+                }
             };
-            let made = match made {
-                Ok(made) if tls.reality.is_none() && !tls.pins.is_empty() && !tls.pinned(made.ssl().peer_certificate()) => Err(other("TLS: the server's certificate is not the one the config has")),
-                made => made,
-            };
-            match (made, direct) {
+            match (tls.connect(tcp, alpn).await, direct) {
                 (Ok(tls), None) => return Ok(Box::new(tls)),
                 (Ok(tls), Some(_)) if tls.ssl().version2() != Some(btls::ssl::SslVersion::TLS1_3) => return Err(other("VLESS: Vision needs TLS 1.3, which the server does not have")),
                 (Ok(tls), Some(direct)) => return Ok(Box::new(Pierced { tls, direct: direct.clone() })),
@@ -227,6 +251,14 @@ impl Outbound {
             }
         }
         Err(failed)
+    }
+
+    /// A socket for datagrams to `to`, and the address to send them to.
+    pub(crate) fn datagrams(&self, to: SocketAddr) -> io::Result<(tokio::net::UdpSocket, SocketAddr)> {
+        match &self.chain {
+            Some(hop) => hop.socket(to),
+            None => Ok(((self.udp)(to)?, to)),
+        }
     }
 
     /// An HTTP/3 connection to the server, and its control stream.
@@ -241,7 +273,11 @@ impl Outbound {
             transport.stream_receive_window(quinn::VarInt::from_u32(WINDOW * 2)).receive_window(quinn::VarInt::from_u32(WINDOW * 5));
             transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
             config.transport_config(Arc::new(transport));
-            let socket = (self.udp)(address)?.into_std()?;
+            let (socket, address) = self.datagrams(address)?;
+            let socket = socket.into_std()?;
+            if let Some(noise) = &self.udp_noise {
+                crate::masque::send_noise(&socket, address, noise).await;
+            }
             let endpoint = quinn::Endpoint::new(quinn::EndpointConfig::default(), None, socket, Arc::new(quinn::TokioRuntime))?;
             // quinn wants a name; the hello's is the SSL's own
             let made = async {
@@ -303,20 +339,22 @@ fn grpc_path(service: &str) -> String {
 
 /// An HTTP/2 connection on `io`, and whether it has ended.
 pub(crate) async fn h2_connect(io: Stream) -> io::Result<(h2::client::SendRequest<Bytes>, Arc<AtomicBool>)> {
-    let (sender, mut conn) = h2::client::Builder::new()
-        .initial_window_size(WINDOW)
-        .initial_connection_window_size(WINDOW * 4)
-        .enable_push(false)
-        .handshake(io)
-        .await
-        .map_err(other)?;
+    let mut builder = h2::client::Builder::new();
+    builder.initial_window_size(WINDOW).initial_connection_window_size(WINDOW * 4).enable_push(false);
+    h2_connect_as(io, builder).await
+}
+
+/// The same with the settings of `builder`.
+pub(crate) async fn h2_connect_as(io: Stream, builder: h2::client::Builder) -> io::Result<(h2::client::SendRequest<Bytes>, Arc<AtomicBool>)> {
+    let (sender, mut conn) = builder.handshake(io).await.map_err(other)?;
     let mut pings = conn.ping_pong().ok_or_else(|| other("HTTP/2: no pings"))?;
     let closed = Arc::new(AtomicBool::new(false));
     let ended = closed.clone();
     tokio::spawn(async move {
         let alive = async {
             loop {
-                tokio::time::sleep(PING).await;
+                // at once after the device's sleep, which the server may not have waited for
+                tokio::select! { _ = tokio::time::sleep(PING) => {}, _ = crate::quic_way::woke(PING) => {} }
                 if !matches!(tokio::time::timeout(PONG, pings.ping(h2::Ping::opaque())).await, Ok(Ok(_))) {
                     return;
                 }
@@ -633,7 +671,7 @@ fn request(path: &str, host: &str, more: &[(&str, &str)], headers: &[(String, St
 }
 
 /// Takes the head of an HTTP answer off `read`, once it is all there.
-fn head(read: &mut BytesMut) -> io::Result<Option<String>> {
+pub(crate) fn head(read: &mut BytesMut) -> io::Result<Option<String>> {
     let Some(end) = read.windows(4).position(|w| w == b"\r\n\r\n") else {
         return if read.len() > 64 << 10 { Err(other("an answer too long")) } else { Ok(None) };
     };

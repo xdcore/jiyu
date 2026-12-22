@@ -4,7 +4,8 @@
 //! Env: JIYU_SERVICE_LISTEN (127.0.0.1:18030), JIYU_SERVICE_DATA (the secret's folder), SERVICE_PID,
 //! KILL_SWITCH=1 to ask for the kill switch.
 //! Or one step at a time, for the engine tests (service/tests/wg.sh): `probe start` (SETTINGS and
-//! CONFIG as JSON, OWNER_PID), `probe streams` (the API's numbers, connections and log), `probe stop`.
+//! CONFIG as JSON, OWNER_PID), `probe streams` (the API's numbers, connections and log), `probe stop`;
+//! `probe delay` is the app's URL test of SETTINGS and CONFIG, with no service (JIYU_PSIPHON: Psiphon's program).
 
 use std::time::{Duration, Instant};
 use tonic::metadata::{Ascii, MetadataValue};
@@ -71,6 +72,14 @@ async fn step(step: &str, admin: &mut HiddifyAdminBgClient<tonic::service::inter
                 }
             }
         }
+        // the delay the service's own test has
+        "test" => {
+            let env = |k: &str| std::env::var(k).unwrap_or_default();
+            match admin.test(AdminBgStartRequest { config_content: env("CONFIG"), settings_json: env("SETTINGS"), ..Default::default() }).await {
+                Ok(r) => println!("delay ms: {}", r.into_inner().message),
+                Err(e) => println!("no delay: {}", e.message()),
+            }
+        }
         "stop" => {
             let began = Instant::now();
             let stopped = admin.stop(Empty {}).await.expect("stop").into_inner().message;
@@ -93,6 +102,19 @@ async fn step(step: &str, admin: &mut HiddifyAdminBgClient<tonic::service::inter
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    if std::env::args().nth(1).as_deref() == Some("delay") {
+        let env = |name: &str| std::env::var(name).unwrap_or_default();
+        let settings = serde_json::from_str(&env("SETTINGS")).expect("SETTINGS");
+        let data = std::path::PathBuf::from(env("DATA"));
+        let module = jiyu_net::go::Module { program: env("JIYU_PSIPHON").into(), data: data.clone(), past: None };
+        return match jiyu_net::url_test::delay(&settings, &env("CONFIG"), &data, Some(module.psiphon(&settings))).await {
+            Ok(delay) => println!("delay ms: {}", delay.as_millis()),
+            Err(e) => {
+                println!("no delay: {e}");
+                std::process::exit(1);
+            }
+        };
+    }
     let listen = std::env::var("JIYU_SERVICE_LISTEN").unwrap_or_else(|_| "127.0.0.1:18030".into());
     let data = std::env::var("JIYU_SERVICE_DATA").unwrap_or_else(|_| "/var/lib/jiyu-admin-bgservice".into());
     let service_pid: u32 = std::env::var("SERVICE_PID").ok().and_then(|p| p.parse().ok()).unwrap_or(0);

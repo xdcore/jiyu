@@ -212,14 +212,53 @@ impl Tcp {
 pub struct UdpFlow {
     pub src: SocketAddr,
     pub dst: SocketAddr,
-    pub datagrams: mpsc::Receiver<Vec<u8>>,
-    to_tun: mpsc::UnboundedSender<Vec<u8>>,
+    pub datagrams: Datagrams,
+    reply_from: SocketAddr,
+    to_tun: mpsc::Sender<Vec<u8>>,
+}
+
+/// A flow's receive queue, with a look at the first packet for routing.
+pub struct Datagrams {
+    inner: mpsc::Receiver<Vec<u8>>,
+    first: Option<Vec<u8>>,
+}
+
+impl Datagrams {
+    pub async fn peek(&mut self) -> Option<&[u8]> {
+        if self.first.is_none() {
+            self.first = self.inner.recv().await;
+        }
+        self.first.as_deref()
+    }
+
+    pub async fn recv(&mut self) -> Option<Vec<u8>> {
+        match self.first.take() {
+            Some(first) => Some(first),
+            None => self.inner.recv().await,
+        }
+    }
 }
 
 impl UdpFlow {
+    /// A flow with no TUN: where its datagrams are put, and the packets that come back.
+    #[cfg(test)]
+    pub(crate) fn pair(src: SocketAddr, dst: SocketAddr) -> (UdpFlow, mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>) {
+        let ((send, inner), (to_tun, back)) = (mpsc::channel(64), mpsc::channel(64));
+        (UdpFlow { src, dst, datagrams: Datagrams { inner, first: None }, reply_from: dst, to_tun }, send, back)
+    }
+
     /// The flow's way back to its app.
     pub fn reply(&self) -> Reply {
-        Reply { src: self.src, dst: self.dst, to_tun: self.to_tun.clone() }
+        Reply { src: self.src, dst: self.reply_from, to_tun: self.to_tun.clone() }
+    }
+
+    /// Refuse the first datagram with an ICMP port unreachable where supported.
+    pub fn reject(&self, data: &[u8]) {
+        if let Some(packet) = packet::udp(self.src.ip(), self.src.port(), self.dst.ip(), self.dst.port(), data)
+            .and_then(|packet| packet::port_unreachable(&packet))
+        {
+            let _ = self.to_tun.try_send(packet);
+        }
     }
 
     /// A reply to the flow's app: false once the TUN is gone.
@@ -232,13 +271,15 @@ impl UdpFlow {
 pub struct Reply {
     src: SocketAddr,
     dst: SocketAddr,
-    to_tun: mpsc::UnboundedSender<Vec<u8>>,
+    to_tun: mpsc::Sender<Vec<u8>>,
 }
 
 impl Reply {
     /// False once the TUN is gone.
     pub fn send(&self, data: &[u8]) -> bool {
-        packet::udp(self.dst.ip(), self.dst.port(), self.src.ip(), self.src.port(), data).is_some_and(|p| self.to_tun.send(p).is_ok())
+        packet::udp(self.dst.ip(), self.dst.port(), self.src.ip(), self.src.port(), data).is_some_and(|p| {
+            !matches!(self.to_tun.try_send(p), Err(mpsc::error::TrySendError::Closed(_)))
+        })
     }
 }
 
@@ -247,12 +288,12 @@ impl Reply {
 pub struct Udp {
     flows: Mutex<HashMap<(SocketAddr, SocketAddr), mpsc::Sender<Vec<u8>>>>,
     new: mpsc::UnboundedSender<UdpFlow>,
-    to_tun: mpsc::UnboundedSender<Vec<u8>>,
+    to_tun: mpsc::Sender<Vec<u8>>,
 }
 
 impl Udp {
     /// Replies go to `to_tun` as packets; each new flow comes out of the receiver.
-    pub fn new(to_tun: mpsc::UnboundedSender<Vec<u8>>) -> (Udp, mpsc::UnboundedReceiver<UdpFlow>) {
+    pub fn new(to_tun: mpsc::Sender<Vec<u8>>) -> (Udp, mpsc::UnboundedReceiver<UdpFlow>) {
         let (new, flows) = mpsc::unbounded_channel();
         (Udp { flows: Mutex::default(), new, to_tun }, flows)
     }
@@ -280,7 +321,7 @@ impl Udp {
         }
         let (flow, datagrams) = mpsc::channel(UDP_QUEUE);
         let _ = flow.try_send(p.payload.to_vec());
-        if self.new.send(UdpFlow { src, dst, datagrams, to_tun: self.to_tun.clone() }).is_ok() {
+        if self.new.send(UdpFlow { src, dst, reply_from: dst, datagrams: Datagrams { inner: datagrams, first: None }, to_tun: self.to_tun.clone() }).is_ok() {
             flows.insert((src, dst), flow);
         }
         true
@@ -402,7 +443,7 @@ mod tests {
 
     #[tokio::test]
     async fn udp_flows() {
-        let (to_tun, mut from) = mpsc::unbounded_channel();
+        let (to_tun, mut from) = mpsc::channel(1);
         let (udp, mut flows) = Udp::new(to_tun);
         let (app, server): (IpAddr, IpAddr) = ("172.19.0.1".parse().unwrap(), "8.8.4.4".parse().unwrap());
         assert!(udp.take(&packet::udp(app, 5000, server, 443, b"one").unwrap()));
@@ -412,6 +453,7 @@ mod tests {
         assert_eq!((flow.datagrams.recv().await.unwrap(), flow.datagrams.recv().await.unwrap()), (b"one".to_vec(), b"two".to_vec()));
         assert!(flows.try_recv().is_err(), "the same flow");
         assert!(flow.send(b"back"));
+        assert!(flow.send(b"overflow"), "a full queue must not close the flow");
         let reply = from.recv().await.unwrap();
         let p = packet::parse(&reply).unwrap();
         assert_eq!((p.flow.src, p.flow.src_port, p.flow.dst, p.flow.dst_port, p.payload), (server, 443, app, 5000, &b"back"[..]));
@@ -421,5 +463,24 @@ mod tests {
         assert_eq!(flows.try_recv().unwrap().datagrams.recv().await.unwrap(), b"three");
         // TCP is not UDP's
         assert!(!udp.take(&tcp("172.19.0.1:1".parse().unwrap(), "1.1.1.1:2".parse().unwrap(), 0x02, b"")));
+    }
+}
+
+/// Send a flow through an already connected UDP socket.
+pub async fn forward_udp(mut flow: UdpFlow, socket: tokio::net::UdpSocket) {
+    let mut buffer = vec![0; 65536];
+    loop {
+        let exchange = async {
+            tokio::select! {
+                packet = flow.datagrams.recv() => {
+                    let Some(packet) = packet else { return false };
+                    socket.send(&packet).await.is_ok()
+                }
+                result = socket.recv(&mut buffer) => result.is_ok_and(|n| flow.send(&buffer[..n])),
+            }
+        };
+        if !tokio::time::timeout(Duration::from_secs(60), exchange).await.unwrap_or(false) {
+            return;
+        }
     }
 }

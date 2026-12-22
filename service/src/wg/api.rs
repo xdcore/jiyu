@@ -48,7 +48,7 @@ impl Api {
 }
 
 /// The program behind each local port, from /proc: the sockets' inodes, then the processes holding them.
-fn programs(wanted: &[(u8, u16)]) -> HashMap<(u8, u16), (u32, String)> {
+fn programs(wanted: &[(u8, u16)], exact: Option<(std::net::SocketAddr, std::net::SocketAddr)>) -> HashMap<(u8, u16), (u32, std::path::PathBuf)> {
     let mut inodes: HashMap<u64, (u8, u16)> = HashMap::new();
     for (file, protocol) in [("tcp", 6u8), ("tcp6", 6), ("udp", 17), ("udp6", 17)] {
         let Ok(table) = std::fs::read_to_string(format!("/proc/net/{file}")) else { continue };
@@ -57,6 +57,12 @@ fn programs(wanted: &[(u8, u16)]) -> HashMap<(u8, u16), (u32, String)> {
             let (Some(local), Some(inode)) = (fields.get(1), fields.get(9)) else { continue };
             let Some(port) = local.rsplit(':').next().and_then(|p| u16::from_str_radix(p, 16).ok()) else { continue };
             if wanted.contains(&(protocol, port))
+                && exact.is_none_or(|(src, dst)| {
+                    let local = proc_socket(local);
+                    let remote = fields.get(2).and_then(|v| proc_socket(v));
+                    local.is_some_and(|a| a.ip() == src.ip() || (protocol == 17 && a.ip().is_unspecified()))
+                        && remote.is_some_and(|a| a == dst || (protocol == 17 && a.port() == 0))
+                })
                 && let Ok(inode) = inode.parse::<u64>()
                 && inode != 0
             {
@@ -78,14 +84,37 @@ fn programs(wanted: &[(u8, u16)]) -> HashMap<(u8, u16), (u32, String)> {
             if let Some(&key) = inodes.get(&inode) {
                 let name = std::fs::read_link(format!("/proc/{pid}/exe"))
                     .ok()
-                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-                    .or_else(|| std::fs::read_to_string(format!("/proc/{pid}/comm")).ok().map(|c| c.trim().to_string()))
+                    .or_else(|| std::fs::read_to_string(format!("/proc/{pid}/comm")).ok().map(|c| c.trim().into()))
                     .unwrap_or_default();
                 found.insert(key, (pid, name));
             }
         }
     }
     found
+}
+
+fn proc_socket(text: &str) -> Option<std::net::SocketAddr> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    let (ip, port) = text.split_once(':')?;
+    let word = |s| u32::from_str_radix(s, 16).ok().map(u32::to_ne_bytes);
+    let ip = match ip.len() {
+        8 => IpAddr::from(Ipv4Addr::from(word(ip)?)),
+        32 => {
+            let mut bytes = [0; 16];
+            for (i, dst) in bytes.chunks_exact_mut(4).enumerate() {
+                dst.copy_from_slice(&word(ip.get(8 * i..8 * i + 8)?)?);
+            }
+            IpAddr::from(Ipv6Addr::from(bytes)).to_canonical()
+        }
+        _ => return None,
+    };
+    Some(SocketAddr::new(ip, u16::from_str_radix(port, 16).ok()?))
+}
+
+pub(super) async fn owner(tcp: bool, src: std::net::SocketAddr, dst: std::net::SocketAddr) -> Option<std::path::PathBuf> {
+    let key = (if tcp { 6 } else { 17 }, src.port());
+    tokio::task::spawn_blocking(move || programs(&[key], Some((src, dst))).remove(&key).map(|(_, path)| path))
+        .await.ok().flatten()
 }
 
 #[tonic::async_trait]
@@ -137,7 +166,10 @@ impl Core for Api {
                 let stats = &running.stats;
                 // the programs of the connections not looked up yet, outside the lock
                 let wanted: Vec<(u8, u16)> = stats.flows.lock().unwrap().iter().filter(|(_, s)| s.pid.is_none()).map(|(f, _)| (f.protocol, f.src_port)).collect();
-                let found = if wanted.is_empty() { HashMap::new() } else { tokio::task::spawn_blocking(move || programs(&wanted)).await.unwrap_or_default() };
+                let found = if wanted.is_empty() { HashMap::new() } else { tokio::task::spawn_blocking(move || programs(&wanted, None).into_iter().map(|(key, (pid, path))| {
+                    let name = path.file_name().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+                    (key, (pid, name))
+                }).collect::<HashMap<_, _>>()).await.unwrap_or_default() };
                 let names = stats.names.lock().unwrap().clone();
                 let mut items = Vec::new();
                 for (flow, s) in stats.flows.lock().unwrap().iter_mut() {

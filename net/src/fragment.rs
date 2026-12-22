@@ -69,6 +69,8 @@ pub struct Segments {
 pub struct Tricks {
     pub hello: Hello,
     pub segments: Option<Segments>,
+    /// what goes before all of it, where `begin` makes the connection's (crate::spoof): Argo's alone
+    pub spoof: Option<std::sync::Arc<crate::spoof::Spoof>>,
 }
 
 impl Tricks {
@@ -105,7 +107,7 @@ impl Tricks {
                 max_split: max_split("segment-max-split")?,
             }),
         };
-        Ok(Tricks { hello, segments })
+        Ok(Tricks { hello, segments, spoof: None })
     }
 
     pub fn is_off(&self) -> bool {

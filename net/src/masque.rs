@@ -29,7 +29,7 @@ fn b64(v: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(v)
 }
 
-fn unb64(t: &str) -> Option<Vec<u8>> {
+pub(crate) fn unb64(t: &str) -> Option<Vec<u8>> {
     use base64::Engine;
     base64::engine::general_purpose::STANDARD.decode(t.trim()).ok()
 }
@@ -46,6 +46,8 @@ pub struct Keys {
     /// the HTTP/3 edge the enrollment gave (its address, port 443 then; "" for a device saved before)
     pub edge_v4: String,
     pub edge_v6: String,
+    /// a link's own HTTP/2 edge; "": Cloudflare's
+    pub edge_h2: String,
 }
 
 impl Keys {
@@ -55,7 +57,7 @@ impl Keys {
 
     pub fn from_json(v: &Value) -> Option<Keys> {
         let t = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("");
-        Some(Keys { private: unb64(t("private"))?, edge_key: unb64(t("edge_key"))?, v4: t("v4").into(), v6: t("v6").into(), edge_v4: t("edge_v4").into(), edge_v6: t("edge_v6").into() })
+        Some(Keys { private: unb64(t("private"))?, edge_key: unb64(t("edge_key"))?, v4: t("v4").into(), v6: t("v6").into(), edge_v4: t("edge_v4").into(), edge_v6: t("edge_v6").into(), edge_h2: String::new() })
     }
 }
 
@@ -93,6 +95,7 @@ pub async fn enroll(id: &str, token: &str, tricks: &crate::fragment::Tricks) -> 
         v6: text("/config/interface/addresses/v6"),
         edge_v4: endpoint_host(&text("/config/peers/0/endpoint/v4")),
         edge_v6: endpoint_host(&text("/config/peers/0/endpoint/v6")),
+        edge_h2: String::new(),
     };
     if keys.v4.is_empty() && keys.v6.is_empty() {
         return Err("MASQUE: Cloudflare's answer has no address".into());
@@ -202,7 +205,8 @@ impl Options {
     /// HTTP/3's the device's.
     pub fn edge(&self, keys: &Keys, http3: bool) -> Result<SocketAddr, String> {
         let ip = match (http3, self.use_ipv6) {
-            (false, false) => return Ok(h2_edge()),
+            (false, false) if keys.edge_h2.is_empty() => return Ok(h2_edge()),
+            (false, false) => keys.edge_h2.as_str(),
             (false, true) => return Err("MASQUE: HTTP/2 has no IPv6 edge".into()),
             (true, false) => Some(keys.edge_v4.as_str()).filter(|e| !e.is_empty()).unwrap_or(H3_EDGE_V4),
             (true, true) => Some(keys.edge_v6.as_str()).filter(|e| !e.is_empty()).unwrap_or(H3_EDGE_V6),
@@ -331,6 +335,8 @@ where
         let edge = options.edge(keys, true)?;
         let attempt = |ech: Option<Vec<u8>>| async move {
             let socket = udp(edge).map_err(|e| format!("MASQUE: UDP: {e}"))?;
+            // A chained socket reaches its edge through the first hop's datagram relay.
+            let edge = socket.peer_addr().unwrap_or(edge);
             if let Some(noise) = noise {
                 send_noise(&socket, edge, noise).await;
             }
@@ -361,7 +367,7 @@ where
 }
 
 /// The UDP noise before a handshake, as WireGuard's.
-async fn send_noise(socket: &std::net::UdpSocket, to: SocketAddr, noise: &crate::noise::Noise) {
+pub(crate) async fn send_noise(socket: &std::net::UdpSocket, to: SocketAddr, noise: &crate::noise::Noise) {
     for (packet, wait) in noise.build() {
         let _ = socket.send_to(&packet, to);
         if wait > 0 {
@@ -594,7 +600,7 @@ mod tests {
 
     #[test]
     fn keys_are_kept_whole() {
-        let k = Keys { private: vec![1, 2], edge_key: unb64(EDGE_KEY).unwrap(), v4: "172.16.0.2".into(), v6: String::new(), edge_v4: "162.159.198.1".into(), edge_v6: String::new() };
+        let k = Keys { private: vec![1, 2], edge_key: unb64(EDGE_KEY).unwrap(), v4: "172.16.0.2".into(), v6: String::new(), edge_v4: "162.159.198.1".into(), edge_v6: String::new(), edge_h2: String::new() };
         assert_eq!(Keys::from_json(&k.to_json()), Some(k));
     }
 
@@ -626,7 +632,7 @@ mod tests {
 
     /// The device's keys with this edge key, for a local edge.
     fn keys(edge_key: Vec<u8>) -> Keys {
-        Keys { private: ec_key(), edge_key, v4: "172.16.0.2".into(), v6: String::new(), edge_v4: String::new(), edge_v6: String::new() }
+        Keys { private: ec_key(), edge_key, v4: "172.16.0.2".into(), v6: String::new(), edge_v4: String::new(), edge_v6: String::new(), edge_h2: String::new() }
     }
 
     /// A local HTTP/2 edge in TLS that asks for a client certificate and echoes each packet inverted; with

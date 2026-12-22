@@ -1,0 +1,742 @@
+use crate::{builtin, mhr, pings, profiles, proton, resolvers, servers, settings, tunnels};
+use crate::{traffic, traffic_format::{size, speed}};
+use slint::{Model, ModelRc};
+use jni::{JavaVM, JValue, jni_sig, jni_str, objects::{JObject, JString}};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use slint::{ComponentHandle, VecModel, android::AndroidApp};
+use std::{cell::RefCell, collections::HashMap, fs, path::PathBuf, rc::Rc, sync::mpsc, time::Duration};
+
+slint::include_modules!();
+
+pub(crate) fn android(app: &AndroidApp, command: &str, data: &str) -> jni::errors::Result<String> {
+    // SAFETY: NativeActivity keeps both the VM and its global Activity reference
+    // alive throughout android_main. We never take ownership of that reference.
+    let vm = JavaVM::singleton().unwrap_or_else(|_| unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) });
+    vm.attach_current_thread(|env| -> jni::errors::Result<String> {
+        let ptr = app.activity_as_ptr().cast();
+        let activity = unsafe { env.as_cast_raw::<jni::refs::Global<JObject>>(&ptr)? };
+        let a = env.new_string(command)?;
+        let b = env.new_string(data)?;
+        let result = env.call_method(activity, jni_str!("invoke"),
+            jni_sig!((command: JString, data: JString) -> JString),
+            &[JValue::Object(&a), JValue::Object(&b)])?.l()?;
+        Ok(JString::cast_local(env, result)?.to_string())
+    })
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Library {
+    entries: Vec<(String, Value)>,
+    selected: usize,
+    #[serde(default)]
+    show_builtins: bool,
+    #[serde(default)]
+    builtin_index: Option<usize>,
+    #[serde(default)]
+    builtin_key: String,
+    #[serde(skip)]
+    path: PathBuf,
+    #[serde(skip)]
+    groups: Vec<Vec<usize>>,
+}
+
+impl Library {
+    fn save(&self, ui: &AppWindow) {
+        let temp = self.path.with_extension("tmp");
+        let result = fs::write(&temp, serde_json::to_vec(self).unwrap())
+            .and_then(|_| fs::rename(&temp, &self.path));
+        if result.is_err() { ui.set_message("Could not save profiles.".into()); }
+    }
+
+    fn show(&mut self, ui: &AppWindow) {
+        self.groups.clear();
+        let mut subscriptions = HashMap::new();
+        for (index, (source, _)) in self.entries.iter().enumerate() {
+            if !source.is_empty() {
+                let group = subscriptions.entry(source).or_insert(self.groups.len());
+                if let Some(group) = self.groups.get_mut(*group) {
+                    group.push(index);
+                    continue;
+                }
+            }
+            self.groups.push(vec![index]);
+        }
+        self.selected = self.selected.min(self.entries.len().saturating_sub(1));
+        self.show_tab(ui);
+    }
+
+    fn show_tab(&self, ui: &AppWindow) {
+        ui.set_profile_builtin(self.show_builtins);
+        if self.show_builtins {
+            let names: Vec<_> = builtin::PROFILES.iter().map(|&(_, name)| name.into()).collect();
+            ui.set_profiles(Rc::new(VecModel::from(names)).into());
+            ui.set_configs(Default::default());
+            ui.set_profile_remote(false);
+            self.show_builtin(ui);
+        } else {
+            let names: Vec<_> = self.groups.iter().map(|group| {
+                profile_row(&self.entries[group[0]].1).name
+            }).collect();
+            ui.set_profiles(Rc::new(VecModel::from(names)).into());
+            self.show_selection(ui);
+        }
+    }
+
+    fn current_builtin(&self) -> usize {
+        let key = if self.builtin_key.is_empty() {
+            ["warp", "psiphon", "proton", "mhr", "fragment", "argo"]
+                .get(self.builtin_index.unwrap_or(5)).copied().unwrap_or("argo")
+        } else {
+            &self.builtin_key
+        };
+        builtin::PROFILES.iter().position(|&(id, _)| id == key).unwrap_or(builtin::ARGO)
+    }
+
+    /// What the URL test of the profile picked is kept by.
+    fn ping_key(&self) -> String {
+        if self.show_builtins {
+            builtin::PROFILES[self.current_builtin()].0.into()
+        } else {
+            self.entries.get(self.selected).map_or_else(String::new, |(_, item)| item.to_string())
+        }
+    }
+
+    fn show_builtin(&self, ui: &AppWindow) {
+        pings::show(ui, vec![], self.ping_key());
+        let index = self.current_builtin();
+        let (key, _) = builtin::PROFILES[index];
+        ui.set_profile_index(index as i32);
+        ui.set_profile_builtin_key(key.into());
+        ui.set_android_builtin_ready(true);
+        ui.set_android_builtin_note(if key == "warp" {
+            if ui.get_warp_tunnel() == 1 { "MASQUE".into() } else { "WireGuard".into() }
+        } else { "".into() });
+    }
+
+    fn show_selection(&self, ui: &AppWindow) {
+        let Some((profile, group)) = self.groups.iter().enumerate()
+            .find(|(_, group)| group.contains(&self.selected))
+        else {
+            ui.set_profile_index(0);
+            ui.set_profile_remote(false);
+            ui.set_configs(Default::default());
+            pings::show(ui, vec![], String::new());
+            return;
+        };
+        let (source, item) = &self.entries[self.selected];
+        let row = profile_row(item);
+        let configs: Vec<_> = group.iter().map(|&index| profile_row(&self.entries[index].1)).collect();
+        ui.set_profile_index(profile as i32);
+        ui.set_profile_remote(!source.is_empty());
+        ui.set_configs(Rc::new(VecModel::from(configs)).into());
+        ui.set_picked(group.iter().position(|&index| index == self.selected).unwrap_or_default() as i32);
+        ui.set_picked_name(row.name);
+        ui.set_picked_summary(row.summary);
+        pings::show(ui, group.iter().map(|&index| self.entries[index].1.to_string()).collect(), self.ping_key());
+    }
+
+    fn select(&mut self, ui: &AppWindow, index: usize) {
+        self.selected = index;
+        self.show_selection(ui);
+        ui.set_message("".into());
+        self.save(ui);
+    }
+
+    fn remove(&mut self, ui: &AppWindow) {
+        let Some((source, _)) = self.entries.get(self.selected) else { return };
+        let source = source.clone();
+        if source.is_empty() {
+            self.entries.remove(self.selected);
+        } else {
+            self.entries.retain(|(s, _)| *s != source);
+        }
+        ui.set_message("".into());
+        self.show(ui);
+        self.save(ui);
+    }
+
+    fn update(&mut self, ui: &AppWindow, source: String, list: Vec<Value>) {
+        let old = self.entries.get(self.selected).filter(|(s, _)| *s == source).map(|(_, v)| v["tag"].clone());
+        if !source.is_empty() {
+            self.entries.retain(|(s, _)| *s != source);
+        }
+        self.selected = self.entries.len() + list.iter().position(|v| Some(&v["tag"]) == old.as_ref()).unwrap_or(0);
+        self.entries.extend(list.into_iter().map(|item| (source.clone(), item)));
+        self.show(ui);
+        self.save(ui);
+    }
+}
+
+fn profile_row(item: &Value) -> ConfigItem {
+    let tag = item["tag"].as_str().unwrap_or("");
+    let name = tag.rsplit_once(" § ").map_or(tag, |(name, _)| name);
+    let host = item["server"].as_str().or_else(|| item["peers"][0]["address"].as_str()).unwrap_or("");
+    let kind = item["type"].as_str().unwrap_or("").to_uppercase();
+    let transport = &item["transport"];
+    let network = match transport["type"].as_str() {
+        Some("xhttp") => format!("XHTTP {}", transport["mode"].as_str().unwrap_or("auto")),
+        Some(other) => other.to_uppercase(),
+        None if item["tls"]["reality"]["enabled"] == true => "REALITY".into(),
+        None if item["type"] == "wireguard" => "UDP".into(),
+        None => "TCP".into(),
+    };
+    let (ping_state, ping) = pings::shared().row(&item.to_string());
+    ConfigItem {
+        ping_state, ping,
+        name: if name.is_empty() { host } else { name }.into(),
+        summary: format!("{kind} · {network} · {host}").into(),
+    }
+}
+
+fn import_message(ui: &AppWindow, message: &str) {
+    if ui.get_adding() {
+        ui.set_add_error(message.into());
+    } else {
+        ui.set_message(message.into());
+    }
+}
+
+#[unsafe(no_mangle)]
+fn android_main(app: AndroidApp) {
+    slint::android::init(app.clone()).unwrap();
+    let ui = AppWindow::new().unwrap();
+    ui.set_app_version(env!("CARGO_PKG_VERSION").into());
+    ui.set_android_ui(true);
+    if let Ok(theme) = android(&app, "get-theme", "") {
+        ui.set_dark(theme == "dark");
+    }
+    if let Ok(ip) = android(&app, "network-dns", "") {
+        jiyu_net::dns::set_network_dns(&ip);
+    }
+    if let Ok(dns) = android(&app, "get-dns", "") {
+        ui.set_android_dns(dns.into());
+    }
+    let Some(data) = app.internal_data_path() else { return };
+    ui.set_android_psiphon_ready(true);
+    ui.set_android_mhr_ca_install_ready(true);
+    let saved = settings::load(&data);
+    settings::show(&ui, &saved);
+    let rules = crate::routing_editor::bind(&ui, &data, &saved);
+    let (lists, _server_events) = servers::bind(&ui, &data);
+    let (proton, _proton_events) = proton::bind(&ui, &app, &data);
+    let path = data.join("profiles.json");
+    let mut store: Library = fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    store.path = path;
+    store.show(&ui);
+    let library = Rc::new(RefCell::new(store));
+    let (tx, rx) = mpsc::channel();
+    let import = move |ui: &AppWindow, input: String| {
+        if ui.get_profile_busy() || ui.get_state() != "off" { return }
+        if input.trim().is_empty() {
+            import_message(ui, "Paste a subscription link, share links or a config.");
+            return;
+        }
+        ui.set_profile_busy(true);
+        import_message(ui, "Loading profiles…");
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let result = tokio::runtime::Builder::new_current_thread().enable_all().build()
+                .map_err(|_| "Cannot start download.".to_owned())
+                .and_then(|rt| rt.block_on(profiles::import(input)));
+            let _ = tx.send(result);
+        });
+    };
+    ui.on_select_profile({
+        let (weak, library) = (ui.as_weak(), library.clone());
+        move |i| if let Some(ui) = weak.upgrade() {
+            let mut store = library.borrow_mut();
+            if store.show_builtins && (0..builtin::PROFILES.len() as i32).contains(&i) {
+                store.builtin_key = builtin::PROFILES[i as usize].0.into();
+                store.show_builtin(&ui);
+                ui.set_message("".into());
+                store.save(&ui);
+            } else if !store.show_builtins && let Some(&index) = store.groups.get(i as usize).and_then(|group| group.first()) {
+                store.select(&ui, index);
+            }
+        }
+    });
+    ui.on_profile_tab({
+        let (weak, library) = (ui.as_weak(), library.clone());
+        move |built_in| if let Some(ui) = weak.upgrade() {
+            let mut store = library.borrow_mut();
+            store.show_builtins = built_in;
+            store.show_tab(&ui);
+            ui.set_message("".into());
+            store.save(&ui);
+        }
+    });
+    ui.on_pick_config({
+        let (weak, library) = (ui.as_weak(), library.clone());
+        move |i| if let Some(ui) = weak.upgrade() {
+            let mut store = library.borrow_mut();
+            if let Some(&index) = store.groups.get(ui.get_profile_index() as usize)
+                .and_then(|group| group.get(i as usize))
+            {
+                store.select(&ui, index);
+            }
+        }
+    });
+    ui.on_update_profile({
+        let (weak, library, import) = (ui.as_weak(), library.clone(), import.clone());
+        move || if let Some(ui) = weak.upgrade() {
+            let store = library.borrow();
+            if let Some((url, _)) = store.entries.get(store.selected).filter(|(url, _)| !url.is_empty()) {
+                import(&ui, url.clone());
+            }
+        }
+    });
+    ui.on_add_profile({
+        let (weak, import) = (ui.as_weak(), import.clone());
+        move |_, content| if let Some(ui) = weak.upgrade() {
+            import(&ui, content.into());
+        }
+    });
+    ui.on_delete_profile({
+        let (weak, library) = (ui.as_weak(), library.clone());
+        move || if let Some(ui) = weak.upgrade() {
+            library.borrow_mut().remove(&ui);
+        }
+    });
+    ui.on_generate_secret({
+        let weak = ui.as_weak();
+        move || if let Some(ui) = weak.upgrade() {
+            ui.set_inbound_secret(settings::new_proxy_secret().into());
+            ui.invoke_settings_changed();
+        }
+    });
+    ui.on_settings_changed({
+        let (weak, app, data, library, lists, proton) = (ui.as_weak(), app.clone(), data.clone(), library.clone(), lists.clone(), proton.clone());
+        move || if let Some(ui) = weak.upgrade() {
+            settings::show_chain(&ui, &settings::load(&data));
+            let theme = if ui.get_dark() { "dark" } else { "light" };
+            let _ = android(&app, "set-theme", theme);
+            if settings::save(&data, &ui).is_err() {
+                ui.set_message("Could not save built-in settings.".into());
+            }
+            let store = library.borrow();
+            if store.show_builtins { store.show_builtin(&ui); }
+            lists.show(&ui);
+            proton.show(&ui);
+        }
+    });
+    ui.on_android_back_key({
+        let app = app.clone();
+        move || { let _ = android(&app, "queue-back", ""); }
+    });
+    ui.on_android_vpn_notification_toggled({
+        let app = app.clone();
+        move |enabled| {
+            let _ = android(&app, "set-vpn-notification", if enabled { "on" } else { "off" });
+        }
+    });
+    ui.on_trick_ok(|value, kind| settings::valid_range(&value, &kind));
+    ui.on_spoof_domain_ok(|domain| jiyu_net::spoof::is_domain(&domain));
+    ui.on_ipv4_ok(|ip| ip.trim().is_empty() || ip.trim().parse::<std::net::Ipv4Addr>().is_ok());
+    ui.on_ttl_ok(|ttl| ttl.trim().is_empty() || ttl.trim().parse::<u8>().is_ok_and(|t| (1..=64).contains(&t)));
+    ui.on_spoof_test({
+        let weak = ui.as_weak();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            ui.set_spoof_testing(true);
+            let (weak, settings) = (weak.clone(), settings::snapshot(&ui));
+            std::thread::spawn(move || {
+                let test = async { jiyu_net::spoof::test(&settings, &crate::builtin::argo_reach(&settings)?).await };
+                let result = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string()).and_then(|r| r.block_on(test));
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    ui.set_spoof_testing(false);
+                    ui.set_spoof_failed(result.is_err());
+                    ui.set_spoof_result(match result {
+                        Ok((ttl, says)) => {
+                            ui.set_spoof_ttl(ttl.to_string().into());
+                            ui.invoke_settings_changed();
+                            says
+                        }
+                        Err(e) => e,
+                    }.into());
+                });
+            });
+        }
+    });
+    ui.on_tricks_preset({
+        let weak = ui.as_weak();
+        move |index| if let Some(ui) = weak.upgrade() {
+            settings::preset(&ui, index);
+            ui.invoke_settings_changed();
+        }
+    });
+    ui.on_psiphon_cdn_toggled({
+        let weak = ui.as_weak();
+        move |index, on| if let Some(ui) = weak.upgrade() {
+            let mut rows: Vec<_> = ui.get_psiphon_cdns().iter().collect();
+            if let Some(row) = rows.get_mut(index as usize) {
+                row.on = on;
+                ui.set_psiphon_cdns(ModelRc::new(VecModel::from(rows)));
+                ui.invoke_settings_changed();
+            }
+        }
+    });
+    ui.on_open_url({
+        let app = app.clone();
+        move |url| { let _ = android(&app, "open-url", &url); }
+    });
+    bind_mhr(&ui, &app, &data);
+    resolvers::bind(&ui, &data);
+    tunnels::bind(&ui, &data);
+    ui.on_dnstt_pick_file({
+        let app = app.clone();
+        move || { let _ = android(&app, "import", ""); }
+    });
+    ui.on_dnstt_export({
+        let (weak, app, data) = (ui.as_weak(), app.clone(), data.clone());
+        move || if android(&app, "export", &format!("{}\n{}", resolvers::EXPORT, resolvers::exported(&data))).is_err() && let Some(ui) = weak.upgrade() {
+            ui.set_dnstt_note("Could not open Android's file picker.".into());
+        }
+    });
+    ui.on_save_android_dns({
+        let (weak, data) = (ui.as_weak(), data.clone());
+        move || if let Some(ui) = weak.upgrade() {
+            let values = settings::snapshot(&ui);
+            match crate::routing::dns_addresses(&values).and_then(|_| {
+                settings::save(&data, &ui).map_err(|_| "Could not save DNS settings.".into())
+            }) {
+                Ok(()) => {
+                    ui.set_android_dns_error("".into());
+                    ui.set_section(-1);
+                },
+                Err(error) => ui.set_android_dns_error(error.into()),
+            }
+        }
+    });
+    // what a connect runs, for the connect and the URL tests alike: the profile picked, or a config in its place
+    let request: Request = {
+        let (library, data) = (library.clone(), data.clone());
+        Rc::new(move |ui, content| {
+            let store = library.borrow();
+            if !store.show_builtins && store.entries.is_empty() {
+                return Err("Add or select a profile to connect.".into());
+            }
+            let mut request = settings::snapshot(ui);
+            request["route-rule"] = rules.snapshot();
+            request["argo"]["preferred"] = serde_json::json!(lists.preferred());
+            let field = match request["chain-status"].as_str() {
+                Some("extra_security") => "extra-security",
+                Some("unblocker") => "unblocker",
+                _ => "",
+            };
+            let selected = store.entries.get(store.selected).map(|(_, item)| profiles::single(item));
+            if store.show_builtins {
+                let key = builtin::PROFILES[store.current_builtin()].0;
+                if key == "dnstt" {
+                    // a config as those under Mine are
+                    if request[field]["mode"] == "profile" { return Err("The Config hop does not go with DNSTT: pick another hop.".into()); }
+                    request["selected-config"] = tunnels::picked(&data)?.1.into();
+                } else {
+                    request["builtin-profile"] = if key == "warp" { request["warp-mode"].clone() } else { key.into() };
+                }
+            } else {
+                let content = content.or_else(|| selected.clone()).unwrap_or_default();
+                jiyu_net::chain::supported(&content, &request)?;
+                request["selected-config"] = content.into();
+            }
+            if request[field]["mode"] == "profile" {
+                let content = selected.filter(|_| store.show_builtins).ok_or("Select a config under Mine, then connect with a built-in profile.")?;
+                request[field]["profile"] = serde_json::json!({"config": content});
+            }
+            if request[field]["mode"] == "warp" { request[field]["mode"] = request["warp-mode"].clone(); }
+            Ok(request)
+        })
+    };
+    let results = bind_pings(&ui, &data, &library, &request, &proton);
+    ui.on_toggle_connection({
+        let (weak, app) = (ui.as_weak(), app.clone());
+        move || if let Some(ui) = weak.upgrade() {
+            ui.set_message("".into());
+            if ui.get_state() == "off" && (ui.get_argo_busy() || ui.get_psiphon_busy() || ui.get_proton_testing()) {
+                ui.set_message("Wait for the server list or stop the server test before connecting.".into());
+                return;
+            }
+            let result = if ui.get_state() != "off" {
+                android(&app, "stop", "")
+            } else {
+                let request = match request(&ui, None) {
+                    Ok(request) => request,
+                    Err(e) => return ui.set_message(e.into()),
+                };
+                // a test's tunnel may be of the same account, or key, as the connection's
+                ui.invoke_ping_stop();
+                let connect = {
+                    let app = app.clone();
+                    move |settings: Value| android(&app, "start", &serde_json::json!({ "settings": settings }).to_string())
+                };
+                if uses_proton(&request) {
+                    return proton.prepare(&ui, request, Rc::new(move |ui, settings| {
+                        if connect(settings).is_err() { ui.set_message("Could not start Proton VPN.".into()); }
+                    }));
+                }
+                connect(request)
+            };
+            if result.is_err() { ui.set_message("VPN service unavailable.".into()); }
+        }
+    });
+    let timer = slint::Timer::default();
+    let weak = ui.as_weak();
+    let (mut last_sample, mut last_work) = (None, String::new());
+    timer.start(slint::TimerMode::Repeated, Duration::from_millis(300), move || {
+        let Some(ui) = weak.upgrade() else { return };
+        while let Ok((run, result)) = results.try_recv() {
+            match result {
+                Some((key, outcome)) => pings::took(&ui, run, &key, outcome),
+                None => pings::over(&ui, run),
+            }
+        }
+        if let Ok(result) = rx.try_recv() {
+            ui.set_profile_busy(false);
+            match result {
+                Ok((url, list)) => {
+                    import_message(&ui, "");
+                    ui.set_adding(false);
+                    library.borrow_mut().update(&ui, url, list);
+                }
+                Err(e) => import_message(&ui, &e),
+            }
+        }
+        if android(&app, "take-back", "").is_ok_and(|value| value == "yes") && !ui.invoke_navigate_back() {
+            let _ = android(&app, "move-to-background", "");
+        }
+        if let Ok(file) = android(&app, "take-import", "") && !file.is_empty() {
+            ui.set_dnstt_file(file.into());
+        }
+        if let Ok(value) = android(&app, "get-vpn-notification", "") {
+            let enabled = value == "on";
+            if ui.get_android_vpn_notification() != enabled {
+                ui.set_android_vpn_notification(enabled);
+            }
+        }
+        if let Ok(reply) = android(&app, "poll", "") {
+            if let Some((status, error)) = reply.split_once('\n') {
+                let (state, text) = match status {
+                    "Connected" => ("on", "Connected"),
+                    "Connecting" => ("connecting", "Connecting…"),
+                    "Stopping" => ("stopping", "Disconnecting…"),
+                    _ => ("off", "Disconnected"),
+                };
+                ui.set_state(state.into());
+                ui.set_status_text(text.into());
+                if !error.is_empty() {
+                    ui.set_message(error.into());
+                }
+            }
+        }
+        // what is to go on with the screen off
+        let work = working(&ui);
+        if work != last_work {
+            let _ = android(&app, "work", &work);
+            last_work = work;
+        }
+        if ui.get_state() == "on" {
+            let sample = traffic::latest();
+            if last_sample != Some(sample) {
+                ui.set_up(speed(sample.up).into());
+                ui.set_down(speed(sample.down).into());
+                ui.set_up_total(size(sample.up_total).into());
+                ui.set_down_total(size(sample.down_total).into());
+                last_sample = Some(sample);
+            }
+        } else {
+            last_sample = None;
+        }
+        if android(&app, "take-notification-connect", "").is_ok_and(|value| value == "yes")
+            && ui.get_state() == "off"
+        {
+            ui.set_page(0);
+            ui.set_section(-1);
+            ui.set_menu_open(false);
+            ui.invoke_toggle_connection();
+        }
+    });
+    let _ = ui.run();
+}
+
+/// The scan or test that runs, in words; none: empty.
+fn working(ui: &AppWindow) -> String {
+    let test = |what: &str, progress: slint::SharedString| format!("Testing {what} {progress}").trim_end().to_string();
+    if ui.get_dnstt_scanning() {
+        ui.get_dnstt_note().into()
+    } else if ui.get_argo_testing() {
+        test("Argo's servers", ui.get_argo_progress())
+    } else if ui.get_psiphon_testing() {
+        test("Psiphon's servers", ui.get_psiphon_progress())
+    } else if ui.get_proton_testing() {
+        test("Proton's servers", "".into())
+    } else if ui.get_ping_running() {
+        test("the configs", ui.get_ping_progress())
+    } else {
+        String::new()
+    }
+}
+
+type Request = Rc<dyn Fn(&AppWindow, Option<String>) -> Result<Value, String>>;
+
+fn uses_proton(request: &Value) -> bool {
+    let hop = match request["chain-status"].as_str() {
+        Some("extra_security") => &request["extra-security"]["mode"],
+        Some("unblocker") => &request["unblocker"]["mode"],
+        _ => &Value::Null,
+    };
+    request["builtin-profile"] == "proton" || hop == "proton"
+}
+
+type Tested = (u64, Option<(String, pings::Outcome)>);
+
+/// The URL tests, of the profile picked (the connection itself while there is one) and of the configs of the
+/// list: their results, None at the end of a run.
+fn bind_pings(ui: &AppWindow, data: &std::path::Path, library: &Rc<RefCell<Library>>, request: &Request, proton: &proton::Proton) -> mpsc::Receiver<Tested> {
+    const AT_ONCE: usize = 6;
+    let (tell, results) = mpsc::channel::<Tested>();
+    let stop: Rc<RefCell<Option<tokio::sync::oneshot::Sender<()>>>> = Rc::default();
+    // each of `targets`, a key and its config, with these settings
+    let run = {
+        let (stop, data) = (stop.clone(), data.to_owned());
+        Rc::new(move |ui: &AppWindow, settings: Value, targets: Vec<(String, String)>| {
+            let live = ui.get_state() == "on";
+            let keys: Vec<_> = targets.iter().map(|t| t.0.clone()).collect();
+            let run = pings::begin(ui, &keys);
+            let jobs = targets.into_iter().map(|(key, content)| {
+                let (settings, data) = (settings.clone(), data.clone());
+                (key, async move {
+                    let delay = if live {
+                        crate::engine::test_live(settings).await
+                    } else {
+                        let psiphon = crate::psiphon::factory(&settings, &data);
+                        jiyu_net::url_test::delay(&settings, &content, &data, Some(psiphon)).await
+                    };
+                    delay.map(|d| (d.as_millis() as u64).max(1))
+                })
+            }).collect();
+            let (sender, stopped) = tokio::sync::oneshot::channel();
+            // the run before ends with its sender
+            *stop.borrow_mut() = Some(sender);
+            let tell = tell.clone();
+            std::thread::spawn(move || {
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+                runtime.block_on(async {
+                    let all = pings::all(jobs, AT_ONCE, |key, outcome| { let _ = tell.send((run, Some((key, outcome)))); });
+                    tokio::select! { _ = stopped => {}, _ = all => {} }
+                });
+                let _ = tell.send((run, None));
+                runtime.shutdown_timeout(Duration::from_secs(3));
+            });
+        })
+    };
+    let start = {
+        let (weak, library, request, proton) = (ui.as_weak(), library.clone(), request.clone(), proton.clone());
+        Rc::new(move |places: Option<Vec<usize>>| {
+            let Some(ui) = weak.upgrade() else { return };
+            let targets: Vec<_> = {
+                let store = library.borrow();
+                match &places {
+                    None => vec![(store.ping_key(), store.entries.get(store.selected).map(|(_, item)| profiles::single(item)).unwrap_or_default())],
+                    Some(places) => {
+                        let group = store.groups.get(ui.get_profile_index() as usize).cloned().unwrap_or_default();
+                        let mut keys = std::collections::HashSet::new();
+                        places.iter().filter_map(|&i| store.entries.get(*group.get(i)?)).map(|(_, item)| (item.to_string(), profiles::single(item)))
+                            .filter(|(key, _)| keys.insert(key.clone())).collect()
+                    }
+                }
+            };
+            let Some(first) = targets.first() else { return };
+            // the settings are the same for all: each puts its own config in, where one is tested
+            let settings = match request(&ui, Some(first.1.clone())) {
+                Ok(settings) => settings,
+                Err(e) => return ui.set_message(e.into()),
+            };
+            if uses_proton(&settings) && ui.get_state() == "off" {
+                let run = run.clone();
+                proton.prepare(&ui, settings, Rc::new(move |ui, settings| run(ui, settings, targets.clone())));
+            } else {
+                run(&ui, settings, targets);
+            }
+        })
+    };
+    ui.on_ping_selected({ let start = start.clone(); move || start(None) });
+    ui.on_ping_config({ let start = start.clone(); move |i| start(Some(vec![i.max(0) as usize])) });
+    ui.on_ping_all({
+        let weak = ui.as_weak();
+        move || if let Some(ui) = weak.upgrade() { start(Some((0..ui.get_configs().row_count()).collect())) }
+    });
+    ui.on_ping_stop({
+        let weak = ui.as_weak();
+        move || {
+            stop.borrow_mut().take();
+            if let Some(ui) = weak.upgrade() { pings::stop(&ui); }
+        }
+    });
+    results
+}
+
+fn bind_mhr(ui: &AppWindow, app: &AndroidApp, data: &std::path::Path) {
+    ui.on_mhr_ca_open({
+        let (weak, data) = (ui.as_weak(), data.to_owned());
+        move || if let Some(ui) = weak.upgrade() {
+            match mhr::authority(&data) {
+                Ok(_) => {
+                    ui.set_mhr_ca(1);
+                    ui.set_mhr_ca_note("".into());
+                }
+                Err(error) => ui.set_mhr_ca_note(error.into()),
+            }
+        }
+    });
+    ui.on_mhr_ca_save({
+        let (weak, app, data) = (ui.as_weak(), app.clone(), data.to_owned());
+        move || if let Some(ui) = weak.upgrade() {
+            match mhr::authority(&data) {
+                Ok(ca) => {
+                    let pem = String::from_utf8_lossy(&ca.pem()).into_owned();
+                    if android(&app, "export", &format!("Jiyu-MHR-CA.crt\n{pem}")).is_err() {
+                        ui.set_mhr_ca_note("Could not open Android's file picker.".into());
+                    }
+                }
+                Err(error) => ui.set_mhr_ca_note(error.into()),
+            }
+        }
+    });
+    ui.on_mhr_ca_install({
+        let app = app.clone();
+        move || { let _ = android(&app, "security-settings", ""); }
+    });
+    ui.on_mhr_new_key({
+        let (weak, app) = (ui.as_weak(), app.clone());
+        move || if let Some(ui) = weak.upgrade() {
+            if let Ok(key) = android(&app, "new-key", "") {
+                ui.set_mhr_key(key.into());
+                ui.set_mhr_note("Save and redeploy the scripts with the new key.".into());
+                ui.invoke_settings_changed();
+            }
+        }
+    });
+    ui.on_mhr_save_script({
+        let (weak, app) = (ui.as_weak(), app.clone());
+        move |name| if let Some(ui) = weak.upgrade() {
+            let key = ui.get_mhr_key();
+            if key.trim().is_empty() {
+                ui.set_mhr_note("Make a key first or enter your existing key.".into());
+                return;
+            }
+            let quote = |text: &str| serde_json::to_string(text).unwrap();
+            let key = quote(key.trim());
+            let script = match name.as_str() {
+                "Code.gs" => include_str!("../../assets/mhr/Code.gs")
+                    .replacen("\"__AUTH_KEY__\"", &key, 1)
+                    .replacen("\"__WORKER_URL__\"", &quote(ui.get_mhr_worker().trim()), 1),
+                "worker.js" => include_str!("../../assets/mhr/worker.js")
+                    .replacen("\"__AUTH_KEY__\"", &key, 1),
+                _ => return,
+            };
+            if android(&app, "export", &format!("{name}\n{script}")).is_err() {
+                ui.set_mhr_note("Could not open Android's file picker.".into());
+            }
+        }
+    });
+}

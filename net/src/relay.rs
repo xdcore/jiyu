@@ -3,12 +3,13 @@
 use crate::pool::Buffer;
 use crate::tun::UdpFlow;
 use crate::v2ray::{Outbound, Stream};
-use crate::vmess::{Receiver, SEND, Sender};
-use crate::{trojan, vless, vmess};
+use crate::vmess::{Body, Receiver, SEND, Sender};
+use crate::{http_proxy, socks, trojan, vless, vmess};
 use std::future::Future;
 use std::io::{self, IoSlice};
 use std::net::SocketAddr;
-use std::sync::Mutex;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 
@@ -27,12 +28,32 @@ pub enum Target {
     Name(String, u16),
 }
 
+/// A stream to the server, a TCP connection's bytes or a UDP flow's datagrams each after its length, and what goes on it
+/// before the first of them.
+pub type Opening = (Stream, Buffer);
+pub type Opens<'a> = Pin<Box<dyn Future<Output = io::Result<Opening>> + Send + 'a>>;
+
+/// A protocol that makes such streams itself.
+pub trait Protocol: Send + Sync {
+    fn name(&self) -> &'static str;
+    /// The longest datagram it carries; 0: TCP only.
+    fn datagram(&self) -> usize;
+    /// Whether the server can be told that no more is to come, the answer still open.
+    fn half_closes(&self) -> bool {
+        true
+    }
+    fn open<'a>(&'a self, outbound: &'a Outbound, target: &'a Target, udp: bool) -> Opens<'a>;
+}
+
 /// A proxy's protocol, with the user it is for.
 #[derive(Clone)]
 pub enum Client {
+    Other(Arc<dyn Protocol>),
     Vmess(vmess::Client),
     Trojan(trojan::Client),
     Vless(vless::Client),
+    Socks(socks::Client),
+    Http(http_proxy::Client),
 }
 
 impl Client {
@@ -41,6 +62,19 @@ impl Client {
             Client::Vmess(_) => "VMess",
             Client::Trojan(_) => "Trojan",
             Client::Vless(_) => "VLESS",
+            Client::Socks(_) => "SOCKS",
+            Client::Http(_) => "HTTP",
+            Client::Other(p) => p.name(),
+        }
+    }
+
+    /// Whether it carries no UDP at all.
+    pub fn tcp_only(&self) -> bool {
+        match self {
+            Client::Socks(c) => c.tcp_only(),
+            Client::Http(_) => true,
+            Client::Other(p) => p.datagram() == 0,
+            _ => false,
         }
     }
 
@@ -50,6 +84,9 @@ impl Client {
             Client::Vmess(_) => usize::MAX,
             Client::Trojan(_) => trojan::DATAGRAM,
             Client::Vless(c) => c.datagram(),
+            Client::Socks(_) => socks::DATAGRAM,
+            Client::Http(_) => 0,
+            Client::Other(p) => p.datagram(),
         }
     }
 
@@ -59,6 +96,14 @@ impl Client {
             Client::Vmess(c) => c.connect(outbound.open().await?, target, udp),
             Client::Trojan(c) => c.connect(outbound.open().await?, target, udp),
             Client::Vless(c) => c.open(outbound, target, udp).await,
+            Client::Socks(c) => c.open(outbound, target, udp).await,
+            Client::Http(c) => c.open(outbound, target, udp).await,
+            Client::Other(p) => {
+                let (io, request) = p.open(outbound, target, udp).await?;
+                let body = || if udp { Body::sized() } else { Body::raw() };
+                let (read, write) = tokio::io::split(io);
+                Ok((Sender::new(write, body(), request), Receiver::new(read, body())))
+            }
         }
     }
 }
@@ -79,7 +124,8 @@ pub async fn relay<L>(client: &Client, outbound: &Outbound, target: &Target, loc
 where
     L: AsyncRead + AsyncWrite + Unpin,
 {
-    let half_closed = if outbound.transport.half_closes() { HALF_CLOSED } else { NOT_HALF_CLOSED };
+    let half_closes = outbound.transport.half_closes() && !matches!(client, Client::Other(p) if !p.half_closes());
+    let half_closed = if half_closes { HALF_CLOSED } else { NOT_HALF_CLOSED };
     let (mut send, mut receive) = client.open(outbound, target, false).await?;
     let (mut local_read, mut local_write) = tokio::io::split(local);
     let last = Mutex::new(Instant::now());
@@ -168,24 +214,27 @@ pub async fn relay_udp(client: &Client, outbound: &Outbound, mut flow: UdpFlow, 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::v2ray::{Early, Tls, Transport};
     use crate::xhttp;
     use serde_json::{Value, json};
-    use std::sync::Arc;
     use tokio::io::{AsyncReadExt, DuplexStream};
     use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
     const FIVE: Duration = Duration::from_secs(5);
 
-    fn free() -> u16 {
+    pub(crate) fn free() -> u16 {
         std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
     }
 
     /// What the server's connections reach: all that comes goes back, over TCP and UDP.
-    async fn echo() -> (SocketAddr, SocketAddr) {
-        let (tcp, udp) = (TcpListener::bind("127.0.0.1:0").await.unwrap(), UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    pub(crate) async fn echo() -> (SocketAddr, SocketAddr) {
+        echo_on("127.0.0.1:0").await
+    }
+
+    pub(crate) async fn echo_on(at: &str) -> (SocketAddr, SocketAddr) {
+        let (tcp, udp) = (TcpListener::bind(at).await.unwrap(), UdpSocket::bind(at).await.unwrap());
         let at = (tcp.local_addr().unwrap(), udp.local_addr().unwrap());
         tokio::spawn(async move {
             while let Ok((mut s, _)) = tcp.accept().await {
@@ -205,9 +254,9 @@ mod tests {
     }
 
     /// A server's process, its files in a folder of its own.
-    struct Server(std::process::Child, std::path::PathBuf);
+    pub(crate) struct Server(std::process::Child, std::path::PathBuf);
     impl Server {
-        async fn start(program: &str, args: &[&str], config: Value, port: u16) -> Server {
+        pub(crate) async fn start(program: &str, args: &[&str], config: Value, port: u16) -> Server {
             let dir = std::env::temp_dir().join(format!("jiyu-relay-{port}"));
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("c.json"), config.to_string()).unwrap();
@@ -235,7 +284,7 @@ mod tests {
     }
 
     /// A certificate for "front.test" and its key, PEM.
-    fn identity() -> (String, String) {
+    pub(crate) fn identity() -> (String, String) {
         let group = btls::ec::EcGroup::from_curve_name(btls::nid::Nid::X9_62_PRIME256V1).unwrap();
         let identity = crate::tls::Identity::self_signed(&btls::ec::EcKey::generate(&group).unwrap().private_key_to_der().unwrap()).unwrap();
         let text = |pem: Vec<u8>| String::from_utf8(pem).unwrap();
@@ -287,12 +336,12 @@ mod tests {
         }
     }
 
-    /// VMess against sing-box's own server (the core's `srun`), every security and transport:
-    /// `cargo test -p jiyu-net against_sing_box -- --ignored` with the core built in target/core (or $JIYU_CORE).
+    /// VMess against sing-box's own server (service/tests/servers.sh), every security and transport:
+    /// `cargo test -p jiyu-net against_sing_box -- --ignored` with it in target/servers.
     #[tokio::test]
     #[ignore]
     async fn against_sing_box() {
-        let core = std::env::var("JIYU_CORE").unwrap_or(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/core/JiyuCli").into());
+        let core = crate::against::servers() + "/JiyuCli";
         let (cert, key) = identity();
         let uuid = "b831381d-6324-4d53-ad4f-8cda48b30811";
         let tls = |alpn: &str| json!({"enabled": true, "server_name": "front.test", "alpn": [alpn], "certificate": cert, "key": key});
@@ -333,11 +382,11 @@ mod tests {
     }
 
     /// Trojan against Xray's own server, every transport here, and ECH; and VMess in TLS: `cargo test -p jiyu-net against_xray --
-    /// --ignored` with Xray in target/xray (or $XRAY; service/tests/xray.sh builds it).
+    /// --ignored` with Xray in target/servers.
     #[tokio::test]
     #[ignore]
     async fn against_xray() {
-        let xray = std::env::var("XRAY").unwrap_or(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/xray").into());
+        let xray = crate::against::servers() + "/xray";
         let made = std::process::Command::new(&xray).args(["tls", "ech", "--serverName", "cover.test"]).output().expect("xray tls ech");
         let made = String::from_utf8([made.stdout, made.stderr].concat()).unwrap();
         let mut lines = made.lines().map(str::trim).filter(|l| l.len() > 40);
@@ -444,7 +493,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore]
     async fn vless_against_xray() {
-        let xray = std::env::var("XRAY").unwrap_or(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/xray").into());
+        let xray = crate::against::servers() + "/xray";
         // what one of its commands prints after ": " or between quotes, in order
         let made = |args: &[&str]| -> Vec<String> {
             let out = std::process::Command::new(&xray).args(args).output().expect("xray");

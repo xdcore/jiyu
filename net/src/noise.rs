@@ -15,18 +15,18 @@ impl Range {
         Range { from, to }
     }
 
-    fn parse(text: &str) -> Option<Range> {
+    pub fn parse(text: &str) -> Option<Range> {
         let text = text.trim();
         let (a, b) = text.split_once('-').unwrap_or((text, text));
         let (from, to) = (a.trim().parse().ok()?, b.trim().parse().ok()?);
         (from <= to).then_some(Range { from, to })
     }
 
-    fn rand(self) -> u32 {
+    pub fn rand(self) -> u32 {
         if self.to <= self.from {
             return self.from;
         }
-        self.from + random_u32() % (self.to - self.from + 1)
+        self.from + (u64::from(random_u32()) % (u64::from(self.to - self.from) + 1)) as u32
     }
 }
 
@@ -36,7 +36,7 @@ fn random_u32() -> u32 {
     u32::from_le_bytes(b)
 }
 
-fn random_bytes(n: usize) -> Vec<u8> {
+pub(crate) fn random_bytes(n: usize) -> Vec<u8> {
     let mut data = vec![0u8; n];
     let _ = getrandom::fill(&mut data);
     data
@@ -63,6 +63,17 @@ fn with_junk(packets: Vec<String>) -> Noise {
 const STUN_BINDING: &str = "<b 0x000100002112a442><r 12>";
 const SIP_INVITE: &str = "<b 0x494e56495445207369703a6672616e6b407369702e6578616d706c652e6f7267205349502f322e300d0a5669613a205349502f322e302f55445020706331372e736f667470686f6e652e6578616d706c652e6e65743b6272616e63683d7a39684734624b446b366f536e54327839377a384279620d0a4d61782d466f7277617264733a2036390d0a546f3a204672616e6b203c7369703a6672616e6b407369702e6578616d706c652e6f72673e0d0a46726f6d3a204572696e203c7369703a6572696e40736f667470686f6e652e6578616d706c652e6e65743e3b7461673d35353531323230380d0a43616c6c2d49443a203238643533656365616438613430306240706331372e736f667470686f6e652e6578616d706c652e6e65740d0a435365713a2036363038333720494e564954450d0a436f6e746163743a203c7369703a6572696e40706331372e736f667470686f6e652e6578616d706c652e6e65743e0d0a436f6e74656e742d547970653a206170706c69636174696f6e2f7364700d0a436f6e74656e742d4c656e6774683a20300d0a0d0a>";
 const SIP_TRYING: &str = "<b 0x5349502f322e302031303020547279696e670d0a5669613a205349502f322e302f55445020706331372e736f667470686f6e652e6578616d706c652e6e65743b6272616e63683d7a39684734624b446b366f536e54327839377a384279620d0a546f3a204672616e6b203c7369703a6672616e6b407369702e6578616d706c652e6f72673e0d0a46726f6d3a204572696e203c7369703a6572696e40736f667470686f6e652e6578616d706c652e6e65743e3b7461673d35353531323230380d0a43616c6c2d49443a203238643533656365616438613430306240706331372e736f667470686f6e652e6578616d706c652e6e65740d0a435365713a2036363038333720494e564954450d0a436f6e74656e742d4c656e6774683a20300d0a0d0a>";
+
+pub const LEVELS: [&str; 16] = [
+    "off", "light", "balanced", "high", "sip", "stun", "stun-lite", "stun-classic",
+    "turn", "sip-options", "sip-register", "discord", "dht", "tftp", "ssdp", "custom",
+];
+
+pub fn from_settings(settings: &serde_json::Value) -> Result<Option<Noise>, String> {
+    let noise = &settings["wireguard-noise"];
+    let text = |key: &str| noise[key].as_str().unwrap_or_default();
+    level(text("level"), text("count"), text("size"), text("delay"))
+}
 
 /// The level's noise, None when it is off, an error for a level or custom value it cannot read.
 pub fn level(level: &str, count: &str, size: &str, delay: &str) -> Result<Option<Noise>, String> {

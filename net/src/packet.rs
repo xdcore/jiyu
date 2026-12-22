@@ -73,6 +73,17 @@ pub fn parse(packet: &[u8]) -> Option<Parsed<'_>> {
     Some(Parsed { flow: Flow { protocol, src, src_port, dst, dst_port }, payload, tcp_end, syn })
 }
 
+/// A packet's source and destination, a later fragment's too.
+pub fn ends(packet: &[u8]) -> Option<(IpAddr, IpAddr)> {
+    let v4 = |at: usize| packet.get(at..at + 4).and_then(|b| <[u8; 4]>::try_from(b).ok()).map(IpAddr::from);
+    let v6 = |at: usize| packet.get(at..at + 16).and_then(|b| <[u8; 16]>::try_from(b).ok()).map(IpAddr::from);
+    match packet.first()? >> 4 {
+        4 => Some((v4(12)?, v4(16)?)),
+        6 => Some((v6(8)?, v6(24)?)),
+        _ => None,
+    }
+}
+
 fn checksum(mut sum: u32, data: &[u8]) -> u32 {
     let mut chunks = data.chunks_exact(2);
     for c in &mut chunks {
@@ -121,6 +132,57 @@ pub fn port_unreachable(packet: &[u8]) -> Option<Vec<u8>> {
     ip[10..12].copy_from_slice(&sum.to_be_bytes());
     ip.extend(icmp);
     Some(ip)
+}
+
+/// What `forged` changes of the kernel's packet.
+#[derive(Clone, Copy, Debug)]
+pub struct Change {
+    pub ttl: u8,
+    /// added to its number
+    pub seq: u32,
+    /// taken off what it acknowledges; None: it acknowledges nothing, has no ACK flag and echoes no timestamp
+    pub ack: Option<u32>,
+    /// taken off its timestamp, in ms
+    pub stamp: u32,
+    pub push: bool,
+}
+
+/// `sample`, a packet of the kernel's own with no data (IPv4, TCP), with these changes and `data`: all else in it is as in
+/// the connection's other packets. The kernel writes the IP length and checksum itself (IP_HDRINCL). None: no such packet.
+pub fn forged(sample: &[u8], change: Change, data: &[u8]) -> Option<Vec<u8>> {
+    let at = usize::from(sample.first()? & 15) * 4;
+    let size = usize::from(sample.get(at + 12)? >> 4) * 4;
+    let mut packet = sample.get(..at + size).filter(|_| at >= 20 && size >= 20)?.to_vec();
+    packet[8] = change.ttl;
+    let (ip, tcp) = packet.split_at_mut(at);
+    let word = |tcp: &[u8], at: usize| u32::from_be_bytes([tcp[at], tcp[at + 1], tcp[at + 2], tcp[at + 3]]);
+    let seq = word(tcp, 4).wrapping_add(change.seq);
+    tcp[4..8].copy_from_slice(&seq.to_be_bytes());
+    let ack = change.ack.map_or(0, |older| word(tcp, 8).wrapping_sub(older));
+    tcp[8..12].copy_from_slice(&ack.to_be_bytes());
+    tcp[13] = if change.ack.is_some() { 0x10 } else { 0 } | if change.push { 8 } else { 0 };
+    let mut option = 20;
+    while option < size {
+        match tcp[option] {
+            0 => break,
+            1 => option += 1,
+            8 if option + 10 <= size => {
+                let stamp = word(tcp, option + 2).wrapping_sub(change.stamp);
+                tcp[option + 2..option + 6].copy_from_slice(&stamp.to_be_bytes());
+                if change.ack.is_none() {
+                    tcp[option + 6..option + 10].fill(0);
+                }
+                break;
+            }
+            _ => option += usize::from(*tcp.get(option + 1)?).max(2),
+        }
+    }
+    tcp[16..18].fill(0);
+    let pseudo = checksum(u32::from(TCP) + (size + data.len()) as u32, &ip[12..20]);
+    let sum = fold(checksum(checksum(pseudo, tcp), data));
+    tcp[16..18].copy_from_slice(&sum.to_be_bytes());
+    packet.extend_from_slice(data);
+    Some(packet)
 }
 
 /// A UDP packet from src to dst with data, both of one family.
@@ -172,6 +234,38 @@ pub fn udp(src: IpAddr, src_port: u16, dst: IpAddr, dst_port: u16, data: &[u8]) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_forged_packet_is_the_kernels_but_for_the_change() {
+        // a kernel's own: TOS 0x10, ID 0xea01, DF; its number 1000, it acknowledges 5000, stamps 7000 and echoes 9000
+        let mut sample = vec![0x45, 0x10, 0, 52, 0xea, 1, 0x40, 0, 1, TCP, 0, 0, 10, 0, 0, 2, 10, 0, 0, 1];
+        for word in [0x9c40_01bbu32, 1000, 5000, 0x8010_003f, 0, 0x0101_080a, 7000, 9000] {
+            sample.extend(word.to_be_bytes());
+        }
+        let same = Change { ttl: 64, seq: 1, ack: Some(0), stamp: 0, push: true };
+        let of = |change, data: &[u8]| {
+            let made = forged(&sample, change, data).unwrap();
+            // the checksum is right, and the change is all there is
+            let pseudo = checksum(u32::from(TCP) + (made.len() - 20) as u32, &made[12..20]);
+            assert_eq!(fold(checksum(pseudo, &made[20..])), 0);
+            let changed: Vec<usize> = (0..sample.len()).filter(|&i| made[i] != sample[i] && !(36..38).contains(&i)).collect();
+            assert_eq!(&made[sample.len()..], data);
+            (changed, made)
+        };
+        assert_eq!(of(same, b"odd").0, [8, 27, 33], "the TTL, the number, PSH");
+        assert_eq!(of(Change { stamp: 1200, push: false, ..same }, b"").0, [8, 27, 46, 47]);
+        let (_, old) = of(Change { ack: Some(66_000), ..same }, b"even");
+        assert_eq!(old[28..32], 5000u32.wrapping_sub(66_000).to_be_bytes());
+        let (_, none) = of(Change { ack: None, ..same }, b"even");
+        assert_eq!((&none[28..32], none[33], &none[44..52]), (&[0; 4][..], 8, &[0, 0, 0x1b, 0x58, 0, 0, 0, 0][..]), "no ACK, no echo, but its own time");
+        // no timestamps: nothing of them is made up
+        let mut plain = sample[..40].to_vec();
+        plain[32] = 5 << 4;
+        assert_eq!(forged(&plain, Change { stamp: 5, ..same }, b"x").unwrap().len(), 41);
+        for size in 0..sample.len() {
+            assert!(forged(&sample[..size], same, b"").is_none(), "{size}");
+        }
+    }
 
     #[test]
     fn udp_round_trip() {

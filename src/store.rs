@@ -27,11 +27,13 @@ pub struct Settings {
     pub inbound: Inbound,
     /// The fragment page: the current app's TLS tricks, without its padding and mixed SNI case.
     pub tls_tricks: TlsTricks,
+    pub spoof: Spoof,
     /// The uTLS fingerprint every TLS handshake imitates (crate::utls); "" Auto, the core's pick.
     pub tls_fingerprint: String,
     /// The core's region: ir, or other for elsewhere; Argo's public servers are the region's.
     pub region: String,
     pub argo: Argo,
+    pub dnstt: Dnstt,
     /// The one WARP and the one Psiphon: their built-in profiles' and the fetch routes'.
     pub warp: Warp,
     pub psiphon: Psiphon,
@@ -81,20 +83,7 @@ impl Default for Chain {
     }
 }
 
-pub const CHAIN_STATUSES: [(&str, &str); 3] = [("off", "Off"), ("extra_security", "Extra security"), ("unblocker", "Unblocker")];
-
-/// The modes a hop offers, as the current app's ChainMode.extraSecurityModes and unblockerModes:
-/// the TLS tricks' fragment only gets past filtering, it hides nothing.
-pub fn chain_modes(status: &str) -> &'static [(&'static str, &'static str)] {
-    const EXTRA: [(&str, &str); 5] = [("warp", "WARP"), ("psiphon", "Psiphon"), ("proton", "Proton"), ("argo", "Argo"), ("profile", "Config")];
-    const UNBLOCKER: [(&str, &str); 6] =
-        [("psiphon", "Psiphon"), ("warp", "WARP"), ("proton", "Proton"), ("argo", "Argo"), ("fragment", "Fragment"), ("profile", "Config")];
-    match status {
-        "extra_security" => &EXTRA,
-        "unblocker" => &UNBLOCKER,
-        _ => &[],
-    }
-}
+pub use jiyu_net::chain::{CHAIN_STATUSES, chain_modes};
 
 /// The Proton profile's settings, as the current app's Settings > Proton keeps them (ProtonPrefs: those
 /// backed up); the core reads them in config/proton.go ProtonOptions.
@@ -242,6 +231,17 @@ pub fn split_list(s: &str) -> Vec<String> {
     s.split([',', '\n']).map(str::trim).filter(|x| !x.is_empty()).map(String::from).collect()
 }
 
+/// DNSTT's resolver scan, as its page has it; an empty one is the default there. The bank is a file of its own.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct Dnstt {
+    /// 0 Iran's addresses at random, 1 a file's, 2 those typed
+    pub mode: i32,
+    pub count: String,
+    pub most: String,
+    pub domain: String,
+}
+
 /// The Argo profile's settings (hiddify-core config/argo.go ArgoOptions): ArgoVPN's network, its
 /// protocol, and how its server list is reached while no VPN runs.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -255,6 +255,11 @@ pub struct Argo {
     pub bridge: String,
     /// the user's own domain, for falcon
     pub domain: String,
+    /// where every server is reached, behind Cloudflare; "" its own address
+    #[serde(alias = "falcon_ip")]
+    pub ip: String,
+    /// through the Spoof page's fake packet, at its address
+    pub spoof: bool,
     /// the public server picked; "" Auto, the first that answers
     pub server: String,
     /// a fetch route (crate::profile::ROUTES): "" direct
@@ -268,6 +273,8 @@ impl Default for Argo {
             protocol: "A".into(),
             bridge: String::new(),
             domain: String::new(),
+            ip: String::new(),
+            spoof: false,
             server: String::new(),
             fetch_route: String::new(),
         }
@@ -311,8 +318,30 @@ impl Default for TlsTricks {
     }
 }
 
+/// The Spoof page (jiyu_net::spoof): what a filter is shown before the connections of a profile that asks for it.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct Spoof {
+    pub on: bool,
+    /// one of jiyu_net::spoof::MODES
+    pub mode: String,
+    /// a name the network lets through
+    pub domain: String,
+    /// an address of Cloudflare's; "" the server's own
+    pub ip: String,
+    /// the ttl mode's; "" the hops less `less`, 1 or 2
+    pub ttl: String,
+    pub less: u8,
+}
+
+impl Default for Spoof {
+    fn default() -> Self {
+        Self { on: false, mode: "seq".into(), domain: String::new(), ip: String::new(), ttl: String::new(), less: 2 }
+    }
+}
+
 /// How apps reach the tunnel: the mode, the TUN and the local ports (hiddify-core config
-/// hiddify_option.go InboundOptions, MuxOptions); the current app's Settings > Inbound.
+/// hiddify_option.go InboundOptions); the current app's Settings > Inbound.
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct Inbound {
@@ -321,9 +350,7 @@ pub struct Inbound {
     pub strict_route: bool,
     pub terminate_tcp: bool,
     pub kill_switch: bool,
-    /// The TUN's stack: sing15, mixed, system or gvisor.
-    pub tun_stack: String,
-    /// The most a WireGuard tunnel's MTU is; 0 automatic.
+    /// Global TUN and tunnel MTU. A smaller profile MTU wins. Zero keeps automatic defaults.
     pub wireguard_mtu: u32,
     pub mixed_port: u16,
     pub mixed_on: bool,
@@ -340,11 +367,6 @@ pub struct Inbound {
     pub redirect_on: bool,
     pub direct_port: u16,
     pub direct_on: bool,
-    pub mux: bool,
-    /// h2mux, smux or yamux
-    pub mux_protocol: String,
-    pub mux_streams: u32,
-    pub mux_padding: bool,
 }
 
 impl Default for Inbound {
@@ -356,7 +378,6 @@ impl Default for Inbound {
             strict_route: true,
             terminate_tcp: false,
             kill_switch: false,
-            tun_stack: "sing15".into(),
             wireguard_mtu: 0,
             mixed_port: 12334,
             mixed_on: true,
@@ -371,10 +392,6 @@ impl Default for Inbound {
             redirect_on: false,
             direct_port: 12337,
             direct_on: false,
-            mux: false,
-            mux_protocol: "h2mux".into(),
-            mux_streams: 8,
-            mux_padding: false,
         }
     }
 }
@@ -447,10 +464,12 @@ impl Default for Settings {
             mhr: Mhr::default(),
             inbound: Inbound::default(),
             tls_tricks: TlsTricks::default(),
+            spoof: Spoof::default(),
             tls_fingerprint: String::new(),
             // Jiyu's rules start with Iran's, so its users are Iran's
             region: "ir".into(),
             argo: Argo::default(),
+            dnstt: Dnstt::default(),
             warp: Warp::default(),
             psiphon: Psiphon::default(),
             builtin_profile: String::new(),
@@ -486,7 +505,6 @@ impl Settings {
             "strict-route": i.strict_route,
             "terminate-tcp": i.terminate_tcp,
             "kill-switch": i.kill_switch,
-            "tun-implementation": i.tun_stack,
             "wireguard-mtu": i.wireguard_mtu,
             "mixed-port": i.mixed_port,
             "enable-mixed-port": i.mixed_on,
@@ -514,6 +532,14 @@ impl Settings {
                 "segment-sleep": t.segment_sleep,
                 "segment-max-split": t.segment_max_split,
             },
+            "spoof": {
+                "enabled": self.spoof.on,
+                "mode": self.spoof.mode,
+                "domain": self.spoof.domain.trim(),
+                "ip": self.spoof.ip.trim(),
+                "ttl": self.spoof.ttl,
+                "less": self.spoof.less,
+            },
             "tls-fingerprint": self.tls_fingerprint,
             "region": self.region,
             "argo": {
@@ -521,6 +547,8 @@ impl Settings {
                 "protocol": self.argo.protocol,
                 "bridge": self.argo.bridge.trim(),
                 "domain": self.argo.domain.trim(),
+                "ip": self.argo.ip.trim(),
+                "spoof": self.argo.spoof,
                 "server": self.argo.server,
                 "fetch": { "mode": self.fetch_mode(&self.argo.fetch_route) },
                 "config": self.argo_list,
@@ -529,17 +557,10 @@ impl Settings {
             // the core builds the built-in profiles from the unblocker's; the same for both hops, as the current app
             "extra-security": self.hop_json(false),
             "unblocker": self.hop_json(true),
-            "mux": {
-                "enable": i.mux,
-                "protocol": i.mux_protocol,
-                "max-streams": i.mux_streams,
-                "padding": i.mux_padding,
-            },
             "enable-fake-dns": self.fake_dns,
             "wireguard-noise": noise,
             "default-proxy": self.default_proxy,
-            // no setting: the tunnel finds out (the Go engine uses IPv6 only through a proxy that
-            // carries it, the Rust one only when the tunnel has an IPv6 address)
+            // no setting: the tunnel finds out (IPv6 only when it has an address of it)
             "ipv6-mode": "prefer_ipv4",
             "route-rule": crate::rules::route_rule(&self.rules),
             "rule-set-files": crate::rules::rule_set_files(&self.rule_sets()),
@@ -796,7 +817,6 @@ mod tests {
         s.inbound.mode = "system-proxy".into();
         let v: serde_json::Value = serde_json::from_str(&s.core_json(true)).unwrap();
         assert_eq!((v["enable-tun"].clone(), v["set-system-proxy"].clone()), (json!(false), json!(true)));
-        assert_eq!(v["mux"]["max-streams"], 8);
     }
 
     #[test]
@@ -818,12 +838,18 @@ mod tests {
     #[test]
     fn argo_reaches_the_core() {
         let mut s = Settings::default();
+        s.argo.ip = " 192.0.2.1 ".into();
+        s.argo.spoof = true;
+        s.spoof = Spoof { on: true, domain: " a.ir ".into(), ..Default::default() };
         s.argo.bridge = "  -----BEGIN ARGO VPN BRIDGE BLOCK-----\n ".into();
         s.argo.fetch_route = "fragment".into();
         let v: serde_json::Value = serde_json::from_str(&s.core_json(true)).unwrap();
         assert!(v.get("builtin-profile").is_none());
         assert_eq!(v["argo"]["network"], "public");
         assert_eq!(v["argo"]["protocol"], "A");
+        assert_eq!(v["argo"]["ip"], "192.0.2.1");
+        assert_eq!((&v["argo"]["spoof"], &v["spoof"]), (&json!(true), &json!({"enabled": true, "mode": "seq", "domain": "a.ir", "ip": "", "ttl": "", "less": 2})));
+        assert_eq!(serde_json::from_str::<Argo>(r#"{"falcon_ip": "192.0.2.1"}"#).unwrap().ip, "192.0.2.1");
         assert_eq!(v["argo"]["bridge"], "-----BEGIN ARGO VPN BRIDGE BLOCK-----");
         assert_eq!(v["argo"]["fetch"]["mode"], "fragment");
         assert_eq!(v["region"], "ir");

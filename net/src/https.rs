@@ -43,10 +43,29 @@ pub async fn request_over(
     tokio::time::timeout(timeout, over).await.map_err(|_| format!("{url}: no answer in {} s", timeout.as_secs()))?
 }
 
+/// Sends a GET over an already connected byte stream with the same TLS and HTTP
+/// handling as a normal request. The caller selects the destination and deadline.
+pub async fn get_on<S>(stream: S, url: &str, hello: &crate::tls::Hello) -> Result<u16, String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + std::fmt::Debug + 'static,
+{
+    let (uri, host, _) = web_target(url)?;
+    let answer = if uri.scheme_str() == Some("https") {
+        exchange(stream, &uri, &host, "GET", &[], None, hello).await
+    } else {
+        exchange_plain(stream, &uri, &host, "GET", &[], None).await
+    };
+    answer.map(|(status, _, _)| status)
+}
+
 /// TCP to the host's addresses, IPv4 first, each given 5 s: an IPv6 route that leads nowhere (a
 /// tunnel with an IPv6 address its server does not carry) only costs its wait.
 pub(crate) async fn dial(host: &str, port: u16) -> Result<tokio::net::TcpStream, String> {
-    let mut addresses: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port)).await.map_err(|e| format!("{host}: {e}"))?.collect();
+    let addresses = tokio::net::lookup_host((host, port)).await.map_err(|e| format!("{host}: {e}"))?.collect();
+    dial_addresses(host, addresses).await
+}
+
+pub(crate) async fn dial_addresses(host: &str, mut addresses: Vec<std::net::SocketAddr>) -> Result<tokio::net::TcpStream, String> {
     addresses.sort_by_key(std::net::SocketAddr::is_ipv6);
     let mut why = format!("{host}: no address");
     for address in addresses {
@@ -77,12 +96,23 @@ async fn send(
 
 /// An https URL's parts: the URI, its host and port.
 pub(crate) fn target(url: &str) -> Result<(http::Uri, String, u16), String> {
-    let uri: http::Uri = url.parse().map_err(|e| format!("{url}: {e}"))?;
-    if uri.scheme_str() != Some("https") {
+    let target = web_target(url)?;
+    if target.0.scheme_str() != Some("https") {
         return Err(format!("{url}: not https"));
     }
+    Ok(target)
+}
+
+/// An HTTP(S) URL and the destination a URL test will connect to.
+pub fn web_target(url: &str) -> Result<(http::Uri, String, u16), String> {
+    let uri: http::Uri = url.parse().map_err(|e| format!("{url}: {e}"))?;
+    let default_port = match uri.scheme_str() {
+        Some("http") => 80,
+        Some("https") => 443,
+        _ => return Err(format!("{url}: not HTTP or HTTPS")),
+    };
     let host = uri.host().ok_or_else(|| format!("{url}: no host"))?.trim_matches(['[', ']']).to_string();
-    let port = uri.port_u16().unwrap_or(443);
+    let port = uri.port_u16().unwrap_or(default_port);
     Ok((uri, host, port))
 }
 
@@ -94,10 +124,19 @@ pub(crate) async fn exchange<S>(io: S, uri: &http::Uri, host: &str, method: &str
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + std::fmt::Debug + 'static,
 {
+    exchange_progress(io, uri, host, method, headers, body, hello, None).await
+}
+
+pub(crate) type Progress<'a> = Option<&'a mut (dyn FnMut(Option<f32>) + Send)>;
+
+pub(crate) async fn exchange_progress<S>(io: S, uri: &http::Uri, host: &str, method: &str, headers: &[(&str, String)], body: Option<Vec<u8>>, hello: &crate::tls::Hello, progress: Progress<'_>) -> Result<Answer, String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + std::fmt::Debug + 'static,
+{
     let host = host.to_string();
-    let tls = crate::tls::connect(io, &host, hello).await.map_err(|e| format!("{host}: {e}"))?;
+    let tls = crate::tls::connect(io, &host, hello).await.map_err(|e| format!("{host}: TLS: {e}"))?;
     let h2 = tls.ssl().selected_alpn_protocol() == Some(b"h2");
-    send_on(tls, h2, uri, &host, method, headers, body).await
+    send_on_progress(tls, h2, uri, &host, method, headers, body, progress).await
 }
 
 /// Plain HTTP/1.1 on `io` (an http URL).
@@ -109,6 +148,13 @@ where
 }
 
 pub(crate) async fn send_on<S>(io: S, h2: bool, uri: &http::Uri, host: &str, method: &str, headers: &[(&str, String)], body: Option<Vec<u8>>) -> Result<Answer, String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    send_on_progress(io, h2, uri, host, method, headers, body, None).await
+}
+
+pub(crate) async fn send_on_progress<S>(io: S, h2: bool, uri: &http::Uri, host: &str, method: &str, headers: &[(&str, String)], body: Option<Vec<u8>>, progress: Progress<'_>) -> Result<Answer, String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -138,8 +184,23 @@ where
     .map_err(|e| format!("{host}: {e}"))?;
     let status = response.status().as_u16();
     let names = response.headers().iter().filter_map(|(n, v)| Some((n.as_str().to_string(), v.to_str().ok()?.to_string()))).collect();
-    let body = Limited::new(response.into_body(), MAX_BODY).collect().await.map_err(|e| format!("{host}: {e}"))?.to_bytes();
-    Ok((status, names, body.to_vec()))
+    let length = response.headers().get(http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok()?.parse::<usize>().ok()).filter(|&n| n > 0);
+    let mut body = Limited::new(response.into_body(), MAX_BODY);
+    let bytes = if let Some(progress) = progress.filter(|_| (200..300).contains(&status)) {
+        let mut bytes = Vec::new();
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|e| format!("{host}: {e}"))?;
+            if let Ok(data) = frame.into_data() {
+                bytes.extend_from_slice(&data);
+                progress(length.map(|n| (bytes.len() as f32 / n as f32).min(1.0)));
+            }
+        }
+        bytes
+    } else {
+        body.collect().await.map_err(|e| format!("{host}: {e}"))?.to_bytes().to_vec()
+    };
+    Ok((status, names, bytes))
 }
 
 #[cfg(test)]

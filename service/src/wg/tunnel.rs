@@ -6,6 +6,7 @@
 use super::dns;
 use super::net::{self, DNS_IP, MARK, Netlink, RouteKind, TABLE, TUN};
 use jiyu_net::noise::Noise;
+use jiyu_net::flow_rules::{self, Action as FlowAction};
 use jiyu_net::offload::{self, Joiner, VIRTIO};
 use jiyu_net::packet::{self, Flow};
 use jiyu_net::tun::Way;
@@ -27,7 +28,7 @@ use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncWriteExt, Interest};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
 use tokio::sync::{broadcast, watch};
 
 /// The handshake rebind (the fork's h_handshake_rebind.go): after this many unanswered initiations
@@ -255,6 +256,8 @@ struct Shared {
     reserved: Option<[u8; 3]>,
     v6: net::V6,
     rules: Vec<Rule>,
+    flow_rules: Option<flow_rules::Matcher>,
+    direct_fragment: jiyu_net::fragment::Tricks,
     /// the user's DNS servers: the remote one through the tunnel (ordinary sockets, which the TUN
     /// takes), the direct one past it
     remote_dns: Arc<jiyu_net::dns::Client>,
@@ -279,11 +282,13 @@ struct Shared {
     /// MHR: the TUN's TCP is the kernel's, rewritten to the engine's listener (Jiyu TUN) on a TUN apart,
     /// else its packets go to the engine's own stack; its names get fake addresses
     kernel: Option<(jiyu_net::tun::Tcp, Vec<Arc<Tun>>)>,
-    stack: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+    stack: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
     /// a layer-4 proxy: the TUN's TCP goes as MHR's, its UDP by flow
     proxy: Option<Arc<Carrier>>,
     udp: Option<jiyu_net::tun::Udp>,
     fake: Option<Mutex<Fake>>,
+    fake_dns: Option<jiyu_net::fake_dns::FakeDns>,
+    router: bool,
 }
 
 /// MHR: each connection taken, served by the relay, by the name its address was looked up as.
@@ -297,7 +302,7 @@ async fn serve_mhr<S>(
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     loop {
-        let (stream, _, to) = tokio::select! {
+        let (stream, from, to) = tokio::select! {
             _ = stop.changed() => return,
             taken = accepted.recv() => match taken { Some(t) => t, None => return },
         };
@@ -305,6 +310,11 @@ async fn serve_mhr<S>(
         let name = taker.name_of(to);
         let (relay, authority, log) = (relay.clone(), authority.clone(), taker.clone());
         tokio::spawn(async move {
+            let (stream, action) = log.tcp_route(stream, from, to).await;
+            if action != FlowAction::Proxy {
+                log.tcp_direct(stream, log.destination(to), action).await;
+                return;
+            }
             if let Err(e) = jiyu_net::mhr::serve(relay, authority, stream, to.port(), name.clone()).await {
                 log.say(1, format!("MHR: {name}: {e}"));
             }
@@ -375,8 +385,10 @@ pub struct Running {
     pub stats: Arc<Stats>,
     pub log: broadcast::Sender<Line>,
     pub name: String,
+    pub system_proxy: Option<SocketAddr>,
+    tun: bool,
     stop: watch::Sender<bool>,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
+    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     proxy: Option<Arc<Carrier>>,
     /// true once the engine has stopped (by stop, or by an error of its own)
     pub ended: watch::Receiver<bool>,
@@ -417,6 +429,11 @@ pub(crate) fn marked_udp(peer: SocketAddr) -> std::io::Result<tokio::net::UdpSoc
     socket.connect(peer)?;
     socket.set_nonblocking(true)?;
     tokio::net::UdpSocket::from_std(socket)
+}
+
+/// The ways past the TUN.
+pub(super) fn past() -> jiyu_net::dns::Ways {
+    jiyu_net::dns::Ways { udp: Arc::new(|to| marked_std_udp(to).and_then(tokio::net::UdpSocket::from_std)), tcp: Arc::new(|to| Box::pin(marked_tcp(to))) }
 }
 
 /// A UDP socket that bypasses the TUN, not connected: QUIC's, a lookup's.
@@ -549,14 +566,29 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     loop {
-        let (stream, from, to) = tokio::select! {
+        let (mut stream, from, to) = tokio::select! {
             _ = stop.changed() => return,
             taken = accepted.recv() => match taken { Some(t) => t, None => return },
         };
         let (proxy, log) = (proxy.clone(), taker.clone());
         let lane = taker.kernel.as_ref().map(|(tcp, _)| tcp.lane(from, to)).unwrap_or_default();
         taker.lanes.run(lane, async move {
-            if let Err(e) = proxy.tcp(stream, to).await {
+            if to.port() == 53 && (to.ip() == DNS_IP || log.router || log.fake_dns.is_some()) {
+                while let Ok(Ok(len)) = tokio::time::timeout(Duration::from_secs(60), stream.read_u16()).await {
+                    let mut query = vec![0; usize::from(len)];
+                    if stream.read_exact(&mut query).await.is_err() { break }
+                    let Some(answer) = log.answer(&query, true, from, to).await.or_else(|| dns::servfail(&query)) else { break };
+                    if stream.write_u16(answer.len() as u16).await.is_err() || stream.write_all(&answer).await.is_err() { break }
+                }
+                return;
+            }
+            let target = log.destination(to);
+            let (stream, action) = log.tcp_route(stream, from, to).await;
+            if action != FlowAction::Proxy {
+                log.tcp_direct(stream, target, action).await;
+                return;
+            }
+            if let Err(e) = proxy.tcp(stream, target).await {
                 log.say(1, format!("{}: {e}", log.name_of(to)));
             }
         });
@@ -578,9 +610,89 @@ impl Shared {
         self.masque.is_none() && self.fake.is_none() && self.proxy.is_none()
     }
 
+    fn destination(&self, to: SocketAddr) -> SocketAddr {
+        self.fake_dns.as_ref().map_or(to, |dns| dns.destination(to))
+    }
+
     /// The name an address was looked up as, else the address.
     fn name_of(&self, to: SocketAddr) -> String {
         self.stats.names.lock().unwrap().get(&to.ip()).cloned().unwrap_or_else(|| to.ip().to_string())
+    }
+
+    async fn owner(&self, tcp: bool, from: SocketAddr, to: SocketAddr) -> Option<std::path::PathBuf> {
+        if self.flow_rules.as_ref().is_some_and(|r| r.needs_process) {
+            super::api::owner(tcp, from, to).await
+        } else {
+            None
+        }
+    }
+
+    async fn tcp_route<S: tokio::io::AsyncRead + Unpin>(
+        &self, mut stream: S, from: SocketAddr, to: SocketAddr,
+    ) -> (jiyu_net::mhr::Rewind<S>, FlowAction) {
+        let (prefix, action) = if let Some(rules) = &self.flow_rules {
+            let process = self.owner(true, from, to).await;
+            let name = self.name_of(to);
+            rules.read_prefix(&mut stream, |data, done| rules.action(
+                true, from, self.destination(to), &name,
+                flow_rules::Owner { process: process.as_deref(), ..Default::default() }, data, false, done,
+            )).await
+        } else {
+            (Vec::new(), FlowAction::Proxy)
+        };
+        (jiyu_net::mhr::Rewind::new(prefix, stream), action)
+    }
+
+    async fn tcp_direct<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+        &self, mut stream: S, to: SocketAddr, action: FlowAction,
+    ) {
+        if !matches!(action, FlowAction::Direct | FlowAction::DirectFragment) {
+            return;
+        }
+        let to = if self.fake.is_some() && self.name_of(to).parse::<IpAddr>().is_err()
+            && matches!(to.ip(), IpAddr::V4(ip) if (0xc612_0000..=0xc613_ffff).contains(&u32::from(ip)))
+        {
+            let Ok(addresses) = self.direct_dns.addresses(&self.name_of(to)).await else { return };
+            let Some(ip) = addresses.into_iter().next() else { return };
+            (ip, to.port()).into()
+        } else {
+            to
+        };
+        if let Ok(mut socket) = marked_tcp(to).await {
+            if action == FlowAction::DirectFragment {
+                let _ = tokio::io::copy_bidirectional(&mut stream, &mut self.direct_fragment.wrap(socket)).await;
+            } else {
+                let _ = tokio::io::copy_bidirectional(&mut stream, &mut socket).await;
+            }
+        }
+    }
+
+    async fn udp_route(&self, mut flow: jiyu_net::tun::UdpFlow, proxy: &Carrier) -> Result<(), String> {
+        let (from, to) = (flow.src, flow.dst);
+        let target = self.destination(to);
+        if let Some(rules) = &self.flow_rules {
+            let process = self.owner(false, from, to).await;
+            let Some(first) = flow.datagrams.peek().await else { return Ok(()) };
+            let action = rules.action(
+                false, from, target, &self.name_of(to),
+                flow_rules::Owner { process: process.as_deref(), ..Default::default() }, first, false, true,
+            );
+            match action {
+                FlowAction::Direct | FlowAction::DirectFragment => {
+                    let socket = marked_udp(target).map_err(|e| e.to_string())?;
+                    flow.dst = target;
+                    jiyu_net::tun::forward_udp(flow, socket).await;
+                    return Ok(());
+                }
+                FlowAction::Block | FlowAction::NeedData => {
+                    if let Some(packet) = flow.datagrams.recv().await { flow.reject(&packet); }
+                    return Ok(());
+                }
+                FlowAction::Proxy => {}
+            }
+        }
+        flow.dst = target;
+        proxy.udp(flow).await
     }
 
     fn say(&self, level: i32, text: String) {
@@ -966,7 +1078,9 @@ impl Shared {
         let packet = &mut *packet;
         let parsed = packet::parse(packet);
         if let Some(p) = &parsed {
-            if p.flow.protocol == packet::UDP && p.flow.dst == DNS_IP && p.flow.dst_port == 53 {
+            if p.flow.protocol == packet::UDP && p.flow.dst_port == 53
+                && (p.flow.dst == DNS_IP || self.router || self.fake_dns.is_some())
+            {
                 let (shared, query, flow) = (self.clone(), p.payload.to_vec(), p.flow);
                 tokio::spawn(async move { shared.lookup(query, flow).await });
                 return;
@@ -1009,7 +1123,7 @@ impl Shared {
         let mut room = std::mem::take(&mut batch.room);
         if let Some(stack) = &self.stack {
             offload::split(header, packet, &mut room, |packet| {
-                let _ = stack.send(packet.to_vec());
+                let _ = stack.try_send(packet.to_vec());
             });
         } else if self.masque.is_some() {
             offload::split(header, packet, &mut room, |packet| {
@@ -1046,36 +1160,60 @@ impl Shared {
     /// direct, of the remote DNS through the tunnel otherwise; each address then routed the way the
     /// first rule that matches the name or the address says, before the answer goes back.
     async fn lookup(&self, query: Vec<u8>, flow: Flow) {
-        let Some(question) = dns::question(&query) else { return };
-        let by_name = rules::decide(&self.rules, Some(&question.name), None);
+        if let Some(answer) = self.answer(&query, false, (flow.src, flow.src_port).into(), (flow.dst, flow.dst_port).into()).await
+            && let Some(reply) = packet::udp(flow.dst, flow.dst_port, flow.src, flow.src_port, &answer)
+        {
+            let _ = self.tun[0].write(&reply);
+        }
+    }
+
+    async fn answer(&self, query: &[u8], tcp: bool, from: SocketAddr, to: SocketAddr) -> Option<Vec<u8>> {
+        let question = dns::question(query)?;
+        let by_name = if let Some(rules) = &self.flow_rules {
+            let process = self.owner(tcp, from, to).await;
+            match rules.action(tcp, from, to, &question.name,
+                flow_rules::Owner { process: process.as_deref(), ..Default::default() }, &[], true, true) {
+                FlowAction::Block => Action::Block,
+                FlowAction::Direct | FlowAction::DirectFragment => Action::Direct,
+                _ => Action::Proxy,
+            }
+        } else {
+            rules::decide(&self.rules, Some(&question.name), None)
+        };
         // no IPv6 in the tunnel: no IPv6 address, so apps go straight to IPv4
         let answer = if question.qtype == dns::TYPE_AAAA && !self.v6.tunnel {
-            dns::empty(&query)
+            dns::empty(query)
         } else {
             match by_name {
                 Action::Block => {
                     self.stats.blocked.lock().unwrap().push((question.name.clone(), Instant::now()));
-                    dns::refused(&query)
+                    dns::refused(query)
                 }
-                Action::Direct => self.direct_dns.ask(&query).await.ok(),
+                Action::Direct => self.direct_dns.ask(query).await.ok(),
                 // MHR carries no DNS: a name is all it needs, so it gets a fake address
                 Action::Proxy if self.fake.is_some() => match question.qtype {
-                    dns::TYPE_A => dns::fake_a(&query, self.fake.as_ref().unwrap().lock().unwrap().of(&question.name)),
-                    _ => dns::empty(&query),
+                    dns::TYPE_A => dns::fake_a(query, self.fake.as_ref().unwrap().lock().unwrap().of(&question.name)),
+                    _ => dns::empty(query),
                 },
                 Action::Proxy => match &self.proxy {
-                    Some(proxy) => proxy.resolve(&query).await,
-                    None => self.remote_dns.ask(&query).await.ok(),
+                    Some(proxy) => proxy.resolve(query).await,
+                    None => self.remote_dns.ask(query).await.ok(),
                 },
             }
         };
-        let Some(answer) = answer else { return };
+        let mut answer = answer?;
+        if let Some(fake) = self.fake_dns.as_ref().filter(|_| by_name == Action::Proxy) {
+            if dns::addresses(&answer).iter().all(|(ip, _)| rules::decide(&self.rules, Some(&question.name), Some(*ip)) == Action::Proxy) {
+                answer = fake.answer(query, &question.name, question.qtype, answer);
+            }
+        }
         let mut routes = Vec::new();
         {
             let mut names = self.stats.names.lock().unwrap();
             let mut routed = self.routed.lock().unwrap();
             for (ip, _ttl) in dns::addresses(&answer) {
                 names.insert(ip, question.name.clone());
+                if self.flow_rules.is_some() { continue; }
                 let wanted = rules::decide(&self.rules, Some(&question.name), Some(ip));
                 // the static routes already give the address its own rule's way
                 let fixed = rules::decide(&self.rules, None, Some(ip));
@@ -1102,9 +1240,122 @@ impl Shared {
             let direct: Vec<(IpAddr, u8)> = routes.iter().filter(|r| r.2 == RouteKind::Throw).map(|r| (r.0, r.1)).collect();
             crate::killswitch::allow_direct(&direct);
         }
-        if let Some(reply) = packet::udp(flow.dst, flow.dst_port, flow.src, flow.src_port, &answer) {
-            let _ = self.tun[0].write(&reply);
+        Some(answer)
+    }
+}
+
+struct Explicit {
+    rules: Vec<Rule>,
+    flow_rules: Option<flow_rules::Matcher>,
+    direct_fragment: jiyu_net::fragment::Tricks,
+    proxy: Option<Arc<Carrier>>,
+    mhr: Option<MhrParts>,
+    direct: Arc<jiyu_net::dns::Client>,
+    remote: Arc<jiyu_net::dns::Client>,
+}
+
+impl Explicit {
+    fn action(&self, tcp: bool, host: &str, to: SocketAddr) -> FlowAction {
+        if let Some(rules) = &self.flow_rules {
+            return rules.action(tcp, ([127, 0, 0, 1], 0).into(), to, host,
+                flow_rules::Owner::default(), &[], false, true);
         }
+        match rules::decide(&self.rules, host.parse::<IpAddr>().is_err().then_some(host), Some(to.ip())) {
+            Action::Direct => FlowAction::Direct,
+            Action::Block => FlowAction::Block,
+            Action::Proxy => FlowAction::Proxy,
+        }
+    }
+
+    async fn destinations(&self, tcp: bool, host: &str, port: u16) -> std::io::Result<Vec<(SocketAddr, FlowAction)>> {
+        use std::io::Error;
+        if host.is_empty() || port == 0 { return Err(Error::other("Invalid proxy destination")); }
+        let ip = host.parse::<IpAddr>().ok();
+        let action = self.action(tcp, host, SocketAddr::new(ip.unwrap_or([0, 0, 0, 0].into()), port));
+        let ips = if action == FlowAction::Block {
+            return Err(Error::other("Blocked by a routing rule"));
+        } else if let Some(ip) = ip {
+            vec![ip]
+        } else if matches!(action, FlowAction::Direct | FlowAction::DirectFragment) {
+            self.direct.addresses(host).await.map_err(Error::other)?
+        } else if let Some(proxy) = &self.proxy {
+            let query = jiyu_net::ech::query(host, 1, 0);
+            let answer = proxy.resolve(&query).await.ok_or_else(|| Error::other("Remote DNS failed"))?;
+            dns::addresses(&answer).into_iter().map(|(ip, _)| ip).collect()
+        } else {
+            self.remote.addresses(host).await.map_err(Error::other)?
+        };
+        Ok(ips.into_iter().map(|ip| (SocketAddr::new(ip, port), self.action(tcp, host, (ip, port).into()))).collect())
+    }
+
+    fn dial(self: &Arc<Self>) -> jiyu_net::inbound::Dial {
+        let routes = self.clone();
+        Arc::new(move |host, port| {
+            let routes = routes.clone();
+            Box::pin(async move {
+                use std::io::Error;
+                if let Some((relay, authority, _)) = &routes.mhr
+                    && routes.action(true, &host, (host.parse::<IpAddr>().unwrap_or([0, 0, 0, 0].into()), port).into()) == FlowAction::Proxy
+                {
+                    if host.is_empty() || port == 0 { return Err(Error::other("Invalid proxy destination")); }
+                    let (client, stream) = tokio::io::duplex(64 * 1024);
+                    let (relay, authority) = (relay.clone(), authority.clone());
+                    tokio::spawn(async move { let _ = jiyu_net::mhr::serve(relay, authority, stream, port, host).await; });
+                    return Ok(Box::new(client) as Box<dyn jiyu_net::inbound::Stream>);
+                }
+                let mut failure = Error::other("No usable proxy destination");
+                for (to, action) in routes.destinations(true, &host, port).await? {
+                    let socket = match action {
+                        FlowAction::Block | FlowAction::NeedData => continue,
+                        FlowAction::Direct => marked_tcp(to).await,
+                        FlowAction::DirectFragment => match marked_tcp(to).await {
+                            Ok(socket) => return Ok(Box::new(routes.direct_fragment.wrap(socket)) as Box<dyn jiyu_net::inbound::Stream>),
+                            Err(e) => Err(e),
+                        },
+                        FlowAction::Proxy if routes.proxy.is_some() => {
+                            let proxy = routes.proxy.clone().expect("proxy checked");
+                            let (client, stream) = tokio::io::duplex(64 * 1024);
+                            tokio::spawn(async move { let _ = proxy.tcp(stream, to).await; });
+                            return Ok(Box::new(client) as Box<dyn jiyu_net::inbound::Stream>);
+                        }
+                        FlowAction::Proxy => tokio::net::TcpStream::connect(to).await,
+                    };
+                    match socket {
+                        Ok(socket) => return Ok(Box::new(socket) as Box<dyn jiyu_net::inbound::Stream>),
+                        Err(error) => failure = error,
+                    }
+                }
+                Err(failure)
+            })
+        })
+    }
+
+    fn udp(self: &Arc<Self>) -> jiyu_net::inbound::DatagramDial {
+        let routes = self.clone();
+        Arc::new(move |host, port| {
+            let routes = routes.clone();
+            Box::pin(async move {
+                use jiyu_net::inbound::Datagrams;
+                for (to, action) in routes.destinations(false, &host, port).await? {
+                    let result = match action {
+                        FlowAction::Block | FlowAction::NeedData => continue,
+                        FlowAction::Direct | FlowAction::DirectFragment => {
+                            let mut ways = jiyu_net::dns::Ways::plain();
+                            ways.udp = Arc::new(|to| marked_std_udp(to).and_then(tokio::net::UdpSocket::from_std));
+                            Datagrams::direct(&ways, to).await
+                        }
+                        FlowAction::Proxy if routes.mhr.is_some() => continue,
+                        FlowAction::Proxy => if let Some(proxy) = &routes.proxy {
+                            proxy.datagrams(to).await
+                        } else {
+                            Datagrams::direct(&jiyu_net::dns::Ways::plain(), to).await
+                        }
+                    };
+                    if let Ok(socket) = result { return Ok(socket); }
+                }
+                Err(std::io::Error::other("No usable UDP proxy destination"))
+            })
+        })
     }
 }
 
@@ -1130,13 +1381,13 @@ impl Running {
 
     /// The start, on the engine's own runtime: its sockets, TUN and tasks are that runtime's.
     async fn start_on(plan: Plan, clock: lanes::Clock) -> Result<Running, String> {
-        if !net::resolved_runs() {
+        if plan.tun && !net::resolved_runs() {
             return Err("systemd-resolved is not running".into());
         }
         let peer = if plan.proton { proton_pick(&plan.peers).await } else { plan.peers[0].clone() };
         let address = resolve(&peer).await?;
         // the DNS servers; one given by name is looked up now, before the names are the tunnel's
-        let ways = jiyu_net::dns::Ways { udp: Arc::new(|to| marked_std_udp(to).and_then(tokio::net::UdpSocket::from_std)), tcp: Arc::new(|to| Box::pin(marked_tcp(to))) };
+        let ways = past();
         let (hello, tricks) = plan.dns_tls.clone();
         let direct_dns = jiyu_net::dns::Client::new(plan.direct_dns.clone(), ways.clone(), hello, tricks, None);
         let remote_dns = jiyu_net::dns::Client::new(plan.remote_dns.clone(), if plan.remote_dns.kind == jiyu_net::dns::Kind::Local { ways.clone() } else { jiyu_net::dns::Ways::plain() }, hello, Default::default(), Some(direct_dns.clone()));
@@ -1153,23 +1404,47 @@ impl Running {
             }
             None => None,
         };
+        // a proxy's server, Argo's signed in to: no TUN until it answers
+        let proxy = match &plan.proxy {
+            Some(p) => Some(Carrier::start(p, ways, &plan.remote_dns, &plan.dns_tls, &direct_dns, &remote_dns).await?),
+            None => None,
+        };
         // MHR's relay and CA, and a front that answers: no TUN until one does
         let mhr = match &plan.mhr {
             Some(m) => {
                 let authority = Arc::new(jiyu_net::mhr::Authority::load(&m.certificate, &m.key)?);
-                let dial: jiyu_net::mhr::Dial = Arc::new(|to| Box::pin(marked_tcp(to)));
+                let dial: jiyu_net::mhr::Dial = proxy.as_ref().and_then(|p| p.chain_dial()).unwrap_or_else(|| Arc::new(|to| Box::pin(marked_tcp(to))));
                 let relay = jiyu_net::mhr::Relay::new(m.options.clone(), dial);
                 let front = relay.front().await.map_err(|e| format!("MHR: {e}"))?;
                 Some((relay, authority, front))
             }
             None => None,
         };
-        // a proxy's server, Argo's signed in to: no TUN until it answers
-        let proxy = match &plan.proxy {
-            Some(p) => Some(Carrier::start(p, ways, &plan.remote_dns, &plan.dns_tls, &direct_dns, &remote_dns).await?),
-            None => None,
-        };
         let (log, _) = broadcast::channel(256);
+        let mut bound = Vec::new();
+        for listener in &plan.listeners {
+            let socket = listener.bind().await.map_err(|e| format!("Proxy {}: {e}", listener.address))?;
+            bound.push((listener.clone(), socket));
+        }
+        let inbound = Arc::new(Explicit {
+            rules: plan.rules.clone(), flow_rules: plan.flow_rules.clone(),
+            direct_fragment: plan.direct_fragment.clone(), proxy: proxy.clone(), mhr: mhr.clone(),
+            direct: direct_dns.clone(), remote: remote_dns.clone(),
+        });
+        if !plan.tun {
+            let mut tasks: Vec<_> = bound.into_iter().map(|(spec, listener)| spec.serve(listener, inbound.dial(), inbound.udp())).collect();
+            if let Some(carrier) = &proxy {
+                let (carrier, log) = (carrier.clone(), log.clone());
+                tasks.push(tokio::spawn(carrier.keep(move |level, text| { let _ = log.send(Line { level, text }); })));
+            }
+            let (stop, _) = watch::channel(false);
+            let (ended_tx, ended) = watch::channel(false);
+            return Ok(Running {
+                stats: Arc::default(), log, name: plan.name, system_proxy: plan.system_proxy,
+                tun: false, stop, tasks: Mutex::new(tasks), proxy, ended, ended_tx: Arc::new(ended_tx),
+                runtime: Mutex::new(None), lanes: Lanes::new(clock, 1),
+            });
+        }
         let keys = (StaticSecret::from(plan.private_key), PublicKey::from(peer.public_key), plan.preshared, plan.keepalive);
         let tunn = new_tunn(&keys)?;
         // a TUN left by an engine that died
@@ -1182,7 +1457,7 @@ impl Running {
         let queues = if takes_tcp { lanes.most() } else { 1 };
         let tun = Tun::open(TUN, queues).map_err(|e| format!("TUN: {e}"))?;
         let mut netlink = Netlink::open()?;
-        let v6 = match net::up(&plan.addresses, plan.mtu, &plan.rules, &mut netlink) {
+        let v6 = match net::up(&plan.addresses, plan.mtu, &plan.rules, &mut netlink, plan.router) {
             Ok(v6) => v6,
             Err(e) => {
                 net::down();
@@ -1209,7 +1484,7 @@ impl Running {
         });
         let (mut kernel, mut stack_in, mut stack, mut by_kernel, mut by_stack) = (None, None, None, None, None);
         if takes_tcp {
-            let apart = tun_v4.map(|ip| {
+            let apart = tun_v4.filter(|_| !(v6.tunnel && (plan.router || plan.fake_dns))).map(|ip| {
                 let (listeners, listener) = tun::apart(ip, plan.mtu, queues)?;
                 let (tcp, accepted) = jiyu_net::tun::Tcp::new(listener).map_err(|e| e.to_string())?;
                 Ok::<_, String>(((tcp, listeners), accepted))
@@ -1220,8 +1495,8 @@ impl Running {
                     if let Some(Err(e)) = failed {
                         eprintln!("{}: Jiyu TUN: {e}; the engine's own stack takes the TCP", crate::SERVICE);
                     }
-                    let (to_stack, from_tun) = tokio::sync::mpsc::unbounded_channel();
-                    let (to_tun, from_stack) = tokio::sync::mpsc::unbounded_channel();
+                    let (to_stack, from_tun) = tokio::sync::mpsc::channel(jiyu_net::stack::PACKET_QUEUE);
+                    let (to_tun, from_stack) = tokio::sync::mpsc::channel(jiyu_net::stack::PACKET_QUEUE);
                     let (s, accepted) = jiyu_net::stack::Stack::inbound(plan.mtu, to_tun, from_tun);
                     (stack_in, stack, by_stack) = (Some(to_stack), Some((s, from_stack)), Some(accepted));
                 }
@@ -1236,12 +1511,12 @@ impl Running {
         };
         // a proxy's UDP: its flows, and their replies on the way back
         let (udp, flows) = match proxy {
-            Some(_) => {
-                let (to_tun, replies) = tokio::sync::mpsc::unbounded_channel();
+            Some(_) if mhr.is_none() => {
+                let (to_tun, replies) = tokio::sync::mpsc::channel(jiyu_net::stack::PACKET_QUEUE);
                 let (udp, flows) = jiyu_net::tun::Udp::new(to_tun);
                 (Some(udp), Some((flows, replies)))
             }
-            None => (None, None),
+            _ => (None, None),
         };
         let shared = Arc::new(Shared {
             tunn: Mutex::new(tunn),
@@ -1262,6 +1537,8 @@ impl Running {
             reserved: plan.reserved,
             v6,
             rules: plan.rules,
+            flow_rules: plan.flow_rules,
+            direct_fragment: plan.direct_fragment,
             remote_dns,
             direct_dns,
             netlink: Mutex::new(netlink),
@@ -1278,6 +1555,8 @@ impl Running {
             incoming,
             masque: masque.as_ref().map(|m| m.0.clone()),
             fake: mhr.as_ref().map(|_| Mutex::default()),
+            fake_dns: (plan.fake_dns && mhr.is_none()).then(Default::default),
+            router: plan.router,
             proxy: proxy.clone(),
             udp,
             kernel,
@@ -1305,7 +1584,7 @@ impl Running {
             shared.clone().spawn_udp_reader();
         }
         let ended_tx = Arc::new(ended_tx);
-        let mut tasks = Vec::new();
+        let mut tasks: Vec<_> = bound.into_iter().map(|(spec, listener)| spec.serve(listener, inbound.dial(), inbound.udp())).collect();
         // MASQUE's packets into the TUN; a stream that ends is dialed again, 1 s to 30 s apart
         if let Some((link, mut receive, over)) = masque {
             let (shared, mut stop) = (shared.clone(), stop_rx.clone());
@@ -1418,7 +1697,7 @@ impl Running {
                             let (proxy, log) = (proxy.clone(), shared.clone());
                             shared.lanes.run(Arc::default(), async move {
                                 let to = flow.dst;
-                                if let Err(e) = proxy.udp(flow).await {
+                                if let Err(e) = log.udp_route(flow, &proxy).await {
                                     log.say(1, format!("UDP {}: {e}", log.name_of(to)));
                                 }
                             });
@@ -1500,7 +1779,7 @@ impl Running {
         if let Some(message) = first {
             shared.send_wg(message).await;
         }
-        Ok(Running { stats, log, name: plan.name, stop, tasks, proxy, ended, ended_tx, runtime: Mutex::new(None), lanes })
+        Ok(Running { stats, log, name: plan.name, system_proxy: plan.system_proxy, tun: true, stop, tasks: Mutex::new(tasks), proxy, ended, ended_tx, runtime: Mutex::new(None), lanes })
     }
 
     /// Stops the engine and undoes its routing.
@@ -1509,10 +1788,10 @@ impl Running {
             proxy.goodbye().await;
         }
         let _ = self.stop.send(true);
-        for task in &self.tasks {
-            task.abort();
-        }
-        net::down();
+        let tasks = std::mem::take(&mut *self.tasks.lock().unwrap());
+        for task in &tasks { task.abort(); }
+        for task in tasks { let _ = task.await; }
+        if self.tun { net::down(); }
         let _ = self.ended_tx.send(true);
         if let Some(runtime) = self.runtime.lock().unwrap().take() {
             runtime.shutdown_background();

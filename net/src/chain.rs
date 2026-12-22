@@ -1,0 +1,998 @@
+pub const CHAIN_STATUSES: [(&str, &str); 3] = [
+    ("off", "Off"),
+    ("extra_security", "Extra security"),
+    ("unblocker", "Unblocker"),
+];
+/// The modes a hop offers, as the current app's ChainMode.extraSecurityModes and unblockerModes:
+/// the TLS tricks' fragment only gets past filtering, it hides nothing.
+pub fn chain_modes(status: &str) -> &'static [(&'static str, &'static str)] {
+    const EXTRA: [(&str, &str); 5] = [
+        ("warp", "WARP"),
+        ("psiphon", "Psiphon"),
+        ("proton", "Proton"),
+        ("argo", "Argo"),
+        ("profile", "Config"),
+    ];
+    const UNBLOCKER: [(&str, &str); 6] = [
+        ("psiphon", "Psiphon"),
+        ("warp", "WARP"),
+        ("proton", "Proton"),
+        ("argo", "Argo"),
+        ("fragment", "Fragment"),
+        ("profile", "Config"),
+    ];
+    match status {
+        "extra_security" => &EXTRA,
+        "unblocker" => &UNBLOCKER,
+        _ => &[],
+    }
+}
+use crate::{
+    argo, dns, fragment::Tricks, masque::Ech, mhr::Dial, openvpn, packet,
+    proxy::{self, Fixed},
+    relay::{self, Target},
+    stack::Stack, tun::UdpFlow, v2ray::Outbound, warp_link::{self, Packets},
+};
+use serde_json::Value;
+use std::{
+    collections::HashMap, io, net::{IpAddr, SocketAddr},
+    path::Path, sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream, UdpSocket},
+    sync::mpsc,
+};
+pub fn active(s: &Value) -> bool {
+    !matches!(s["chain-status"].as_str(), None | Some("" | "off"))
+}
+#[derive(Clone)]
+pub struct Plan {
+    pub settings: Value,
+    pub config: String,
+    pub first: String,
+    pub last: String,
+}
+impl std::fmt::Debug for Plan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Chain({} -> {})", self.first, self.last)
+    }
+}
+/// What an entry of a profile is opened as.
+enum Kind {
+    OpenVpn,
+    Ip,
+    Psiphon,
+    Proxy,
+}
+fn kind(entry: &Value) -> Kind {
+    match entry["type"].as_str().unwrap_or("") {
+        "openvpn-client" | "openvpn-server" => Kind::OpenVpn,
+        "wireguard" | "warp" | "masque" => Kind::Ip,
+        "psiphon" => Kind::Psiphon,
+        _ => Kind::Proxy,
+    }
+}
+/// Whether a config of the user's runs, on every system alike; why not.
+pub fn supported(config: &str, s: &Value) -> Result<(), String> {
+    if let Some(why) = proxy::refused(config) {
+        return Err(why);
+    }
+    let hops = crate::config::hops(config)?;
+    for (i, entry) in hops.iter().enumerate() {
+        match kind(entry) {
+            Kind::OpenVpn => openvpn::check(entry)?,
+            Kind::Ip => warp_link::check(entry)?,
+            Kind::Psiphon => {}
+            Kind::Proxy => drop(proxy::outbound(entry, s)?),
+        }
+        if hops.get(i + 1).is_some_and(|next| matches!(kind(next), Kind::Psiphon)) && proxy::needs_udp(entry) {
+            return Err("Psiphon carries TCP only, and this needs UDP".into());
+        }
+    }
+    Ok(())
+}
+impl Plan {
+    /// An IP carrier for modes that forward connections through the userspace stack.
+    pub fn single(s: &Value, content: &str) -> Self {
+        let profile = s["builtin-profile"].as_str().filter(|s| !s.is_empty()).unwrap_or("profile");
+        Self { first: profile.into(), last: String::new(), config: content.into(), settings: s.clone() }
+    }
+
+    pub fn is_single(&self) -> bool { self.last.is_empty() }
+
+    pub fn new(s: &Value, content: &str) -> Result<Self, String> {
+        let main = s["builtin-profile"]
+            .as_str()
+            .filter(|x| !x.is_empty())
+            .unwrap_or("profile");
+        let (key, extra) = match s["chain-status"].as_str() {
+            Some("unblocker") => ("unblocker", false),
+            Some("extra_security") => ("extra-security", true),
+            _ => return Err("Unknown chain direction".into()),
+        };
+        let hop = s[key]["mode"].as_str().ok_or("Select a chain hop")?;
+        if !chain_modes(s["chain-status"].as_str().unwrap())
+            .iter()
+            .any(|(k, _)| *k == hop || (*k == "warp" && hop == "warp_masque"))
+        {
+            return Err("Unsupported chain hop".into());
+        }
+        if main == hop && main != "warp" && main != "warp_masque" {
+            return Err("Choose a different chain hop and profile".into());
+        }
+        let config = if hop == "profile" {
+            s[key]["profile"]["config"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or("Pick a Config under Mine")?
+        } else {
+            content
+        };
+        let (first, last) = if extra { (main, hop) } else { (hop, main) };
+        if main == "profile" || hop == "profile" {
+            supported(config, s)?;
+        }
+        if first == "psiphon" && last == "profile" && crate::config::hops(config)?.last().is_some_and(proxy::needs_udp) {
+            return Err("This config requires UDP. Select another first hop.".into());
+        }
+        if first == "mhr" {
+            return Err("MHR relays web requests only. Use it with an Unblocker.".into());
+        }
+        if first == "psiphon" && last == "warp" {
+            return Err(
+                "Psiphon requires WARP over MASQUE (HTTP/2). WireGuard needs UDP.".into(),
+            );
+        }
+        if first == "psiphon" && last == "proton"
+            && s["proton"]["protocol"] == "wireguard-udp"
+        {
+            return Err("Select Proton TCP or Stealth over Psiphon.".into());
+        }
+        let mut settings = s.clone();
+        if hop.starts_with("warp") && s[key]["warp"].is_object() {
+            settings["unblocker"]["warp"] = s[key]["warp"].clone();
+        }
+        Ok(Self {
+            first: first.into(),
+            last: last.into(),
+            config: config.into(),
+            settings,
+        })
+    }
+}
+/// One IP link serves TCP in the stack and dispatches UDP by local port and exact peer.
+struct IpLink {
+    stack: Stack,
+    flows: mpsc::Sender<(SocketAddr, UdpSocket)>,
+    queries: mpsc::Sender<(SocketAddr, Vec<u8>, mpsc::Sender<Vec<u8>>)>,
+}
+impl IpLink {
+    /// The leg of the link `open` makes over `hop`, and makes again whenever it is over.
+    async fn kept<F>(mtu: u16, hop: &Hop, s: &Value, open: impl Fn(Hop, Arc<Value>) -> F + Send + 'static) -> Result<Leg, String>
+    where
+        F: Future<Output = Result<warp_link::Link, String>> + Send + 'static,
+    {
+        let (hop, s) = (hop.clone(), Arc::new(s.clone()));
+        Ok(Leg::Ip(Self::new(warp_link::kept(move || open(hop.clone(), s.clone())).await?, mtu)))
+    }
+
+    fn new(mut link: Packets, mtu: u16) -> Self {
+        let (incoming, rx) = mpsc::channel(crate::stack::PACKET_QUEUE);
+        let stack = Stack::new(
+            &link.addresses,
+            mtu,
+            "1.1.1.1".parse().unwrap(),
+            link.send.clone(),
+            rx,
+        );
+        let (queries, mut requests) = mpsc::channel::<(SocketAddr, Vec<u8>, mpsc::Sender<Vec<u8>>)>(64);
+        let (flows, mut open) = mpsc::channel::<(SocketAddr, UdpSocket)>(64);
+        tokio::spawn(async move {
+            let mut active = HashMap::<u16, (SocketAddr, IpAddr, mpsc::Sender<Vec<u8>>)>::new();
+            let mut port = 32768u16;
+            loop {
+                let (to, socket, question) = tokio::select! {
+                    Some((to, q, reply)) = requests.recv() => (to, None, Some((q, reply))),
+                    flow = open.recv() => {
+                        let Some((to, socket)) = flow else { break };
+                        (to, Some(socket), None)
+                    }
+                    packet = link.receive.recv() => {
+                        let Some(packet) = packet else { break };
+                        let Some(ip) = packet::parse(&packet) else { continue };
+                        if ip.flow.protocol == packet::UDP {
+                            if let Some((to, src, tx)) = active.get(&ip.flow.dst_port)
+                                && *to == SocketAddr::new(ip.flow.src, ip.flow.src_port)
+                                && *src == ip.flow.dst {
+                                let _ = tx.try_send(ip.payload.to_vec());
+                            }
+                        } else if incoming.send(packet).await.is_err() { break }
+                        continue;
+                    }
+                };
+                active.retain(|_, (_, _, tx)| !tx.is_closed());
+                if active.len() >= 16384 { continue }
+                let Some(&(src, _)) = link.addresses.iter().find(|(ip, _)| ip.is_ipv4() == to.is_ipv4()) else { continue };
+                loop {
+                    port = if port == 49151 { 32768 } else { port + 1 };
+                    if !active.contains_key(&port) { break }
+                }
+                let local = port;
+                if let Some((q, reply)) = question {
+                    if let Some(p) = packet::udp(src, local, to.ip(), to.port(), &q) {
+                        active.insert(local,(to, src, reply));
+                        if link.send.send(p).await.is_err() { break }
+                    }
+                } else if let Some(socket) = socket {
+                    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
+                    active.insert(local, (to, src, tx));
+                    let send = link.send.clone();
+                    tokio::spawn(async move {
+                        let mut buf = vec![0; 65535];
+                        loop {
+                            tokio::select! {
+                                n = socket.recv(&mut buf) => {
+                                    let Ok(n) = n else { break };
+                                    if let Some(p) = packet::udp(src, local, to.ip(), to.port(), &buf[..n])
+                                        && send.send(p).await.is_err() { break }
+                                }
+                                r = rx.recv() => {
+                                    let Some(r) = r else { break };
+                                    if socket.send(&r).await.is_err() { break }
+                                }
+                                _ = tokio::time::sleep(Duration::from_secs(180)) => break,
+                            }
+                        }
+                    });
+                }
+            }
+        });
+        Self { stack, flows, queries }
+    }
+}
+
+/// Psiphon's opener: the proxy it goes through, and the region a profile's own entry asks for.
+pub type External = Arc<
+    dyn Fn(
+        Option<String>,
+        Option<String>,
+    ) -> std::pin::Pin<
+            Box<dyn Future<Output = Result<Dial, String>> + Send>,
+        > + Send + Sync,
+>;
+enum Leg {
+    Direct(dns::Ways),
+    Fragment(Hop, Tricks),
+    Fixed(relay::Client, Outbound),
+    Argo(Arc<argo::Session>),
+    Ip(IpLink),
+    Psiphon(Dial),
+}
+#[derive(Clone)]
+pub struct Hop(Arc<Leg>);
+fn other(e: impl ToString) -> io::Error {
+    io::Error::other(e.to_string())
+}
+impl Hop {
+    pub(crate) fn plain() -> Self {
+        Self(Arc::new(Leg::Direct(dns::Ways::plain())))
+    }
+    /// The proxy it is, when it is one.
+    pub(crate) fn parts(&self) -> Option<(&relay::Client, &Outbound)> {
+        match self.0.as_ref() {
+            Leg::Fixed(c, o) => Some((c, o)),
+            Leg::Argo(s) => Some(s.tunnel()),
+            _ => None,
+        }
+    }
+    pub fn tcp_only(&self) -> bool {
+        match &*self.0 {
+            Leg::Psiphon(_) => true,
+            Leg::Fixed(client, _) => client.tcp_only(),
+            Leg::Fragment(parent, _) => parent.tcp_only(),
+            _ => false,
+        }
+    }
+    pub async fn tcp<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        mut stream: S,
+        to: SocketAddr,
+    ) -> io::Result<()> {
+        if let Some((c, o)) = self.parts() {
+            return relay::relay(c, o, &Target::Ip(to), stream).await;
+        }
+        match &*self.0 {
+            Leg::Ip(ip) => {
+                let mut out = ip.stack.connect(to).await?;
+                tokio::io::copy_bidirectional(&mut stream, &mut out).await?;
+            }
+            Leg::Fragment(w, f) => {
+                let out = (w.dial())(to).await?;
+                tokio::io::copy_bidirectional(&mut stream, &mut f.wrap(out)).await?;
+            }
+            Leg::Direct(w) => {
+                let mut out = (w.tcp)(to).await?;
+                tokio::io::copy_bidirectional(&mut stream, &mut out).await?;
+            }
+            Leg::Psiphon(d) => {
+                let mut out = d(to).await?;
+                tokio::io::copy_bidirectional(&mut stream, &mut out).await?;
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+    pub fn dial(&self) -> Dial {
+        if let Leg::Direct(w) = &*self.0 {
+            return w.tcp.clone();
+        }
+        if let Leg::Psiphon(d) = &*self.0 {
+            return d.clone();
+        }
+        let hop = self.clone();
+        Arc::new(move |to| {
+            let hop = hop.clone();
+            Box::pin(async move {
+                let (client, relay) = tcp_pair().await?;
+                tokio::spawn(async move {
+                    let _ = hop.tcp(relay, to).await;
+                });
+                Ok(client)
+            })
+        })
+    }
+    /// A connected loopback pair lets WireGuard and Quinn use their existing socket APIs.
+    pub fn socket(&self, to: SocketAddr) -> io::Result<(UdpSocket, SocketAddr)> {
+        if let Leg::Direct(w) = &*self.0 {
+            return Ok(((w.udp)(to)?, to));
+        }
+        if let Leg::Fragment(parent, _) = &*self.0 {
+            return parent.socket(to);
+        }
+        if self.tcp_only() {
+            return Err(other("this hop carries TCP only"));
+        }
+        let a = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        let b = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        let peer = b.local_addr()?;
+        b.connect(a.local_addr()?)?;
+        a.set_nonblocking(true)?;
+        b.set_nonblocking(true)?;
+        let b = UdpSocket::from_std(b)?;
+        let hop = self.clone();
+        tokio::spawn(async move {
+            let _ = hop.forward(to, b).await;
+        });
+        Ok((UdpSocket::from_std(a)?, peer))
+    }
+    async fn forward(&self, to: SocketAddr, socket: UdpSocket) -> io::Result<()> {
+        if let Leg::Ip(ip) = &*self.0 {
+            return ip.flows.send((to, socket)).await.map_err(other);
+        }
+        let (c, o) = self.parts().ok_or_else(|| other("No datagram transport"))?;
+        let (mut send, mut receive) = c.open(o, &Target::Ip(to), true).await?;
+        let mut buf = vec![0; 65535];
+        let last = Mutex::new(std::time::Instant::now());
+        let up = async {
+            loop {
+                let n = socket.recv(&mut buf).await?;
+                *last.lock().unwrap() = std::time::Instant::now();
+                send.send(&buf[..n]).await?;
+            }
+        };
+        let down = async {
+            loop {
+                let p = receive.receive().await?;
+                if p.is_empty() {
+                    return Ok(());
+                }
+                *last.lock().unwrap() = std::time::Instant::now();
+                socket.send(&p).await?;
+            }
+        };
+        let idle = async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(120)).await;
+                if last.lock().unwrap().elapsed() >= Duration::from_secs(120) {
+                    return Ok(());
+                }
+            }
+        };
+        tokio::select! {
+            r = up => r, r = down => r, r = idle => r
+        }
+    }
+    pub async fn udp(&self, mut flow: UdpFlow) -> io::Result<()> {
+        if let Some((c, o)) = self.parts() {
+            return relay::relay_udp(c, o, flow, Duration::from_secs(120)).await;
+        }
+        let (socket, peer) = self.socket(flow.dst)?;
+        socket.connect(peer).await?;
+        let mut buf = vec![0; 65535];
+        loop {
+            tokio::select! {
+                d = flow.datagrams.recv() => {
+                    let Some(d) = d else { break };
+                    socket.send(&d).await?;
+                }
+                n = socket.recv(&mut buf) => {
+                    if !flow.send(&buf[..n?]) { break }
+                }
+                _ = tokio::time::sleep(Duration::from_secs(120)) => break,
+            }
+        }
+        Ok(())
+    }
+    /// What comes on `socket` to `to` and back, until either ends.
+    pub async fn carry(&self, to: SocketAddr, socket: UdpSocket) {
+        let Ok((upstream, peer)) = self.socket(to) else { return };
+        if upstream.connect(peer).await.is_err() { return }
+        let (mut up, mut down) = (vec![0; 65535], vec![0; 65535]);
+        loop {
+            tokio::select! {
+                n = socket.recv(&mut up) => {
+                    let Ok(n) = n else { return };
+                    if upstream.send(&up[..n]).await.is_err() { return }
+                }
+                n = upstream.recv(&mut down) => {
+                    let Ok(n) = n else { return };
+                    if socket.send(&down[..n]).await.is_err() { return }
+                }
+            }
+        }
+    }
+    pub async fn dns(&self, to: SocketAddr, query: &[u8]) -> Option<Vec<u8>> {
+        if let Leg::Ip(ip) = &*self.0 {
+            let (reply, mut rx) = mpsc::channel(1);
+            ip.queries.send((to, query.to_vec(), reply)).await.ok()?;
+            let answer = rx.recv().await?;
+            return (answer.len() >= 12 && answer.get(..2) == query.get(..2))
+                .then_some(answer);
+        }
+        // a server with no UDP, as SOCKS ones often: its DNS goes over TCP then
+        let udp = match self.parts() {
+            Some((c, o)) if !c.tcp_only() => c.open(o, &Target::Ip(to), true).await.ok(),
+            _ => None,
+        };
+        let mut buf = vec![0; 65535];
+        let n = if self.tcp_only() || udp.is_none() && self.parts().is_some() {
+            let mut tcp = (self.dial())(to).await.ok()?;
+            tcp.write_u16(query.len().try_into().ok()?).await.ok()?;
+            tcp.write_all(query).await.ok()?;
+            let n = tcp.read_u16().await.ok()? as usize;
+            tcp.read_exact(&mut buf[..n]).await.ok()?;
+            n
+        } else if self.parts().is_some() {
+            let (mut send, mut receive) = udp?;
+            send.send(query).await.ok()?;
+            let answer = receive.receive().await.ok()?;
+            buf = answer.to_vec();
+            buf.len()
+        } else {
+            let (socket, peer) = self.socket(to).ok()?;
+            socket.connect(peer).await.ok()?;
+            socket.send(query).await.ok()?;
+            socket.recv(&mut buf).await.ok()?
+        };
+        (n >= 12 && buf.get(..2) == query.get(..2)).then(|| buf[..n].to_vec())
+    }
+}
+impl dns::Tunnel for Hop {
+    fn stream(&self, to: SocketAddr) -> tokio::io::DuplexStream {
+        let (client, relay) = tokio::io::duplex(64 * 1024);
+        let hop = self.clone();
+        tokio::spawn(async move { hop.tcp(relay, to).await });
+        client
+    }
+
+    fn datagrams(&self, to: SocketAddr, socket: UdpSocket) -> tokio::task::JoinHandle<()> {
+        let hop = self.clone();
+        tokio::spawn(async move { hop.carry(to, socket).await })
+    }
+}
+pub async fn tcp_pair() -> io::Result<(TcpStream, TcpStream)> {
+    let l = TcpListener::bind("127.0.0.1:0").await?;
+    let a = TcpStream::connect(l.local_addr()?).await?;
+    let peer = a.local_addr()?;
+    loop {
+        let (b, from) = l.accept().await?;
+        if from == peer {
+            a.set_nodelay(true)?;
+            b.set_nodelay(true)?;
+            return Ok((a, b));
+        }
+    }
+}
+pub struct Chain {
+    pub exit: Hop,
+    first: Hop,
+    _bridges: Vec<Bridge>,
+}
+impl Chain {
+    pub fn fragment(ways: dns::Ways, tricks: Tricks) -> Arc<Self> {
+        let first = Hop(Arc::new(Leg::Direct(ways)));
+        let exit = Hop(Arc::new(Leg::Fragment(first.clone(), tricks)));
+        Arc::new(Self { first, exit, _bridges: vec![] })
+    }
+    pub async fn open(
+        plan: &Plan,
+        ways: dns::Ways,
+        data: &Path,
+        psiphon: Option<External>,
+    ) -> Result<Arc<Self>, String> {
+        let [direct, remote] = dns::Client::both(&plan.settings, &ways)?;
+        let servers = [remote, direct];
+        let raw = Hop(Arc::new(Leg::Direct(ways)));
+        let mut bridges = Vec::new();
+        let mut first = raw.clone();
+        let mut last = raw;
+        for (i, key) in [&plan.first, &plan.last].into_iter().filter(|key| !key.is_empty()).enumerate() {
+            let nested = i == 1;
+            let mut s = plan.settings.clone();
+            if nested && plan.first != "fragment" {
+                s["wireguard-noise"] = Value::Null;
+            }
+            if nested && plan.first == "fragment" {
+                s["tls-tricks"] = Value::Null;
+            }
+            let layer = match key.as_str() {
+                "fragment" => {
+                    Leg::Fragment(first.clone(), Tricks::from_settings(&s, true)?)
+                }
+                "profile" => {
+                    let entries = crate::config::hops(&plan.config)?;
+                    let mut leg = None;
+                    for entry in entries.iter().rev() {
+                        let inner = nested || leg.is_some();
+                        if let Some(leg) = leg.take() {
+                            first = Hop(Arc::new(leg));
+                            s["wireguard-noise"] = Value::Null;
+                        }
+                        leg = Some(match kind(entry) {
+                            Kind::OpenVpn => {
+                                let noise = if inner { None } else { crate::noise::from_settings(&s)? };
+                                let (link, mtu) = openvpn::open(entry, first.clone(), servers.clone(), noise).await?;
+                                Leg::Ip(IpLink::new(link, mtu))
+                            }
+                            Kind::Ip => {
+                                let place = warp_link::Place { hop: first.clone(), settings: Arc::new(s.clone()), servers: servers.clone(), store: data.join("warp.json"), nested: inner };
+                                Leg::Ip(IpLink::new(warp_link::endpoint(entry, place).await?, warp_link::endpoint_mtu(entry, &s)?))
+                            }
+                            Kind::Psiphon => {
+                                let open = psiphon.as_ref().ok_or("Psiphon is unavailable")?;
+                                if inner {
+                                    bridges.push(Bridge::start(first.clone(), servers.clone()).await.map_err(other_string)?);
+                                }
+                                let region = entry["egress_region"].as_str().unwrap_or("").to_string();
+                                Leg::Psiphon(open(bridges.last().filter(|_| inner).map(|b| b.url.clone()), Some(region)).await?)
+                            }
+                            Kind::Proxy => {
+                                let fixed = proxy::outbound(entry, &s)?;
+                                let mut way = outbound(&fixed, &first, &servers, &s).await?;
+                                if let Some(v) = &fixed.download {
+                                    way.download = Some(Box::new(outbound(v, &first, &servers, &s).await?));
+                                }
+                                Leg::Fixed(fixed.client, way)
+                            }
+                        });
+                    }
+                    leg.ok_or("Select one proxy or endpoint")?
+                }
+                "argo" => {
+                    let servers = servers.clone();
+                    let reach = argo::Reach {
+                        dial: first.dial(),
+                        lookup: Arc::new(move |name| {
+                            let servers = servers.clone();
+                            Box::pin(async move { dns::lookup(&servers, &name).await })
+                        }),
+                    };
+                    let files = argo::Files {
+                        list: data.join("argo_server_list"),
+                        warp: data.join("warp.json"),
+                    };
+                    let mut options = argo::Options::from_settings(&s)?;
+                    if nested {
+                        options.nested(&plan.first)?;
+                    }
+                    let session = argo::connect(&options, &reach, &files).await?;
+                    let weak = Arc::downgrade(&session);
+                    tokio::spawn(async move {
+                        let mut wait = 60;
+                        loop {
+                            tokio::time::sleep(Duration::from_secs(wait)).await;
+                            let Some(session) = weak.upgrade() else { break };
+                            wait = if session
+                                .say("keepalive", Duration::from_secs(30))
+                                .await
+                                .is_ok()
+                            {
+                                900
+                            } else {
+                                60
+                            };
+                        }
+                    });
+                    Leg::Argo(session)
+                }
+                "warp" | "warp_masque" => {
+                    let file = if nested && plan.first.starts_with("warp") {
+                        "warp-inner.json"
+                    } else {
+                        "warp.json"
+                    };
+                    let (path, masque) = (data.join(file), key == "warp_masque");
+                    let inner = nested && plan.first != "fragment";
+                    IpLink::kept(warp_link::warp_mtu(&s)?, &first, &s, move |hop, s| {
+                        let mut store = warp_link::Store::open(path.clone());
+                        async move { warp_link::via(&s, masque, &mut store, &hop, inner).await }
+                    }).await?
+                }
+                "proton" => {
+                    IpLink::kept(warp_link::mtu(&s, &Value::Null, 1280)?, &first, &s, |hop, s| async move {
+                        warp_link::proton_via(&s, &hop).await
+                    }).await?
+                }
+                "psiphon" => {
+                    let open = psiphon.as_ref().ok_or("Psiphon is unavailable")?;
+                    if nested {
+                        bridges.push(Bridge::start(first.clone(), servers.clone()).await.map_err(other_string)?);
+                    }
+                    Leg::Psiphon(open(bridges.last().filter(|_| nested).map(|b| b.url.clone()), None).await?)
+                }
+                "mhr" if nested => continue,
+                _ => return Err(format!("Unsupported chain profile: {key}")),
+            };
+            last = Hop(Arc::new(layer));
+            if !nested {
+                first = last.clone();
+            }
+        }
+        Ok(
+            Arc::new(Self {
+                first,
+                exit: last,
+                _bridges: bridges,
+            }),
+        )
+    }
+    pub async fn goodbye(&self) {
+        for h in [&self.exit, &self.first] {
+            if let Leg::Argo(session) = &*h.0 {
+                let _ = session.say("disconnect", Duration::from_secs(3)).await;
+            }
+            if Arc::ptr_eq(&self.first.0, &self.exit.0) {
+                break;
+            }
+        }
+    }
+}
+async fn outbound(
+    p: &Fixed,
+    first: &Hop,
+    servers: &[Arc<dns::Client>; 2],
+    s: &Value,
+) -> Result<Outbound, String> {
+    let ips = match p.server.parse::<IpAddr>() {
+        Ok(ip) => vec![ip],
+        Err(_) => dns::lookup(servers, &p.server).await?,
+    };
+    let mut tls = p.tls.clone();
+    if let Some(tls) = &mut tls {
+        tls.ech = match &p.ech {
+            Ech::Off => None,
+            Ech::Config(v) => Some(v.clone()),
+            Ech::Lookup(name) => Some(servers[0].ech(name).await?),
+        };
+    }
+    let mut way = Outbound::new(
+        ips.into_iter().map(|ip| SocketAddr::new(ip, p.port)).collect(),
+        tls,
+        p.transport.clone(),
+        first.dial(),
+    );
+    way.chain = Some(first.clone());
+    way.udp_noise = crate::noise::from_settings(s)?.map(Arc::new);
+    Ok(way)
+}
+fn other_string(e: io::Error) -> String {
+    e.to_string()
+}
+/// Only Psiphon needs a SOCKS adapter. A random password protects the loopback listener.
+struct Bridge {
+    url: String,
+    task: tokio::task::JoinHandle<()>,
+}
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        self.task.abort()
+    }
+}
+impl Bridge {
+    async fn start(hop: Hop, servers: [Arc<dns::Client>; 2]) -> io::Result<Self> {
+        let l = TcpListener::bind("127.0.0.1:0").await?;
+        let mut random = [0; 24];
+        getrandom::fill(&mut random).map_err(other)?;
+        let key: String = random.iter().map(|x| format!("{x:02x}")).collect();
+        let url = format!("socks5://jiyu:{key}@{}", l.local_addr() ?);
+        let task = tokio::spawn(async move {
+            let mut peers = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    accepted = l.accept(), if peers.len() < 256 => {
+                        let Ok((mut sock, _)) = accepted else { break };
+                        let (key, hop, servers) = (key.clone(), hop.clone(), servers.clone());
+                        peers.spawn(async move {
+                            let Ok(Ok(to)) = tokio::time::timeout(Duration::from_secs(15), socks_target(&mut sock, &key, &servers)).await else { return };
+                            if sock.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.is_ok() {
+                                let _ = hop.tcp(sock, to).await;
+                            }
+                        });
+                    }
+                    _ = peers.join_next(), if !peers.is_empty() => {}
+                }
+            }
+        });
+        Ok(Self { url, task })
+    }
+}
+async fn sized(s: &mut TcpStream) -> io::Result<Vec<u8>> {
+    let mut b = vec![0; s.read_u8().await? as usize];
+    s.read_exact(&mut b).await?;
+    Ok(b)
+}
+async fn socks_target(
+    s: &mut TcpStream,
+    key: &str,
+    servers: &[Arc<dns::Client>; 2],
+) -> io::Result<SocketAddr> {
+    if s.read_u8().await? != 5 || !sized(s).await?.contains(&2) {
+        return Err(other("SOCKS authentication required"));
+    }
+    s.write_all(&[5, 2]).await?;
+    if s.read_u8().await? != 1 || sized(s).await? != b"jiyu"
+        || sized(s).await? != key.as_bytes()
+    {
+        return Err(other("Invalid SOCKS credentials"));
+    }
+    s.write_all(&[1, 0]).await?;
+    let mut h = [0; 4];
+    s.read_exact(&mut h).await?;
+    if h[..3] != [5, 1, 0] {
+        return Err(other("Expected CONNECT"));
+    }
+    let ip = match h[3] {
+        1 => IpAddr::V4(s.read_u32().await?.into()),
+        4 => IpAddr::V6(s.read_u128().await?.into()),
+        3 => {
+            let name = String::from_utf8(sized(s).await?).map_err(other)?;
+            *dns::lookup(servers, &name)
+                .await
+                .map_err(other)?
+                .first()
+                .ok_or_else(|| other("No address"))?
+        }
+        _ => return Err(other("Invalid address")),
+    };
+    Ok(SocketAddr::new(ip, s.read_u16().await?))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tokio::io::AsyncReadExt;
+    use base64::Engine;
+    use boringtun::{
+        noise::{Tunn, TunnResult},
+        x25519::{StaticSecret, PublicKey},
+    };
+    #[test]
+    fn direction_and_validation() {
+        for (status, field) in [
+            ("unblocker", "unblocker"),
+            ("extra_security", "extra-security"),
+        ] {
+            for &(mode, _) in chain_modes(status) {
+                let mut s = json!(
+                    { "chain-status" : status, "builtin-profile" : "warp_masque" }
+                );
+                let selected = json!(
+                    { "outbounds" : [{ "type" : "trojan", "server" : "127.0.0.1",
+                    "server_port" : 444, "password" : "test" }] }
+                )
+                    .to_string();
+                s[field] = json!({ "mode" : mode, "profile" : { "config" : selected } });
+                let p = Plan::new(&s, "unused").unwrap();
+                let expected = if status == "unblocker" {
+                    (mode, "warp_masque")
+                } else {
+                    ("warp_masque", mode)
+                };
+                assert_eq!((p.first.as_str(), p.last.as_str()), expected);
+                if mode == "profile" {
+                    assert_eq!(p.config, selected)
+                }
+            }
+        }
+        for mode in ["fragment", "unknown", "profile"] {
+            let s = json!(
+                { "chain-status" : "extra_security", "extra-security" : { "mode" : mode }
+                }
+            );
+            assert!(Plan::new(& s, "").is_err());
+        }
+    }
+    /// The test peer only accepts WireGuard datagrams inside a Trojan UDP stream.
+    /// No UDP listener exists at the advertised endpoint.
+    #[tokio::test]
+    async fn proton_over_trojan_both_directions() {
+        for (status, field, main, hop) in [
+            ("extra_security", "extra-security", "", "proton"),
+            ("unblocker", "unblocker", "proton", "profile"),
+        ] {
+            tokio::time::timeout(
+                    Duration::from_secs(8),
+                    async {
+                        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                        let config = json!(
+                            { "outbounds" : [{ "type" : "trojan", "server" : "127.0.0.1",
+                            "server_port" : tcp.local_addr().unwrap().port(), "password"
+                            : "test" }] }
+                        )
+                            .to_string();
+                        let client = [5; 32];
+                        let server = [6; 32];
+                        let key = |k: [u8; 32]| {
+                            base64::engine::general_purpose::STANDARD.encode(k)
+                        };
+                        let mut s = json!(
+                            { "chain-status" : status, "builtin-profile" : main, "proton"
+                            : { "private-key" : key(client), "protocol" :
+                            "wireguard-udp", "udp-port" : 4000, "servers" : [{
+                            "public-key" : key(PublicKey::from(&
+                            StaticSecret::from(server)).to_bytes()), "udp-ip" :
+                            "192.0.2.1" }] } }
+                        );
+                        s[field] = json!(
+                            { "mode" : hop, "profile" : { "config" : config } }
+                        );
+                        let plan = Plan::new(&s, &config).unwrap();
+                        let (send, mut outgoing) = mpsc::channel::<Vec<u8>>(crate::stack::PACKET_QUEUE);
+                        let (incoming, rx) = mpsc::channel(crate::stack::PACKET_QUEUE);
+                        let far = Stack::new(
+                            &[("10.2.0.1".parse().unwrap(), 32)],
+                            1280,
+                            "10.2.0.1".parse().unwrap(),
+                            send,
+                            rx,
+                        );
+                        let listen = far.listen(80).unwrap();
+                        let peer = tokio::spawn(async move {
+                            let (mut socket, _) = tcp.accept().await.unwrap();
+                            let mut header = [0; 68];
+                            socket.read_exact(&mut header).await.unwrap();
+                            assert_eq!(header[58], 3);
+                            let mut tunnel = Tunn::new(
+                                    StaticSecret::from(server),
+                                    PublicKey::from(&StaticSecret::from(client)),
+                                    None,
+                                    None,
+                                    5,
+                                    None,
+                                )
+                                .unwrap();
+                            let mut out = vec![0; 65536];
+                            let (mut read, mut write) = socket.into_split();
+                            let (raw, mut input) = mpsc::channel(16);
+                            tokio::spawn(async move {
+                                loop {
+                                    let mut h = [0; 11];
+                                    if read.read_exact(&mut h).await.is_err() {
+                                        break;
+                                    }
+                                    assert_eq!(& h[..7],& [1, 192, 0, 2, 1, 15, 160]);
+                                    let mut d = vec![
+                                        0; u16::from_be_bytes([h[7], h[8]]) as usize
+                                    ];
+                                    read.read_exact(&mut d).await.unwrap();
+                                    if raw.send(d).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            });
+                            loop {
+                                let datagram = tokio::select! {
+                                    Some(d) = input.recv() => match tunnel.decapsulate(None,&
+                                    d,& mut out) { TunnResult::WriteToNetwork(b) => b.to_vec(),
+                                    TunnResult::WriteToTunnelV4(p, _) => { let ip =
+                                    packet::parse(p).unwrap(); if ip.flow.protocol ==
+                                    packet::UDP { let response = packet::udp(ip.flow.dst, ip
+                                    .flow.dst_port, ip.flow.src, ip.flow.src_port, ip.payload)
+                                    .unwrap(); match tunnel.encapsulate(& response,& mut out) {
+                                    TunnResult::WriteToNetwork(b) => b.to_vec(), _ => continue }
+                                    } else { incoming.send(p.to_vec()).await.unwrap(); continue } } _
+                                    => continue }, Some(p) = outgoing.recv() => match tunnel
+                                    .encapsulate(& p,& mut out) { TunnResult::WriteToNetwork(b)
+                                    => b.to_vec(), _ => continue }, else => break,
+                                };
+                                write.write_all(&[1, 192, 0, 2, 1, 15, 160]).await.unwrap();
+                                write.write_u16(datagram.len() as u16).await.unwrap();
+                                write.write_all(b"\r\n").await.unwrap();
+                                write.write_all(&datagram).await.unwrap();
+                            }
+                        });
+                        let c = Chain::open(
+                                &plan,
+                                dns::Ways::plain(),
+                                Path::new("."),
+                                None,
+                            )
+                            .await
+                            .unwrap();
+                        let q = crate::ech::query("a.test", 1, 123);
+                        assert_eq!(
+                            c.exit.dns("10.2.0.1:53".parse().unwrap(),& q). await
+                            .unwrap(), q
+                        );
+                        let (mut app, pipe) = tokio::io::duplex(128);
+                        let relay = tokio::spawn(async move {
+                            c.exit.tcp(pipe, "10.2.0.1:80".parse().unwrap()).await
+                        });
+                        let mut remote = listen.await.unwrap();
+                        app.write_all(b"get").await.unwrap();
+                        let mut bytes = [0; 3];
+                        remote.read_exact(&mut bytes).await.unwrap();
+                        assert_eq!(& bytes, b"get");
+                        remote.write_all(b"yes").await.unwrap();
+                        app.read_exact(&mut bytes).await.unwrap();
+                        assert_eq!(& bytes, b"yes");
+                        relay.abort();
+                        peer.abort();
+                    },
+                )
+                .await
+                .unwrap()
+        }
+    }
+}
+
+#[cfg(test)]
+mod bridge_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn psiphon_adapter_authenticates_and_relays_tcp() {
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = target.local_addr().unwrap();
+        let bridge = Bridge::start(Hop::plain(), dns::Client::both(&json!({}), &dns::Ways::plain()).unwrap()).await.unwrap();
+        let (prefix, listen) = bridge.url.split_once('@').unwrap();
+        let listen: SocketAddr = listen.parse().unwrap();
+        let secret = prefix.strip_prefix("socks5://jiyu:").unwrap();
+        let mut bad = TcpStream::connect(listen).await.unwrap();
+        bad.write_all(&[5, 1, 0]).await.unwrap();
+        assert_eq!(bad.read(&mut [0; 2]).await.unwrap(), 0);
+        let mut stream = TcpStream::connect(listen).await.unwrap();
+        stream.write_all(&[5, 1, 2]).await.unwrap();
+        assert_eq!(stream.read_u16().await.unwrap(), 0x502);
+        stream.write_all(b"\x01\x04jiyu").await.unwrap();
+        stream.write_u8(secret.len() as u8).await.unwrap();
+        stream.write_all(secret.as_bytes()).await.unwrap();
+        assert_eq!(stream.read_u16().await.unwrap(), 0x100);
+        stream.write_all(&[5, 1, 0, 1, 127, 0, 0, 1]).await.unwrap();
+        stream.write_u16(addr.port()).await.unwrap();
+        let mut response = [0; 10];
+        stream.read_exact(&mut response).await.unwrap();
+        assert_eq!(response[..2], [5, 0]);
+        let (mut remote, _) = target.accept().await.unwrap();
+        stream.write_all(b"ok").await.unwrap();
+        assert_eq!(remote.read_u16().await.unwrap(), u16::from_be_bytes(*b"ok"));
+        remote.write_all(b"hi").await.unwrap();
+        assert_eq!(stream.read_u16().await.unwrap(), u16::from_be_bytes(*b"hi"));
+        drop(bridge);
+        tokio::task::yield_now().await;
+        assert!(TcpStream::connect(listen).await.is_err());
+    }
+}

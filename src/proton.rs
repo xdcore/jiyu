@@ -1,15 +1,9 @@
-//! Proton VPN, spoken to as its Windows app in Rust (crate::proton_api) or, where that does not run, by the
-//! core (hiddify-core hcore/proton.go), as
-//! the current app does it (hiddify-app-main lib/features/proton/notifier/proton_notifier.dart): SRP login
-//! with Proton's CAPTCHA (crate::captcha) and 2FA, the plan's servers (the last list kept), the device's
-//! certified WireGuard key, tests, and the Proton profile's options. The account is kept in a file of its
-//! own, never with the settings.
+//! Proton VPN account, server selection, certificates and tests for the desktop UI.
 
-use crate::core::Core;
 use crate::proton_api;
 use crate::core::hcore::{
-    ProtonCertificateRequest, ProtonLoginRequest, ProtonLoginResponse, ProtonLoginState, ProtonPhysicalServer, ProtonServer,
-    ProtonServersRequest, ProtonServersResponse, ProtonSession, ProtonTestRequest, ProtonTestResponse, ProtonTestResult, ProtonTwoFactorRequest,
+    ProtonLoginResponse, ProtonLoginState, ProtonPhysicalServer, ProtonServer,
+    ProtonServersResponse, ProtonSession, ProtonTestResult,
 };
 use crate::store::{self, Settings};
 use prost::Message;
@@ -210,6 +204,7 @@ pub struct State {
     pub tests: HashMap<String, ProtonTestResult>,
     pub testing: HashSet<String>,
     pub test_running: bool,
+    test_revision: usize,
     /// countries and servers opened or closed against their default (a country opens when it has the pick)
     pub toggled: HashSet<String>,
     // the login under way: the password stays in memory for it only
@@ -226,8 +221,8 @@ impl State {
     }
 
     /// What the page shows of a call under way: the page is redrawn when it changes.
-    pub fn snapshot(&self) -> (bool, bool, bool, String, bool, usize, String) {
-        (self.busy, self.captcha, self.need_two_factor, self.error.clone(), self.test_running, self.servers.len(), self.account.server.clone())
+    pub fn snapshot(&self) -> (bool, bool, bool, String, bool, usize, String, usize) {
+        (self.busy, self.captcha, self.need_two_factor, self.error.clone(), self.test_running, self.servers.len(), self.account.server.clone(), self.test_revision)
     }
 
     fn save(&mut self) {
@@ -327,7 +322,7 @@ impl State {
         for server in &self.servers {
             let picked = server.id == selected;
             // the test opens real tunnels: a server it could not tunnel through is down from here
-            if hide_failed && !picked && self.tests.get(&server.id).is_some_and(|r| r.latency_ms < 0) {
+            if hide_failed && !picked && !self.testing.contains(&server.id) && self.tests.get(&server.id).is_some_and(|r| r.latency_ms < 0) {
                 continue;
             }
             // a location with no entry for the picked protocol cannot connect with it
@@ -420,17 +415,6 @@ impl State {
     }
 }
 
-/// A call to the core, after giving it settings: it reaches Proton's API by the settings it was given last.
-async fn call<T, F, Fut>(core: &Core, settings: &Settings, f: F) -> Result<T, String>
-where
-    F: FnOnce(crate::core::hcore::core_client::CoreClient<tonic::transport::Channel>) -> Fut,
-    Fut: std::future::Future<Output = Result<tonic::Response<T>, tonic::Status>>,
-{
-    core.apply(settings).await?;
-    let (client, _busy) = core.client().await?;
-    f(client).await.map(|r| r.into_inner()).map_err(|e| e.message().to_string())
-}
-
 /// Starts a login; its password stays in memory until the login is done.
 pub fn begin_login(shared: &Shared, username: &str, password: &str) {
     let mut st = shared.lock().unwrap();
@@ -440,11 +424,11 @@ pub fn begin_login(shared: &Shared, username: &str, password: &str) {
 }
 
 /// Logs in (begin_login first), through as many CAPTCHAs as Proton asks for.
-pub async fn login(core: &Core, shared: &Shared, settings: &Settings) {
-    let mut captcha = login_once(core, shared, settings, "").await;
+pub async fn login(shared: &Shared, settings: &Settings) {
+    let mut captcha = login_once(shared, settings, "").await;
     while let Some(url) = captcha {
         captcha = match crate::captcha::solve(&url).await {
-            Ok(Some(token)) => login_once(core, shared, settings, &token).await,
+            Ok(Some(token)) => login_once(shared, settings, &token).await,
             other => {
                 let mut st = shared.lock().unwrap();
                 st.forget_login();
@@ -457,46 +441,36 @@ pub async fn login(core: &Core, shared: &Shared, settings: &Settings) {
 }
 
 /// One login call; the CAPTCHA page's URL when Proton asks for one first.
-async fn login_once(core: &Core, shared: &Shared, settings: &Settings, captcha_token: &str) -> Option<String> {
-    let request = {
+async fn login_once(shared: &Shared, settings: &Settings, captcha_token: &str) -> Option<String> {
+    let (username, password, session) = {
         let mut st = shared.lock().unwrap();
         (st.busy, st.captcha, st.need_two_factor) = (true, false, false);
         st.error.clear();
-        ProtonLoginRequest {
-            username: st.username.clone(),
-            password: st.password.clone(),
-            // none of the Android app's: the core speaks as Proton's Windows app
-            session: Some(st.pending.clone().unwrap_or_default()),
-            captcha_token: captcha_token.into(),
-            tls_fingerprint: settings.tls_fingerprint.clone(),
-            device_frame: String::new(),
-        }
+        (st.username.clone(), st.password.clone(), st.pending.clone())
     };
-    let response = if let Some(way) = proton_api::runs(settings, request.session.as_ref()) {
-        Ok(proton_api::login(&request.username, &request.password, request.session.as_ref(), &request.captcha_token, way).await)
-    } else {
-        call(core, settings, |mut c| async move { c.proton_login(request).await }).await
+    let response = match proton_api::way(settings) {
+        Ok(way) => Ok(proton_api::login(&username, &password, session.as_ref(), captcha_token, way).await),
+        Err(error) => Err(error),
     };
-    answer(core, shared, settings, response).await
+    answer(shared, settings, response).await
 }
 
 /// Sends the authenticator app's code after a login that asked for it.
-pub async fn two_factor(core: &Core, shared: &Shared, settings: &Settings, code: &str) {
-    let request = {
+pub async fn two_factor(shared: &Shared, settings: &Settings, code: &str) {
+    let session = {
         let mut st = shared.lock().unwrap();
         (st.busy, st.need_two_factor) = (true, true);
         st.error.clear();
-        ProtonTwoFactorRequest { session: st.pending.clone(), code: code.trim().into(), tls_fingerprint: settings.tls_fingerprint.clone() }
+        st.pending.clone()
     };
-    let response = if let Some(way) = proton_api::runs(settings, request.session.as_ref()) {
-        Ok(proton_api::two_factor(request.session.as_ref(), &request.code, way).await)
-    } else {
-        call(core, settings, |mut c| async move { c.proton_two_factor(request).await }).await
+    let response = match proton_api::way(settings) {
+        Ok(way) => Ok(proton_api::two_factor(session.as_ref(), code.trim(), way).await),
+        Err(error) => Err(error),
     };
-    answer(core, shared, settings, response).await;
+    answer(shared, settings, response).await;
 }
 
-async fn answer(core: &Core, shared: &Shared, settings: &Settings, response: Result<ProtonLoginResponse, String>) -> Option<String> {
+async fn answer(shared: &Shared, settings: &Settings, response: Result<ProtonLoginResponse, String>) -> Option<String> {
     {
         let mut st = shared.lock().unwrap();
         st.busy = false;
@@ -540,14 +514,14 @@ async fn answer(core: &Core, shared: &Shared, settings: &Settings, response: Res
             }
         }
     }
-    load_servers(core, shared, settings).await;
+    load_servers(shared, settings).await;
     None
 }
 
 /// Fetches the plan's servers, as the Windows app does at every start. Proton's API is filtered on some
 /// networks: until a fetch works, the list the last good one kept is shown (saved_at).
-pub async fn load_servers(core: &Core, shared: &Shared, settings: &Settings) {
-    let request = {
+pub async fn load_servers(shared: &Shared, settings: &Settings) {
+    let session = {
         let mut st = shared.lock().unwrap();
         if !st.account.signed_in() || st.busy {
             return;
@@ -555,12 +529,11 @@ pub async fn load_servers(core: &Core, shared: &Shared, settings: &Settings) {
         st.read_cache();
         st.busy = true;
         st.error.clear();
-        ProtonServersRequest { session: Some(st.account.session()), tls_fingerprint: settings.tls_fingerprint.clone() }
+        st.account.session()
     };
-    let response = if let Some(way) = proton_api::runs(settings, request.session.as_ref()) {
-        Ok(proton_api::servers(request.session.as_ref(), way).await)
-    } else {
-        call(core, settings, |mut c| async move { c.proton_servers(request).await }).await
+    let response = match proton_api::way(settings) {
+        Ok(way) => Ok(proton_api::servers(Some(&session), way).await),
+        Err(error) => Err(error),
     };
     {
         let mut st = shared.lock().unwrap();
@@ -596,25 +569,24 @@ pub async fn load_servers(core: &Core, shared: &Shared, settings: &Settings) {
         response.session = None; // no tokens in it
         let _ = std::fs::write(cache_file(), response.encode_to_vec());
     }
-    renew_certificate(core, shared, settings).await; // as the Windows app does once signed in, and when due
+    renew_certificate(shared, settings).await; // as the Windows app does once signed in, and when due
 }
 
 /// Has Proton certify the device's key when there is no certificate or it is due for renewal
 /// (ConnectionCertificateManager.IsToRequest).
 // shortcut: renewed when Settings > Proton opens, at a test and at connect only; a tunnel kept up past the expiration drops
-async fn renew_certificate(core: &Core, shared: &Shared, settings: &Settings) {
-    let request = {
+async fn renew_certificate(shared: &Shared, settings: &Settings) {
+    let (session, key) = {
         let st = shared.lock().unwrap();
         let due = st.account.certificate_refresh <= now();
         if !st.account.signed_in() || (!due && !st.account.wireguard_key.is_empty()) {
             return;
         }
-        ProtonCertificateRequest { session: Some(st.account.session()), tls_fingerprint: settings.tls_fingerprint.clone(), key: st.account.key.clone() }
+        (st.account.session(), st.account.key.clone())
     };
-    let response = if let Some(way) = proton_api::runs(settings, request.session.as_ref()) {
-        Ok(proton_api::certificate(request.session.as_ref(), &request.key, way).await)
-    } else {
-        call(core, settings, |mut c| async move { c.proton_certificate(request).await }).await
+    let response = match proton_api::way(settings) {
+        Ok(way) => Ok(proton_api::certificate(Some(&session), &key, way).await),
+        Err(error) => Err(error),
     };
     let mut st = shared.lock().unwrap();
     let response = match response {
@@ -644,7 +616,7 @@ async fn renew_certificate(core: &Core, shared: &Shared, settings: &Settings) {
 
 /// The Proton profile's options for the core (HiddifyOptions.proton), its certificate renewed first when
 /// due; the message for the user when it cannot connect.
-pub async fn connection_options(core: &Core, shared: &Shared, settings: &Settings) -> Result<Value, String> {
+pub async fn connection_options(shared: &Shared, settings: &Settings) -> Result<Value, String> {
     const PICK: &str = "Proton: sign in and pick a server in Settings > Proton";
     {
         let st = shared.lock().unwrap();
@@ -652,7 +624,7 @@ pub async fn connection_options(core: &Core, shared: &Shared, settings: &Setting
             return Err(PICK.into());
         }
     }
-    renew_certificate(core, shared, settings).await;
+    renew_certificate(shared, settings).await;
     let mut st = shared.lock().unwrap();
     if st.account.certificate_expiration <= now() {
         let why = if st.error.is_empty() { String::new() } else { format!(": {}", st.error) };
@@ -678,11 +650,8 @@ pub async fn connection_options(core: &Core, shared: &Shared, settings: &Setting
     Ok(st.profile_options(settings, servers))
 }
 
-/// Opens a real tunnel to each server with the settings' protocol and port, as the connect builds it: in
-/// Rust (jiyu_net::proton::test), or with a chain or the TLS tricks' TCP fragments the core's (rpc
-/// ProtonTest). only tests those servers and merges their results into the last ones; None tests every
-/// server and replaces them.
-pub async fn test(core: &Core, shared: &Shared, settings: &Settings, only: Option<Vec<String>>) {
+/// Measure the selected Proton servers independently of the VPN chain.
+pub async fn test(shared: &Shared, settings: &Settings, only: Option<Vec<String>>) {
     let protocol = settings.proton.protocol.as_str();
     let servers = {
         let mut st = shared.lock().unwrap();
@@ -704,59 +673,50 @@ pub async fn test(core: &Core, shared: &Shared, settings: &Settings, only: Optio
         st.error.clear(); // the last test's error is not this one's
         list.into_iter().map(|s| s.1).collect::<Vec<Value>>()
     };
-    renew_certificate(core, shared, settings).await;
+    renew_certificate(shared, settings).await;
     let options = shared.lock().unwrap().profile_options(settings, servers);
     let mut rust_settings: Value = serde_json::from_str(&settings.core_json(false)).unwrap_or_default();
-    rust_settings["proton"] = options.clone();
-    let response = match jiyu_net::proton::test(&rust_settings).await {
-        Ok((tested, error)) => {
-            let ids = options["servers"].as_array().into_iter().flatten().map(|s| s["id"].as_str().unwrap_or("").to_string());
-            let results = ids
-                .zip(tested)
-                .map(|(id, t)| ProtonTestResult {
-                    id,
-                    latency_ms: t.latency_ms.map_or(-1, |ms| ms as i32),
-                    protocols: t.protocols.into_iter().map(String::from).collect(),
-                })
-                .collect();
-            Ok(ProtonTestResponse { results, error: if error.is_empty() { error } else { format!("Proton test: no server worked: {error}") } })
-        }
-        Err(_) => {
-            let request = ProtonTestRequest { options: options.to_string() };
-            call(core, settings, |mut c| async move { c.proton_test(request).await }).await
-        }
+    rust_settings["proton"] = options;
+    rust_settings["chain-status"] = "off".into();
+    let options = &rust_settings["proton"];
+    let report = |index: usize, t: &jiyu_net::proton::Tested| {
+        let id = options["servers"][index]["id"].as_str().unwrap_or("").to_string();
+        let mut st = shared.lock().unwrap();
+        st.testing.remove(&id);
+        st.tests.insert(id.clone(), ProtonTestResult {
+            id,
+            latency_ms: t.latency_ms.map_or(-1, |ms| ms as i32),
+            protocols: t.protocols.iter().map(|p| p.to_string()).collect(),
+        });
+        st.test_revision += 1;
     };
+    let response = jiyu_net::proton::test_progress(&rust_settings, report).await;
     let mut st = shared.lock().unwrap();
     st.test_running = false;
     st.testing.clear();
     match response {
-        Ok(r) => {
-            if !r.error.is_empty() {
-                st.error = r.error;
-            }
+        Ok((_, error)) => {
             if only.is_none() {
-                st.tests.clear();
+                let ids: HashSet<_> = options["servers"].as_array().into_iter().flatten().filter_map(|s| s["id"].as_str()).collect();
+                st.tests.retain(|id, _| ids.contains(id.as_str()));
             }
-            st.tests.extend(r.results.into_iter().map(|r| (r.id.clone(), r)));
+            if !error.is_empty() {
+                st.error = format!("Proton test: no server worked: {error}");
+            }
         }
         Err(e) => st.error = e,
     }
 }
 
 /// Signs out at Proton, then here whatever Proton answered (a session that no longer opens included).
-pub async fn logout(core: &Core, shared: &Shared, settings: &Settings) {
+pub async fn logout(shared: &Shared, settings: &Settings) {
     let session = {
         let mut st = shared.lock().unwrap();
         st.busy = true;
         st.account.signed_in().then(|| st.account.session())
     };
-    if let Some(session) = session {
-        let request = ProtonServersRequest { session: Some(session), tls_fingerprint: settings.tls_fingerprint.clone() };
-        if let Some(way) = proton_api::runs(settings, request.session.as_ref()) {
-            let _ = proton_api::logout(request.session.as_ref(), way).await;
-        } else {
-            let _ = call(core, settings, |mut c| async move { c.proton_logout(request).await }).await;
-        }
+    if let (Some(session), Ok(way)) = (session, proton_api::way(settings)) {
+        let _ = proton_api::logout(Some(&session), way).await;
     }
     shared.lock().unwrap().sign_out_here();
 }

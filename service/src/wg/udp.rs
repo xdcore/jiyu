@@ -13,8 +13,6 @@ const BYTES: usize = 65_000;
 /// Reads at once, each of what UDP GRO may join. Memory is the kernel's to give: only what is written to
 const SLOTS: usize = 32;
 const SLOT: usize = 1 << 16;
-/// What may wait in the socket, as wireguard-go: a burst of a fast line, not a limit to memory in use
-const BUFFER: libc::c_int = 7 << 20;
 
 /// A control message with one int or u16 in it, aligned as the kernel wants.
 #[repr(C, align(8))]
@@ -29,11 +27,7 @@ fn set(fd: RawFd, level: libc::c_int, name: libc::c_int, value: libc::c_int) -> 
 /// Readies a socket for batches; a kernel without UDP GRO gives the messages one by one.
 pub fn ready(fd: RawFd) {
     set(fd, SOL_UDP, UDP_GRO, 1);
-    for (forced, plain) in [(libc::SO_RCVBUFFORCE, libc::SO_RCVBUF), (libc::SO_SNDBUFFORCE, libc::SO_SNDBUF)] {
-        if !set(fd, libc::SOL_SOCKET, forced, BUFFER) {
-            set(fd, libc::SOL_SOCKET, plain, BUFFER);
-        }
-    }
+    jiyu_net::warp_link::roomy(&fd);
 }
 
 /// How many of `lengths`, from the first, one send takes: of one length, but the last may be shorter.

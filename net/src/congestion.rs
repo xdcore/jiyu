@@ -1,0 +1,132 @@
+//! Hysteria's Brutal for quinn: as fast as the user said, whatever is lost (sing-quic's hysteria/congestion); and until
+//! the server has answered what it takes, or when it says so, BBR.
+
+use quinn::congestion::{Bbr, BbrConfig, Controller, ControllerFactory};
+use quinn_proto::RttEstimator;
+use std::any::Any;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+/// The seconds the losses are counted over
+const SLOTS: u64 = 5;
+/// Bytes sent before the losses say anything
+const SAMPLE: u64 = 50 * 1200;
+/// As much as half again is sent for what is lost, no more
+const LEAST: f64 = 0.8;
+
+/// Bytes a second; 0: BBR.
+#[derive(Clone, Default)]
+pub struct Rate(Arc<AtomicU64>);
+
+impl Rate {
+    pub fn set(&self, bytes: u64) {
+        self.0.store(bytes, Ordering::Relaxed);
+    }
+}
+
+impl ControllerFactory for Rate {
+    fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
+        let bbr = Arc::new(BbrConfig::default()).build(now, current_mtu).into_any().downcast().expect("BBR's own");
+        Box::new(Brutal { rate: (*self).clone(), bbr: *bbr, start: now, slots: [(0, 0, 0); SLOTS as usize], kept: 1.0, rtt: 0.0, mtu: current_mtu.into() })
+    }
+}
+
+#[derive(Clone)]
+struct Brutal {
+    rate: Rate,
+    bbr: Bbr,
+    start: Instant,
+    /// a second, the bytes that arrived in it, and those lost
+    slots: [(u64, u64, u64); SLOTS as usize],
+    /// the part that arrives
+    kept: f64,
+    rtt: f64,
+    mtu: u64,
+}
+
+impl Brutal {
+    fn count(&mut self, now: Instant, arrived: u64, lost: u64) {
+        let second = now.duration_since(self.start).as_secs();
+        let slot = &mut self.slots[(second % SLOTS) as usize];
+        if slot.0 != second {
+            *slot = (second, 0, 0);
+        }
+        (slot.1, slot.2) = (slot.1 + arrived, slot.2 + lost);
+        let (arrived, lost) = self.slots.iter().filter(|s| s.0 + SLOTS > second).fold((0, 0), |all, s| (all.0 + s.1, all.1 + s.2));
+        self.kept = if arrived + lost < SAMPLE { 1.0 } else { (arrived as f64 / (arrived + lost) as f64).max(LEAST) };
+    }
+}
+
+impl Controller for Brutal {
+    fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
+        self.bbr.on_sent(now, bytes, last_packet_number);
+    }
+
+    fn on_ack(&mut self, now: Instant, sent: Instant, bytes: u64, app_limited: bool, rtt: &RttEstimator) {
+        self.rtt = rtt.get().as_secs_f64();
+        self.count(now, bytes, 0);
+        self.bbr.on_ack(now, sent, bytes, app_limited, rtt);
+    }
+
+    fn on_end_acks(&mut self, now: Instant, in_flight: u64, app_limited: bool, largest_packet_num_acked: Option<u64>) {
+        self.bbr.on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
+    }
+
+    fn on_congestion_event(&mut self, now: Instant, sent: Instant, is_persistent_congestion: bool, lost_bytes: u64) {
+        self.count(now, 0, lost_bytes);
+        self.bbr.on_congestion_event(now, sent, is_persistent_congestion, lost_bytes);
+    }
+
+    fn on_mtu_update(&mut self, new_mtu: u16) {
+        self.mtu = new_mtu.into();
+        self.bbr.on_mtu_update(new_mtu);
+    }
+
+    /// What is on its way at the rate for one round trip: quinn paces a window a round trip.
+    fn window(&self) -> u64 {
+        match self.rate.0.load(Ordering::Relaxed) {
+            0 => self.bbr.window(),
+            rate => ((rate as f64 * self.rtt / self.kept) as u64).max(32 * self.mtu),
+        }
+    }
+
+    fn clone_box(&self) -> Box<dyn Controller> {
+        Box::new(self.clone())
+    }
+
+    fn initial_window(&self) -> u64 {
+        self.bbr.initial_window()
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn as_fast_as_said_and_more_for_what_is_lost() {
+        let rate = Rate::default();
+        let now = Instant::now();
+        let built = Arc::new(rate.clone()).build(now, 1200);
+        let bbr = built.window();
+        let mut c: Box<Brutal> = built.into_any().downcast().unwrap();
+        rate.set(10_000_000);
+        assert_eq!(c.window(), 32 * 1200, "no round trip timed yet");
+        assert_ne!(bbr, c.window());
+        c.rtt = 0.1;
+        assert_eq!(c.window(), 1_000_000);
+        c.count(now, 900_000, 0);
+        c.on_congestion_event(now, now, false, 100_000);
+        assert_eq!(c.window(), 1_111_111, "a tenth lost");
+        c.on_congestion_event(now, now, true, 9_000_000);
+        assert_eq!(c.window(), 1_250_000, "no more than that");
+        c.count(now + Duration::from_secs(20), 1200, 0);
+        assert_eq!(c.window(), 1_000_000, "long ago");
+    }
+}

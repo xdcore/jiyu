@@ -59,7 +59,7 @@ pub struct V6 {
 
 /// Puts the routing in place for the TUN (up, with its addresses and MTU) and the rules' addresses.
 /// IPv6 only as far as there is any: none in the tunnel (or IPv6 off on the host), none routed.
-pub fn up(addresses: &[(IpAddr, u8)], mtu: u16, rules: &[Rule], netlink: &mut Netlink) -> Result<V6, String> {
+pub fn up(addresses: &[(IpAddr, u8)], mtu: u16, rules: &[Rule], netlink: &mut Netlink, router: bool) -> Result<V6, String> {
     std::fs::write(marker(), b"1").map_err(|e| format!("{}: {e}", marker().display()))?;
     run("ip", &["link", "set", "dev", TUN, "mtu", &mtu.to_string(), "up"])?;
     let mut v6 = V6::default();
@@ -119,14 +119,32 @@ pub fn up(addresses: &[(IpAddr, u8)], mtu: u16, rules: &[Rule], netlink: &mut Ne
     // wg-quick's: the tunnel's replies take its mark back (connection tracking), so reverse path
     // filtering checks them against the main table; nothing from outside reaches the TUN's addresses
     // (over the loopback the sites' answers do, from connections `redirect` took)
+    // Forwarded DNAT sessions and WAN-originated connections to the gateway keep their reply path.
+    let router_prerouting = if router {
+        format!("ct status dnat ct direction reply meta mark set {MARK:#x}\n")
+    } else { String::new() };
+    let router_output = if router {
+        format!("chain router_replies {{ type route hook output priority mangle; policy accept; ct direction reply meta mark set {MARK:#x}; }}")
+    } else { String::new() };
     let mut spoof = String::new();
     for (ip, _) in addresses {
         let family = if ip.is_ipv4() { "ip" } else { "ip6" };
         spoof += &format!("\t\tiifname != {{ \"lo\", \"{TUN}\" }} {family} daddr {ip} fib saddr type != local drop\n");
     }
     nft(&format!(
-        "table inet {NFT_TABLE}\ndelete table inet {NFT_TABLE}\ntable inet {NFT_TABLE} {{\n\tchain preraw {{\n\t\ttype filter hook prerouting priority raw; policy accept;\n{spoof}\t}}\n\tchain premangle {{\n\t\ttype filter hook prerouting priority mangle; policy accept;\n\t\tct mark {MARK:#x} meta mark set ct mark\n\t}}\n\tchain postmangle {{\n\t\ttype filter hook postrouting priority mangle; policy accept;\n\t\tmeta mark {MARK:#x} ct mark set meta mark\n\t}}\n}}\n"
+        "table inet {NFT_TABLE}\ndelete table inet {NFT_TABLE}\ntable inet {NFT_TABLE} {{\n\tchain preraw {{\n\t\ttype filter hook prerouting priority raw; policy accept;\n{spoof}\t}}\n\tchain premangle {{\n\t\ttype filter hook prerouting priority mangle; policy accept;\n\t\tct mark {MARK:#x} meta mark set ct mark\n\t\t{router_prerouting}\t}}\n\tchain postmangle {{\n\t\ttype filter hook postrouting priority mangle; policy accept;\n\t\tmeta mark {MARK:#x} ct mark set meta mark\n\t}}\n{router_output}\n}}\n"
     ))?;
+    if router {
+        for family in if v6.tunnel { &["ipv4", "ipv6"][..] } else { &["ipv4"][..] } {
+            let path = format!("/proc/sys/net/{family}/conf/all/forwarding");
+            let previous = std::fs::read_to_string(&path).map_err(|e| format!("Router: {path}: {e}"))?;
+            if previous.trim() == "0" {
+                let saved = data_dir().join(format!("router-{family}-forwarding"));
+                std::fs::write(&saved, b"0").map_err(|e| format!("Router: {}: {e}", saved.display()))?;
+                std::fs::write(&path, b"1").map_err(|e| format!("Router: {path}: {e}"))?;
+            }
+        }
+    }
     let _ = std::fs::write("/proc/sys/net/ipv4/conf/all/src_valid_mark", b"1");
     if std::env::var_os("JIYU_ENGINE_NO_RESOLVED").is_none() {
         run("resolvectl", &["dns", TUN, &DNS_IP.to_string()])?;
@@ -155,6 +173,16 @@ impl V6 {
 /// Undoes up: the rules, the table, the firewall table; the TUN goes with its file. Also what an
 /// engine that died left (the marker), at the service's start.
 pub fn down() {
+    for family in ["ipv4", "ipv6"] {
+        let saved = data_dir().join(format!("router-{family}-forwarding"));
+        if saved.exists() {
+            if let Err(e) = std::fs::write(format!("/proc/sys/net/{family}/conf/all/forwarding"), b"0") {
+                eprintln!("{SERVICE}: Router: restore {family} forwarding: {e}");
+            } else {
+                let _ = std::fs::remove_file(saved);
+            }
+        }
+    }
     let table = TABLE.to_string();
     for family in ["-4", "-6"] {
         for priority in [PRIORITY, PRIORITY + 1] {

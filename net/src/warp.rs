@@ -44,7 +44,7 @@ fn text<'a>(v: &'a Value, path: &[&str]) -> &'a str {
 }
 
 /// A WARP device: Cloudflare's answer to its registration (CloudflareProfile), with its private key.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Device {
     pub id: String,
     pub token: String,
@@ -150,9 +150,26 @@ pub(crate) async fn api(method: &str, url: &str, headers: &[(&str, String)], bod
     Err(why)
 }
 
-pub async fn register(license: &str, tricks: &crate::fragment::Tricks) -> Result<Device, String> {
-    let mut private = [0u8; 32];
-    getrandom::fill(&mut private).map_err(|e| e.to_string())?;
+/// The device `id` registered elsewhere, with its private key.
+pub async fn device(id: &str, token: &str, private: [u8; 32], license: &str, tricks: &crate::fragment::Tricks) -> Result<Device, String> {
+    let headers = [("authorization", format!("Bearer {token}"))];
+    let (status, answer) = api("GET", &format!("{API}reg/{id}"), &headers, vec![], tricks).await?;
+    if status != 200 {
+        return Err(format!("WARP: Cloudflare refused the link's device ({status})"));
+    }
+    let mut answer: Value = serde_json::from_slice(&answer).map_err(|e| format!("WARP: {e}"))?;
+    if answer["result"].is_object() {
+        answer = answer["result"].take();
+    }
+    answer["token"] = json!(token);
+    Device::from_answer(&answer, private, license)
+}
+
+/// A new device, of a key of its own when `private` is none.
+pub async fn register(license: &str, private: Option<[u8; 32]>, tricks: &crate::fragment::Tricks) -> Result<Device, String> {
+    let mut random = [0u8; 32];
+    getrandom::fill(&mut random).map_err(|e| e.to_string())?;
+    let private = private.unwrap_or(random);
     let public = PublicKey::from(&StaticSecret::from(private));
     let tos = time_rfc3339();
     let body = json!({"install_id": "", "tos": tos, "key": b64(public.as_bytes()), "fcm_token": "", "type": "ios", "locale": "en_US"});

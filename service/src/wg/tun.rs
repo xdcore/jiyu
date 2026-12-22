@@ -189,7 +189,7 @@ mod tests {
         let (reader, listeners) = (tun.reader(false).unwrap(), listeners.clone());
         assert!(std::net::TcpStream::connect_timeout(&listener.local_addr().unwrap(), std::time::Duration::from_secs(1)).is_err(), "the host reaches the listener");
         let (tcp, mut accepted) = Tcp::new(listener).unwrap();
-        let (to_tun, mut replies) = tokio::sync::mpsc::unbounded_channel();
+        let (to_tun, mut replies) = tokio::sync::mpsc::channel(jiyu_net::stack::PACKET_QUEUE);
         let (udp, mut flows) = Udp::new(to_tun);
         let most = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let largest = most.clone();

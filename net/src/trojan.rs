@@ -37,7 +37,7 @@ impl Client {
 }
 
 /// SOCKS5's: 1 IPv4, 4 IPv6 or 3 a name with its length, then the port.
-fn address(target: &Target) -> io::Result<Vec<u8>> {
+pub(crate) fn address(target: &Target) -> io::Result<Vec<u8>> {
     let (mut out, port) = match target {
         Target::Ip(a) => match a.ip() {
             IpAddr::V4(v4) => ([&[1][..], &v4.octets()].concat(), a.port()),

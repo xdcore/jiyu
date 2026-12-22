@@ -5,8 +5,9 @@
 
 use btls::ssl::{CertificateCompressionAlgorithm, CertificateCompressor, KeyShare, SslConnector, SslMethod, SslOptions, SslVerifyMode, SslVersion};
 use btls::x509::X509;
-use btls::x509::store::X509StoreBuilder;
+use btls::x509::store::{X509Store, X509StoreBuilder};
 use foreign_types::{ForeignType, ForeignTypeRef};
+use futures_util::FutureExt;
 use std::io;
 use std::pin::Pin;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -210,7 +211,8 @@ where
 }
 
 /// A handshake as `hello` with this client certificate, the server's certificate taken only with the
-/// public key `pinned` (SubjectPublicKeyInfo DER; None: any), as WARP's MASQUE pins Cloudflare's edge;
+/// public key `pinned` (SubjectPublicKeyInfo DER, or its SHA-256, or several of those; None: any), as WARP's MASQUE pins
+/// Cloudflare's edge;
 /// `ech`: an ECHConfigList to hide the server name in.
 pub async fn connect_pinned_or_any<S>(stream: S, server_name: &str, hello: &Hello, pinned: Option<&[u8]>, identity: &Identity, ech: Option<&[u8]>) -> io::Result<TlsStream<S>>
 where
@@ -225,6 +227,8 @@ enum Verify {
     Nothing,
     Roots,
     Pinned(Vec<u8>),
+    /// the certificate itself is one of these (SHA-256)
+    Certificate(Vec<[u8; 32]>),
 }
 
 /// A client certificate and its key.
@@ -266,19 +270,41 @@ pub fn trust_for_tests(root: X509) {
     TEST_ROOTS.lock().unwrap().push(root);
 }
 
-/// The system's root certificates: the bundle SSL_CERT_FILE names, or the distribution's.
-fn roots() -> io::Result<Vec<X509>> {
+/// The system's root certificates, read once: reading them for each handshake took far longer than the handshake.
+fn roots() -> io::Result<X509Store> {
+    static ROOTS: std::sync::OnceLock<X509Store> = std::sync::OnceLock::new();
     #[cfg(test)]
-    {
-        let mut all = system_roots().unwrap_or_default();
-        all.extend(TEST_ROOTS.lock().unwrap().iter().cloned());
-        return Ok(all);
+    if !TEST_ROOTS.lock().unwrap().is_empty() {
+        return store([system_roots().unwrap_or_default(), TEST_ROOTS.lock().unwrap().clone()].concat());
     }
-    #[cfg(not(test))]
-    system_roots()
+    if let Some(roots) = ROOTS.get() {
+        return Ok((**roots).to_owned());
+    }
+    let read = store(system_roots()?)?;
+    Ok((**ROOTS.get_or_init(|| read)).to_owned())
 }
 
+fn store(roots: Vec<X509>) -> io::Result<X509Store> {
+    let mut store = X509StoreBuilder::new().map_err(other)?;
+    for root in roots {
+        store.add_cert(root).map_err(other)?;
+    }
+    Ok(store.build())
+}
+
+/// The bundle SSL_CERT_FILE names, or the distribution's; Android has a file for each.
 fn system_roots() -> io::Result<Vec<X509>> {
+    #[cfg(target_os = "android")]
+    for directory in ["/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts"] {
+        let Ok(entries) = std::fs::read_dir(directory) else { continue };
+        let roots: Vec<_> = entries.flatten()
+            .filter_map(|file| std::fs::read(file.path()).ok())
+            .filter_map(|pem| X509::from_pem(&pem).ok())
+            .collect();
+        if !roots.is_empty() {
+            return Ok(roots);
+        }
+    }
     let path = std::env::var_os("SSL_CERT_FILE").map(std::path::PathBuf::from).into_iter().chain(
         ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem"].map(std::path::PathBuf::from),
     );
@@ -333,6 +359,32 @@ pub fn quic_ssl_to(server_name: &str, hello: &Hello, insecure: bool, ech: Option
     ssl(server_name, hello, if insecure { Verify::Nothing } else { Verify::Roots }, None, true, ech, Some(b"\x02h3"))
 }
 
+/// A QUIC handshake's TLS to a proxy of any `alpn` (wire format), as `tls` has it; its name left out of the hello when
+/// `named` is not.
+pub fn quic_ssl_as(tls: &crate::v2ray::Tls, alpn: &[u8], named: bool) -> io::Result<btls::ssl::Ssl> {
+    let verify = match tls {
+        t if !t.pins.is_empty() => Verify::Certificate(t.pins.clone()),
+        t if t.insecure => Verify::Nothing,
+        _ => Verify::Roots,
+    };
+    let made = ssl(&tls.server_name, tls.hello, verify, None, true, tls.ech.as_deref(), Some(alpn))?;
+    if !named {
+        // SAFETY: an SSL of ours; no name is sent, the certificate's is still checked
+        unsafe { btls_sys::SSL_set_tlsext_host_name(made.as_ptr(), std::ptr::null()) };
+    }
+    Ok(made)
+}
+
+/// TLS to a proxy's server as `tls` has it, for the caller to run.
+pub(crate) fn proxy_ssl(tls: &crate::v2ray::Tls) -> io::Result<btls::ssl::Ssl> {
+    let verify = match tls {
+        t if !t.pins.is_empty() => Verify::Certificate(t.pins.clone()),
+        t if t.insecure => Verify::Nothing,
+        _ => Verify::Roots,
+    };
+    ssl(&tls.server_name, tls.hello, verify, None, false, tls.ech.as_deref(), None)
+}
+
 /// connect's handshake offering only HTTP/1.1 in its ALPN: a server that would take h2 speaks 1.1.
 pub async fn connect_http1<S>(stream: S, server_name: &str, hello: &Hello) -> io::Result<TlsStream<S>>
 where
@@ -359,6 +411,18 @@ pub(crate) fn unverified_ssl(server_name: &str, hello: &Hello) -> io::Result<btl
     ssl(server_name, hello, Verify::Nothing, None, false, None, None)
 }
 
+/// A ClientHello's record as `hello`, for no connection (crate::spoof's fake one).
+pub(crate) fn client_hello(server_name: &str, hello: &Hello) -> io::Result<Vec<u8>> {
+    let (near, mut far) = tokio::io::duplex(1 << 14);
+    let mut tls = TlsStream::new(unverified_ssl(server_name, hello)?, near).map_err(other)?;
+    // it waits for an answer once it has written the hello
+    let _ = Pin::new(&mut tls).connect().now_or_never();
+    let mut record = vec![0; 1 << 14];
+    let n = tokio::io::AsyncReadExt::read(&mut far, &mut record).now_or_never().ok_or_else(|| other("no ClientHello"))??;
+    record.truncate(n);
+    Ok(record)
+}
+
 /// The server took no ECH from the config offered (BoringSSL's ECH_REJECTED): the caller tries without.
 pub fn ech_rejected(e: &impl std::fmt::Display) -> bool {
     e.to_string().contains("ECH_REJECTED")
@@ -367,7 +431,8 @@ pub fn ech_rejected(e: &impl std::fmt::Display) -> bool {
 fn ssl(server_name: &str, h: &Hello, verify: Verify, identity: Option<&Identity>, quic: bool, ech: Option<&[u8]>, alpn: Option<&[u8]>) -> io::Result<btls::ssl::Ssl> {
     let refused = |what: &str| other(format!("BoringSSL refused {}'s {what}", h.name));
     let chrome = h.order.is_empty();
-    let mut b = SslConnector::builder(SslMethod::tls()).map_err(other)?;
+    // bare: the other reads the system's roots again, each time
+    let mut b = SslConnector::bare_builder(SslMethod::tls()).map_err(other)?;
     b.set_min_proto_version(Some(if quic { SslVersion::TLS1_3 } else { SslVersion::TLS1_2 })).map_err(other)?;
     b.set_max_proto_version(Some(SslVersion::TLS1_3)).map_err(other)?;
     b.set_preserve_tls13_cipher_list(h.tls13);
@@ -408,17 +473,16 @@ fn ssl(server_name: &str, h: &Hello, verify: Verify, identity: Option<&Identity>
     let check_name = matches!(verify, Verify::Roots);
     match verify {
         Verify::Roots => {
-            let mut store = X509StoreBuilder::new().map_err(other)?;
-            for root in roots()? {
-                store.add_cert(root).map_err(other)?;
-            }
-            b.set_verify_cert_store(store.build()).map_err(other)?;
+            b.set_verify_cert_store(roots()?).map_err(other)?;
             b.set_verify(SslVerifyMode::PEER);
         }
         Verify::Nothing => b.set_verify(SslVerifyMode::NONE),
+        Verify::Certificate(hashes) => b.set_verify_callback(SslVerifyMode::PEER, move |_, ctx| {
+            ctx.error_depth() > 0 || ctx.current_cert().and_then(|c| c.digest(btls::hash::MessageDigest::sha256()).ok()).is_some_and(|d| hashes.iter().any(|h| h[..] == d[..]))
+        }),
         // the leaf's key is the one; the chain above it is not asked about
         Verify::Pinned(pinned) => b.set_verify_callback(SslVerifyMode::PEER, move |_, ctx| {
-            ctx.error_depth() > 0 || ctx.current_cert().and_then(|c| c.public_key().ok()).and_then(|k| k.public_key_to_der().ok()).is_some_and(|k| k == pinned)
+            ctx.error_depth() > 0 || ctx.current_cert().and_then(|c| c.public_key().ok()).and_then(|k| k.public_key_to_der().ok()).is_some_and(|k| k == pinned || pinned.chunks(32).any(|hash| ring::digest::digest(&ring::digest::SHA256, &k).as_ref() == hash))
         }),
     }
     if let Some(id) = identity {

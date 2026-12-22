@@ -378,22 +378,36 @@ impl Reach {
                 tokio::time::timeout(Duration::from_secs(5), socket.connect(address)).await.map_err(|_| std::io::Error::other("TCP connect timed out"))?
             })
         });
-        let udp: crate::dns::Udp = Arc::new(move |server| {
-            let socket = (crate::dns::Ways::plain().udp)(server)?;
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            if let Some(i) = &interface {
-                let _ = socket.bind_device(Some(i.as_bytes()));
-            }
-            Ok(socket)
-        });
+        Reach::over(core, crate::dns::Ways { udp: udp_by(interface), tcp: dial })
+    }
+
+    /// On sockets of `ways`.
+    pub fn over(core: &Value, ways: crate::dns::Ways) -> Reach {
         // the remote server first, as the core: the direct one, the network's own, may answer with a filter's
-        let servers = crate::dns::Client::both(core, &crate::dns::Ways { udp, tcp: dial.clone() }).map(|[direct, remote]| [remote, direct]);
+        let servers = crate::dns::Client::both(core, &ways).map(|[direct, remote]| [remote, direct]);
+        let dial = ways.tcp;
         let lookup: Lookup = Arc::new(move |name| {
             let servers = servers.clone();
             Box::pin(async move { crate::dns::lookup(&servers?, &name).await })
         });
         Reach { dial, lookup }
     }
+}
+
+/// An app's own UDP sockets, past a tunnel that runs.
+pub fn udp_past_tunnel() -> crate::dns::Udp {
+    udp_by(default_interface())
+}
+
+fn udp_by(interface: Option<String>) -> crate::dns::Udp {
+    Arc::new(move |server| {
+        let socket = (crate::dns::Ways::plain().udp)(server)?;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Some(i) = &interface {
+            let _ = socket.bind_device(Some(i.as_bytes()));
+        }
+        Ok(socket)
+    })
 }
 
 /// The interface of the main table's default route: a tunnel's is in a table of its own.
@@ -414,6 +428,8 @@ pub struct Options {
     pub grpc: bool,
     bridge: String,
     domain: String,
+    /// where every server is reached, whatever its name says: an address of its CDN's
+    ip: Option<IpAddr>,
     server: String,
     preferred: Vec<String>,
     /// the remote configuration the app got
@@ -438,18 +454,28 @@ impl Options {
     pub fn from_settings(s: &Value) -> Result<Options, String> {
         let a = &s["argo"];
         let text = |k: &str| a[k].as_str().unwrap_or("").to_string();
+        let mut tricks = Tricks::from_settings(s, false)?;
+        if a["spoof"] == true {
+            tricks.spoof = crate::spoof::Spoof::from_settings(s)?;
+        }
         let o = Options {
             network: text("network"),
             grpc: text("protocol") == "B",
             bridge: text("bridge"),
             domain: text("domain"),
+            // the spoof has an address of its own, and this one is not read then
+            ip: match (&tricks.spoof, text(if a["ip"].is_null() && a["network"] == "falcon" { "falcon-ip" } else { "ip" }).trim()) {
+                (Some(spoof), _) => spoof.ip.map(IpAddr::V4),
+                (None, "") => None,
+                (None, ip) => Some(IpAddr::V4(ip.parse().map_err(|_| "Argo: enter a valid IPv4 address without a port")?)),
+            },
             server: text("server"),
             preferred: a["preferred"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(Into::into)).collect(),
             config: text("config"),
             region: s["region"].as_str().unwrap_or("").into(),
             fetch: a["fetch"]["mode"].as_str().unwrap_or("").into(),
             hello: crate::tls::hello(s["tls-fingerprint"].as_str().unwrap_or("")),
-            tricks: Tricks::from_settings(s, false)?,
+            tricks,
             core: Arc::new(s.clone()),
         };
         match o.network.as_str() {
@@ -460,8 +486,27 @@ impl Options {
         Ok(o)
     }
 
-    /// The records of the network picked, in the order to try them.
+    /// Whether only root's process can connect.
+    pub fn wants_root(&self) -> bool {
+        self.tricks.spoof.as_ref().is_some_and(|s| s.wants_root())
+    }
+
+    /// Behind another hop, `first`: no filter sees its handshakes, and its connections are not the kernel's to the server.
+    pub fn nested(&mut self, first: &str) -> Result<(), String> {
+        match self.tricks.spoof.take() {
+            Some(_) if first == "fragment" => Err("Argo: its Spoof does not go through the Fragment hop: turn the hop off, Settings > Fragment works with it".into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// The records of the network picked, in the order to try them, at the address set.
     fn servers(&self, remote: &Remote) -> Result<Vec<Conn>, String> {
+        let mut servers = self.records(remote)?;
+        servers.iter_mut().for_each(|s| s.ip = self.ip);
+        Ok(servers)
+    }
+
+    fn records(&self, remote: &Remote) -> Result<Vec<Conn>, String> {
         match self.network.as_str() {
             "bridge" => return Ok(vec![parse_bridge(&self.bridge, remote.parameter("bridge_template"), BRIDGE_KEY)?]),
             "falcon" => return Ok(vec![falcon(&self.domain, remote.parameter("falcon_template"))?]),
@@ -506,9 +551,9 @@ where
 /// the others through.
 async fn probe(o: &Options, reach: &Reach, server: &Conn) -> Result<IpAddr, String> {
     let ask = async {
-        let addresses = match server.server.parse::<IpAddr>() {
-            Ok(ip) => vec![ip],
-            Err(_) => (reach.lookup)(server.server.clone()).await?,
+        let addresses = match server.ip.or_else(|| server.server.parse().ok()) {
+            Some(ip) => vec![ip],
+            None => (reach.lookup)(server.server.clone()).await?,
         };
         let addresses: Vec<IpAddr> = addresses.into_iter().filter(IpAddr::is_ipv4).collect();
         if addresses.is_empty() {
@@ -557,7 +602,8 @@ async fn authenticate(o: &Options, reach: &Reach, conn: &mut Conn, auth_key: &st
     let ip = conn.ip.ok_or("the server's address is not known")?;
     let tcp = (reach.dial)(SocketAddr::new(ip, conn.port)).await.map_err(|e| e.to_string())?;
     let alpn: &[u8] = if conn.grpc { b"\x02h2" } else { b"\x08http/1.1" };
-    let tls = crate::tls::connect_alpn(o.tricks.wrap(tcp), &conn.host, o.hello, insecure, Some(alpn), None).await.map_err(|e| e.to_string())?;
+    let tcp = o.tricks.begin(tcp, o.hello).await.map_err(|e| e.to_string())?;
+    let tls = crate::tls::connect_alpn(tcp, &conn.host, o.hello, insecure, Some(alpn), None).await.map_err(|e| e.to_string())?;
     let h2 = tls.ssl().selected_alpn_protocol() == Some(b"h2");
     let body = get(tls, h2, conn, &auth.header).await?;
     auth.open(std::str::from_utf8(&body).map_err(|e| e.to_string())?, conn)
@@ -732,7 +778,8 @@ pub async fn refresh(o: &Options, files: &Files) {
 /// A public server's delay as a connect would have it: signed in, three requests of `url` through a tunnel
 /// of its own, two answered, their median; then signed out.
 pub async fn delay(o: &Options, reach: &Reach, remote: &Remote, server: &str, url: &str) -> Result<Duration, String> {
-    let record = remote.servers(&o.region).into_iter().find(|s| s.server == server).ok_or("the list no longer has it")?;
+    let mut record = remote.servers(&o.region).into_iter().find(|s| s.server == server).ok_or("the list no longer has it")?;
+    record.ip = o.ip;
     // its servers close port 80
     let url = if url.is_empty() { "https://1.1.1.1".into() } else { url.replacen("http://", "https://", 1) };
     let mut why = String::new();
@@ -824,6 +871,47 @@ mod tests {
         assert!(parse_bridge(&block("other", 1), "", &public).is_err(), "a forged bridge");
         assert!(parse_bridge(&block(&payload, 2), "", &public).is_err(), "version 2");
         assert!(parse_bridge("", "", &public).is_err());
+    }
+
+    #[tokio::test]
+    async fn falcon_manual_ip_skips_lookup_and_keeps_domain() {
+        let mut remote = Remote::default();
+        remote.parameters.insert("falcon_template".into(), r#"{"falconVersion":1,"port":8443,"headers":{"Host":"AUTO"}}"#.into());
+        let settings = |network: &str, ip: &str| Options::from_settings(&serde_json::json!({
+            "argo": {"network": network, "domain": "falcon.test", "ip": ip}
+        }));
+        let o = settings("falcon", " 192.0.2.7 ").unwrap();
+        let mut server = o.servers(&remote).unwrap().remove(0);
+        server.prepare(false).unwrap();
+        assert_eq!((&*server.server, &*server.host), ("falcon.test", "falcon.test"));
+        let reach = Reach {
+            lookup: Arc::new(|_| panic!("unexpected DNS lookup")),
+            dial: Arc::new(|addr| Box::pin(async move {
+                assert_eq!(addr, "192.0.2.7:8443".parse::<SocketAddr>().unwrap());
+                Err(std::io::Error::other("stop before TLS"))
+            })),
+        };
+        assert!(probe(&o, &reach, &server).await.unwrap_err().contains("stop before TLS"));
+        let auto = settings("falcon", " ").unwrap();
+        let reach = Reach {
+            lookup: Arc::new(|name| Box::pin(async move {
+                assert_eq!(name, "falcon.test");
+                Err("DNS called".into())
+            })),
+            ..reach
+        };
+        assert_eq!(probe(&auto, &reach, &auto.servers(&remote).unwrap()[0]).await.unwrap_err(), "DNS called");
+        for bad in ["example.com", "::1", "192.0.2.7:443"] {
+            assert!(settings("falcon", bad).is_err() && settings("public", bad).is_err());
+        }
+        // the spoof's address in its place, on every network; its own is not even read
+        let spoofed = |on: bool, ticked: bool, ip: &str| Options::from_settings(&serde_json::json!({
+            "spoof": {"enabled": on, "domain": "let.through", "ip": ip}, "argo": {"network": "falcon", "domain": "falcon.test", "ip": if on && ticked { "nonsense" } else { "192.0.2.7" }, "spoof": ticked}
+        })).unwrap();
+        for (on, ticked, ip, goes) in [(true, true, "192.0.2.9", Some("192.0.2.9")), (true, true, "", None), (true, false, "192.0.2.9", Some("192.0.2.7")), (false, true, "192.0.2.9", Some("192.0.2.7"))] {
+            let o = spoofed(on, ticked, ip);
+            assert_eq!((o.tricks.spoof.is_some(), o.servers(&remote).unwrap()[0].ip), (on && ticked, goes.map(|ip| ip.parse().unwrap())));
+        }
     }
 
     #[test]
@@ -967,6 +1055,13 @@ mod tests {
             let mut s = s;
             for (k, v) in serde_json::from_str::<Value>(&var("SETTINGS", "{}")).unwrap().as_object().unwrap() {
                 s[k] = v.clone();
+            }
+            // the Spoof page's values: the ttl mode, which needs no root
+            if let Ok(spoof) = std::env::var("SPOOF") {
+                (s["spoof"], s["argo"]["spoof"]) = (serde_json::from_str(&spoof).unwrap(), true.into());
+let (ttl, says) = crate::spoof::test(&s, &Reach::by(&s, std::env::var("PAST_TUNNEL").ok().and_then(|_| default_interface()))).await.unwrap();
+                println!("{protocol}: {says}");
+                s["spoof"]["ttl"] = ttl.to_string().into();
             }
             let o = Options::from_settings(&s).unwrap();
             let reach = Reach::by(&s, std::env::var("PAST_TUNNEL").ok().and_then(|_| default_interface()));

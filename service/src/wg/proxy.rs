@@ -11,7 +11,7 @@ use jiyu_net::relay::{self, Target};
 use jiyu_net::v2ray::Outbound;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
@@ -26,6 +26,7 @@ const GOODBYE: Duration = Duration::from_secs(3);
 enum Way {
     Fixed(Arc<(relay::Client, Outbound)>),
     Argo(Arc<Session>),
+    Chain(Arc<jiyu_net::chain::Chain>),
 }
 
 impl Way {
@@ -33,13 +34,14 @@ impl Way {
         match self {
             Way::Fixed(p) => (&p.0, &p.1),
             Way::Argo(s) => s.tunnel(),
+            Way::Chain(_) => unreachable!("chains dispatch through their exit"),
         }
     }
 
     /// An error without Argo's server in it.
     fn hidden(&self, e: &std::io::Error) -> String {
         match self {
-            Way::Fixed(_) => e.to_string(),
+            Way::Fixed(_) | Way::Chain(_) => e.to_string(),
             Way::Argo(s) => s.hidden(&e.to_string()),
         }
     }
@@ -55,11 +57,27 @@ pub struct Carrier {
     remote_dns: Arc<Client>,
     /// the lookups' connection to the remote DNS, through the proxy, while there is one
     dns: Mutex<Option<mpsc::UnboundedSender<Query>>>,
+    routed_dns: OnceLock<Arc<Client>>,
 }
 
 /// What an Argo sign-in of the service keeps in its folder.
 fn files() -> Files {
     Files { list: crate::data_dir().join("argo_server_list"), warp: crate::data_dir().join("warp.json") }
+}
+
+/// Psiphon's program, its sockets past the tunnel.
+fn module() -> jiyu_net::go::Module {
+    jiyu_net::go::Module { program: crate::psiphon_path(), data: crate::data_dir(), past: Some((super::net::MARK, super::tunnel::past())) }
+}
+
+/// The delay of what a connect with these settings would run, or of Argo's public server `server`.
+pub async fn delay(settings: &str, config: &str, server: &str) -> Result<std::time::Duration, String> {
+    let s: serde_json::Value = serde_json::from_str(settings).map_err(|e| e.to_string())?;
+    if server.is_empty() {
+        return jiyu_net::url_test::delay(&s, config, &crate::data_dir(), Some(module().psiphon(&s))).await;
+    }
+    let (reach, remote) = (Reach::over(&s, super::tunnel::past()), argo::Remote::parse(s["argo"]["config"].as_str().unwrap_or(""))?);
+    argo::delay(&argo::Options::from_settings(&s)?, &reach, &remote, server, s["connection-test-url"].as_str().unwrap_or("")).await
 }
 
 impl Carrier {
@@ -68,7 +86,7 @@ impl Carrier {
     /// network's own may answer with a filter's), then of the direct one.
     pub async fn start(proxy: &Proxy, ways: Ways, remote: &Server, (hello, tricks): &(&'static jiyu_net::tls::Hello, jiyu_net::fragment::Tricks), direct_dns: &Arc<Client>, remote_dns: &Arc<Client>) -> Result<Arc<Carrier>, String> {
         let (dial, udp) = (ways.tcp.clone(), ways.udp.clone());
-        let servers = [Client::new(remote.clone(), ways, hello, tricks.clone(), Some(direct_dns.clone())), direct_dns.clone()];
+        let servers = [Client::new(remote.clone(), ways.clone(), hello, tricks.clone(), Some(direct_dns.clone())), direct_dns.clone()];
         let past = servers.clone();
         let lookup = move |name: String| -> std::pin::Pin<Box<dyn Future<Output = Result<Vec<IpAddr>, String>> + Send>> {
             let servers = servers.clone();
@@ -76,6 +94,15 @@ impl Carrier {
         };
         let reach = Reach { dial, lookup: Arc::new(lookup) };
         let (way, argo) = match proxy {
+            Proxy::Fragment(tricks) => (Way::Chain(jiyu_net::chain::Chain::fragment(ways, tricks.clone())), None),
+            Proxy::Chain(plan) => {
+                let factory = module().psiphon(&plan.settings);
+                let chain = jiyu_net::chain::Chain::open(plan, ways, &crate::data_dir(), Some(factory)).await?;
+                if chain.exit.tcp_only() && matches!(remote.kind, Kind::Quic | Kind::Http3(_)) {
+                    return Err("This exit carries TCP only: choose TCP, TLS or HTTPS for Remote DNS".into());
+                }
+                (Way::Chain(chain), None)
+            }
             Proxy::Argo(o) => (Way::Argo(argo::connect(o, &reach, &files()).await?), Some(o.clone())),
             Proxy::Fixed(v) => {
                 let way = async |v: &Fixed| -> Result<Outbound, String> {
@@ -101,14 +128,19 @@ impl Carrier {
                 (Way::Fixed(Arc::new((v.client.clone(), main))), None)
             }
         };
-        Ok(Arc::new(Carrier { way: RwLock::new(way), argo, reach, remote_dns: remote_dns.clone(), dns: Mutex::default() }))
+        Ok(Arc::new(Carrier { way: RwLock::new(way), argo, reach, remote_dns: remote_dns.clone(), dns: Mutex::default(), routed_dns: OnceLock::new() }))
     }
 
     pub fn name(&self) -> String {
         match &*self.way.read().unwrap() {
+            Way::Chain(_) => "a chain".into(),
             Way::Fixed(p) => format!("{} over {}", p.0.name(), transport(&p.1)),
             Way::Argo(s) => format!("Argo over {}", if s.grpc() { "gRPC" } else { "WebSocket" }),
         }
+    }
+
+    pub fn chain_dial(&self) -> Option<jiyu_net::mhr::Dial> {
+        if let Way::Chain(chain) = self.way() { Some(chain.exit.dial()) } else { None }
     }
 
     fn way(&self) -> Way {
@@ -121,6 +153,7 @@ impl Carrier {
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {
         let way = self.way();
+        if let Way::Chain(c) = &way { return c.exit.tcp(stream, to).await.map_err(|e| e.to_string()); }
         let (client, outbound) = way.parts();
         let carried = async { relay::relay(client, outbound, &Target::Ip(to), stream).await };
         match carried.await {
@@ -132,17 +165,29 @@ impl Carrier {
 
     pub async fn udp(&self, flow: UdpFlow) -> Result<(), String> {
         let way = self.way();
+        if let Way::Chain(c) = &way { return c.exit.udp(flow).await.map_err(|e| e.to_string()); }
         let (client, outbound) = way.parts();
         let idle = if flow.dst.port() == 53 { DNS_IDLE } else { UDP_IDLE };
         let carried = async { relay::relay_udp(client, outbound, flow, idle).await };
         carried.await.map_err(|e| way.hidden(&e))
     }
 
+    pub async fn datagrams(self: &Arc<Self>, to: SocketAddr) -> std::io::Result<jiyu_net::inbound::Datagrams> {
+        if let Way::Chain(chain) = self.way() && chain.exit.tcp_only() {
+            return Err(std::io::Error::other("This carrier supports TCP only"));
+        }
+        jiyu_net::inbound::Datagrams::through(&CarrierDns(Arc::downgrade(self)), to).await
+    }
+
     /// A lookup of the remote DNS through the proxy, over a connection the lookups share.
     pub async fn resolve(self: &Arc<Self>, query: &[u8]) -> Option<Vec<u8>> {
-        // one over TCP or HTTPS has such a connection itself, and the TUN takes it as an app's
-        if self.remote_dns.server().kind != Kind::Udp {
-            return self.remote_dns.ask(query).await.ok();
+        if !matches!(self.remote_dns.server().kind, Kind::Udp | Kind::Local) {
+            let client = self.routed_dns.get_or_init(|| self.remote_dns.through(Arc::new(CarrierDns(Arc::downgrade(self)))));
+            return client.ask(query).await.ok();
+        }
+        if let Way::Chain(chain) = self.way() {
+            let to = self.remote_dns.at().await.ok()?;
+            return tokio::time::timeout(Duration::from_secs(5), chain.exit.dns(to, query)).await.ok().flatten();
         }
         for _ in 0..2 {
             let (answer, answered) = oneshot::channel();
@@ -260,9 +305,47 @@ impl Carrier {
 
     /// Argo's goodbye, through the tunnel before it closes.
     pub async fn goodbye(&self) {
+        if let Way::Chain(c) = self.way() { c.goodbye().await; }
         if let Way::Argo(session) = self.way() {
             let _ = session.say("disconnect", GOODBYE).await;
         }
+    }
+}
+
+struct CarrierDns(Weak<Carrier>);
+
+impl jiyu_net::dns::Tunnel for CarrierDns {
+    fn stream(&self, to: SocketAddr) -> tokio::io::DuplexStream {
+        let (client, other) = tokio::io::duplex(64 * 1024);
+        if let Some(carrier) = self.0.upgrade() {
+            tokio::spawn(async move { let _ = carrier.tcp(other, to).await; });
+        }
+        client
+    }
+
+    fn datagrams(&self, to: SocketAddr, socket: tokio::net::UdpSocket) -> tokio::task::JoinHandle<()> {
+        let carrier = self.0.upgrade();
+        tokio::spawn(async move {
+            let Some(carrier) = carrier else { return };
+            let way = carrier.way();
+            if let Way::Chain(chain) = &way {
+                return chain.exit.carry(to, socket).await;
+            }
+            let (client, outbound) = way.parts();
+            let Ok((mut send, mut receive)) = client.open(outbound, &Target::Ip(to), true).await else { return };
+            let up = async {
+                let mut data = vec![0; 65535];
+                while let Ok(n) = socket.recv(&mut data).await {
+                    if send.send(&data[..n]).await.is_err() { break }
+                }
+            };
+            let down = async {
+                while let Ok(data) = receive.receive().await {
+                    if data.is_empty() || socket.send(&data).await.is_err() { break }
+                }
+            };
+            tokio::select! { _ = up => {}, _ = down => {} }
+        })
     }
 }
 
@@ -275,6 +358,8 @@ fn transport(outbound: &Outbound) -> String {
         Transport::WebSocket { .. } => "WebSocket",
         Transport::HttpUpgrade { .. } => "HTTPUpgrade",
         Transport::Grpc { .. } => "gRPC",
+        Transport::Kcp(_) => "mKCP",
+        Transport::Dnstt(_) => "a DNS tunnel",
     };
     match &outbound.tls {
         Some(tls) => format!("{over} in {} ({})", if tls.reality.is_some() { "REALITY" } else { "TLS" }, tls.hello.name),

@@ -120,65 +120,91 @@ pub fn request(fields: &[(&str, &str)]) -> Vec<u8> {
     out
 }
 
-/// Huffman's digits (RFC 7541 Appendix B): a status's value as a server may code it.
-fn huffman_digits(b: &[u8]) -> Option<String> {
-    const CODES: [(u32, u32); 10] = [(0b00000, 5), (0b00001, 5), (0b00010, 5), (0b011001, 6), (0b011010, 6), (0b011011, 6), (0b011100, 6), (0b011101, 6), (0b011110, 6), (0b011111, 6)];
-    let bits: Vec<u8> = b.iter().flat_map(|byte| (0..8).rev().map(move |i| (byte >> i) & 1)).collect();
-    let (mut out, mut i) = (String::new(), 0);
-    'next: while i < bits.len() {
-        for (digit, (code, len)) in CODES.iter().enumerate() {
-            let len = *len as usize;
-            if i + len <= bits.len() && bits[i..i + len].iter().fold(0u32, |v, b| v << 1 | u32::from(*b)) == *code {
-                out.push(char::from(b'0' + digit as u8));
-                i += len;
-                continue 'next;
-            }
+/// The lengths of HPACK's Huffman codes (RFC 7541 Appendix B), whose codes follow from them: the shorter first, those of
+/// one length in the bytes' order.
+#[rustfmt::skip]
+const HUFFMAN: [u8; 256] = [
+    13, 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 28,
+    6, 10, 10, 12, 13, 6, 8, 11, 10, 10, 8, 11, 8, 6, 6, 6, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 7, 8, 15, 6, 12, 10,
+    13, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 8, 7, 8, 13, 19, 13, 14, 6,
+    15, 5, 6, 5, 6, 5, 6, 6, 6, 5, 7, 7, 6, 6, 6, 5, 6, 7, 6, 5, 5, 6, 7, 7, 7, 7, 7, 15, 11, 14, 13, 28,
+    20, 22, 20, 20, 22, 22, 22, 23, 22, 23, 23, 23, 23, 23, 24, 23, 24, 24, 22, 23, 24, 23, 23, 23, 23, 21, 22, 23, 22, 23, 23, 24,
+    22, 21, 20, 22, 22, 23, 23, 21, 23, 22, 22, 24, 21, 22, 23, 23, 21, 21, 22, 21, 23, 22, 23, 23, 20, 22, 22, 22, 23, 22, 22, 23,
+    26, 26, 20, 19, 22, 23, 22, 25, 26, 26, 26, 27, 27, 26, 24, 25, 19, 21, 26, 27, 27, 26, 27, 24, 21, 21, 26, 26, 28, 27, 27, 27,
+    20, 24, 20, 21, 22, 21, 21, 23, 22, 22, 25, 25, 24, 24, 26, 23, 26, 27, 26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26,
+];
+
+fn huffman(b: &[u8]) -> Option<Vec<u8>> {
+    /// the codes of a length: the first, how many, and the bytes they are for
+    static CODES: std::sync::OnceLock<Vec<(u32, Vec<u8>)>> = std::sync::OnceLock::new();
+    let codes = CODES.get_or_init(|| {
+        let mut first = 0u32;
+        (0..=30u8).map(|length| {
+            let bytes: Vec<u8> = (0..=255u8).filter(|b| length > 0 && HUFFMAN[usize::from(*b)] == length).collect();
+            let start = first;
+            first = (first + bytes.len() as u32) << 1;
+            (start, bytes)
+        }).collect()
+    });
+    let (mut out, mut code, mut length) = (Vec::new(), 0u32, 0usize);
+    for bit in b.iter().flat_map(|byte| (0..8).rev().map(move |i| u32::from(byte >> i) & 1)) {
+        (code, length) = (code << 1 | bit, length + 1);
+        let (first, bytes) = codes.get(length)?;
+        if let Some(byte) = code.checked_sub(*first).and_then(|i| bytes.get(i as usize)) {
+            out.push(*byte);
+            (code, length) = (0, 0);
         }
-        // the padding: fewer than 8 ones
-        return (bits.len() - i < 8 && bits[i..].iter().all(|b| *b == 1)).then_some(out);
+    }
+    // the padding: fewer than 8 ones
+    (length < 8 && code == (1 << length) - 1).then_some(out)
+}
+
+/// A string, coded or not, whose length is in the low `n` bits of its first byte, the code's flag above them; and where
+/// it ends.
+fn read_text(b: &[u8], n: u32) -> Option<(String, usize)> {
+    let (length, start) = read_prefixed(b, n)?;
+    let end = start.checked_add(usize::try_from(length).ok()?)?;
+    let bytes = b.get(start..end)?;
+    let bytes = if b[0] >> n & 1 == 1 { huffman(bytes)? } else { bytes.to_vec() };
+    Some((String::from_utf8(bytes).ok()?, end))
+}
+
+/// A response's fields: names of the static table that are no status are empty; None for what this does not read.
+pub fn fields(section: &[u8]) -> Option<Vec<(String, String)>> {
+    let named = |index: u64| STATUS.iter().find(|(x, _)| *x == index).map(|(_, s)| (":status".to_string(), s.to_string())).unwrap_or_default();
+    // required insert count, then the base
+    let (_, a) = read_prefixed(section, 8)?;
+    let (_, b) = read_prefixed(section.get(a..)?, 7)?;
+    let (mut out, mut rest) = (Vec::new(), section.get(a + b..)?);
+    while let Some(first) = rest.first() {
+        let used = if first & 0x80 != 0 {
+            // indexed; static when T
+            let (index, n) = read_prefixed(rest, 6)?;
+            out.push(if first & 0x40 != 0 { named(index) } else { Default::default() });
+            n
+        } else if first & 0x40 != 0 {
+            // a static or dynamic name with a literal value
+            let (index, n) = read_prefixed(rest, 4)?;
+            let (value, m) = read_text(rest.get(n..)?, 7)?;
+            out.push((if first & 0x10 != 0 { named(index).0 } else { String::new() }, value));
+            n + m
+        } else if first & 0x20 != 0 {
+            let (name, n) = read_text(rest, 3)?;
+            let (value, m) = read_text(rest.get(n..)?, 7)?;
+            out.push((name, value));
+            n + m
+        } else {
+            // post-base lines: a dynamic table this never allows
+            return None;
+        };
+        rest = &rest[used..];
     }
     Some(out)
 }
 
 /// A response's :status; None: it names none this reads.
 pub fn status(section: &[u8]) -> Option<u16> {
-    // required insert count, then the base
-    let (_, a) = read_prefixed(section, 8)?;
-    let (_, b) = read_prefixed(section.get(a..)?, 7)?;
-    let mut i = a + b;
-    while i < section.len() {
-        let first = section[i];
-        if first & 0x80 != 0 {
-            // indexed; static when T
-            let (index, n) = read_prefixed(&section[i..], 6)?;
-            if first & 0x40 != 0
-                && let Some((_, s)) = STATUS.iter().find(|(x, _)| *x == index)
-            {
-                return Some(*s);
-            }
-            i += n;
-        } else if first & 0x40 != 0 {
-            // a static or dynamic name with a literal value
-            let (index, n) = read_prefixed(&section[i..], 4)?;
-            let (len, m) = read_prefixed(section.get(i + n..)?, 7)?;
-            let value = section.get(i + n + m..i + n + m + len as usize)?;
-            if first & 0x10 != 0 && STATUS.iter().any(|(x, _)| *x == index) {
-                let text = if section[i + n] & 0x80 != 0 { huffman_digits(value)? } else { String::from_utf8(value.to_vec()).ok()? };
-                return text.parse().ok();
-            }
-            i += n + m + len as usize;
-        } else if first & 0x20 != 0 {
-            // a literal name and value
-            let (len, n) = read_prefixed(&section[i..], 3)?;
-            let name_end = i + n + len as usize;
-            let (vlen, m) = read_prefixed(section.get(name_end..)?, 7)?;
-            i = name_end + m + vlen as usize;
-        } else {
-            // post-base lines: a dynamic table this never allows
-            return None;
-        }
-    }
-    None
+    fields(section)?.into_iter().find(|(name, _)| name == ":status")?.1.parse().ok()
 }
 
 #[cfg(test)]
@@ -223,7 +249,14 @@ mod tests {
         // Huffman's "429": 011010 00010 011111, then padding ones
         let bits = "011010000100111111111111";
         let bytes: Vec<u8> = bits.as_bytes().chunks(8).filter(|c| c.len() == 8).map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap(), 2).unwrap()).collect();
-        assert_eq!(huffman_digits(&bytes).as_deref(), Some("429"));
+        assert_eq!(huffman(&bytes).unwrap(), b"429");
+        // RFC 7541 C.4.1 and C.6.1
+        let hex = |t: &str| (0..t.len()).step_by(2).map(|i| u8::from_str_radix(&t[i..i + 2], 16).unwrap()).collect::<Vec<_>>();
+        assert_eq!(huffman(&hex("f1e3c2e5f23a6ba0ab90f4ff")).unwrap(), b"www.example.com");
+        assert_eq!(huffman(&hex("9d29ad171863c78f0b97c8e9ae82ae43d3")).unwrap(), b"https://www.example.com");
+        assert_eq!(huffman(&[0xff]), None, "a padding too long");
+        // a name in the code, a value not
+        assert_eq!(fields(&[&[0, 0, 0xd9, 0x2f, 5][..], &hex("f1e3c2e5f23a6ba0ab90f4ff"), &[2], b"ok"].concat()).unwrap(), [(":status".into(), "200".into()), ("www.example.com".into(), "ok".to_string())]);
         assert_eq!(status(&[0, 0]), None);
     }
 

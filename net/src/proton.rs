@@ -155,23 +155,34 @@ fn protocol_name(t: Transport) -> &'static str {
 /// Err: a chain, whose test is the core's; else each server's result and, when none worked, the first
 /// way's failure.
 pub async fn test(s: &Value) -> Result<(Vec<Tested>, String), String> {
-    test_within(s, WAY_TIME).await
+    test_progress(s, |_, _| {}).await
 }
 
+/// Report each successful protocol immediately. Failure is final only after every way failed.
+pub async fn test_progress(s: &Value, report: impl FnMut(usize, &Tested)) -> Result<(Vec<Tested>, String), String> {
+    run_test(s, WAY_TIME, report).await
+}
+
+#[cfg(test)]
 async fn test_within(s: &Value, deadline: Duration) -> Result<(Vec<Tested>, String), String> {
+    run_test(s, deadline, |_, _| {}).await
+}
+
+async fn run_test(s: &Value, deadline: Duration, mut report: impl FnMut(usize, &Tested)) -> Result<(Vec<Tested>, String), String> {
     if !matches!(str_of(s, "chain-status"), "" | "off") {
         return Err("a chain hop".into());
     }
     let ways = ways(s)?;
     let p = s.get("proton").unwrap_or(&Value::Null);
     let private = key(str_of(p, "private-key"))?;
-    let n = s.get("wireguard-noise").unwrap_or(&Value::Null);
-    let noise = Arc::new(crate::noise::level(str_of(n, "level"), str_of(n, "count"), str_of(n, "size"), str_of(n, "delay"))?);
+    let noise = Arc::new(crate::noise::from_settings(s)?);
     let servers = p.get("servers").and_then(Value::as_array).map_or(0, Vec::len);
 
     // by server key: its ways in order, each once, with the servers it is a way of
     let mut keys: Vec<([u8; 32], Vec<(Peer, Vec<usize>)>)> = Vec::new();
+    let mut remaining = vec![0usize; servers];
     for (server, peer) in ways {
+        remaining[server] += 1;
         let i = keys.iter().position(|k| k.0 == peer.public_key).unwrap_or_else(|| {
             keys.push((peer.public_key, Vec::new()));
             keys.len() - 1
@@ -184,21 +195,25 @@ async fn test_within(s: &Value, deadline: Duration) -> Result<(Vec<Tested>, Stri
     }
     let slots = Arc::new(tokio::sync::Semaphore::new(AT_ONCE));
     let mut set = tokio::task::JoinSet::new();
+    let (progress, mut updates) = tokio::sync::mpsc::unbounded_channel();
     for (_, list) in keys {
+        let progress = progress.clone();
         let (slots, noise) = (slots.clone(), noise.clone());
         set.spawn(async move {
             let _slot = slots.acquire_owned().await;
-            // (server, protocol, time) for each protocol that answered
-            let mut worked: Vec<(usize, Transport, Duration)> = Vec::new();
+            let mut worked = Vec::new();
             let mut failure = None;
             for (peer, owners) in list {
-                if owners.iter().all(|o| worked.iter().any(|w| w.0 == *o && w.1 == peer.transport)) {
+                if owners.iter().all(|o| worked.contains(&(*o, peer.transport))) {
                     continue;
                 }
                 let mut shaken = false;
                 let r = tokio::time::timeout(deadline, way(&peer, &private, noise.as_ref().as_ref(), &mut shaken)).await;
-                match r {
-                    Ok(Ok(time)) => worked.extend(owners.iter().map(|&o| (o, peer.transport, time))),
+                let answer = match r {
+                    Ok(Ok(time)) => {
+                        worked.extend(owners.iter().map(|&o| (o, peer.transport)));
+                        Some(time)
+                    }
                     failed => {
                         let e = match failed {
                             Ok(Err(e)) => e,
@@ -207,28 +222,45 @@ async fn test_within(s: &Value, deadline: Duration) -> Result<(Vec<Tested>, Stri
                         };
                         let address = SocketAddr::new(peer.host.parse().unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)), peer.port);
                         failure.get_or_insert(format!("{} {address}: {e}", protocol_name(peer.transport)));
+                        None
                     }
+                };
+                if progress.send((owners, peer.transport, answer)).is_err() {
+                    break;
                 }
             }
-            (worked, failure)
+            failure
         });
     }
+    drop(progress);
     let mut tested = vec![Tested::default(); servers];
-    let mut first_failure = String::new();
-    while let Some(Ok((worked, failure))) = set.join_next().await {
-        if worked.is_empty() && first_failure.is_empty() {
-            first_failure = failure.unwrap_or_default();
-        }
-        for (server, transport, time) in worked {
-            let t = &mut tested[server];
-            let ms = time.as_millis().max(1) as u32;
-            t.latency_ms = Some(t.latency_ms.map_or(ms, |l| l.min(ms)));
-            t.protocols.push(protocol_name(transport));
+    for (i, &left) in remaining.iter().enumerate() {
+        if left == 0 {
+            report(i, &tested[i]);
         }
     }
-    for t in &mut tested {
-        t.protocols.sort_by_key(|p| ["UDP", "TCP", "TLS"].iter().position(|x| x == p));
-        t.protocols.dedup();
+    while let Some((owners, transport, answer)) = updates.recv().await {
+        for server in owners {
+            let t = &mut tested[server];
+            remaining[server] -= 1;
+            if let Some(time) = answer {
+                let ms = time.as_millis().max(1) as u32;
+                t.latency_ms = Some(t.latency_ms.map_or(ms, |l| l.min(ms)));
+                t.protocols.push(protocol_name(transport));
+                t.protocols.sort_by_key(|p| ["UDP", "TCP", "TLS"].iter().position(|x| x == p));
+                t.protocols.dedup();
+                report(server, t);
+            } else if remaining[server] == 0 && t.latency_ms.is_none() {
+                report(server, t);
+            }
+        }
+    }
+    let mut first_failure = String::new();
+    while let Some(result) = set.join_next().await {
+        let failure = result.map_err(|_| "Proton test worker stopped unexpectedly".to_string())?;
+        if first_failure.is_empty() {
+            first_failure = failure.unwrap_or_default();
+        }
     }
     let none = tested.iter().all(|t| t.latency_ms.is_none());
     Ok((tested, if none { first_failure } else { String::new() }))
@@ -485,6 +517,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn open_proton_sends_custom_noise_before_the_udp_handshake() {
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let public = PublicKey::from(&StaticSecret::from([1u8; 32])).to_bytes();
+        let settings = json!({
+            "wireguard-noise": {"level": "custom", "count": "2", "size": "73", "delay": "1"},
+            "proton": {"private-key": b64([2u8; 32]), "protocol": "wireguard-udp", "udp-port": port,
+                "servers": [{"public-key": b64(public), "udp-ip": "127.0.0.1"}]}
+        });
+        let connect = tokio::spawn(async move { crate::warp_link::open_proton(&settings).await });
+        tokio::time::timeout(Duration::from_secs(4), async {
+            let mut packet = [0u8; 256];
+            for _ in 0..2 {
+                assert_eq!(server.recv_from(&mut packet).await.unwrap().0, 73);
+            }
+            assert_eq!(server.recv_from(&mut packet).await.unwrap().0, 148);
+            assert_eq!(&packet[..4], &[1, 0, 0, 0]);
+        }).await.unwrap();
+        connect.abort();
+    }
+
+    #[tokio::test]
     async fn the_test_asks_through_each_servers_tunnel() {
         let (server_key, client_key) = ([1u8; 32], [2u8; 32]);
         let server_public = PublicKey::from(&StaticSecret::from(server_key)).to_bytes();
@@ -500,7 +554,17 @@ mod tests {
             {"id": "c", "public-key": b64([9u8; 32]), "udp-ip": "127.0.0.1"},
         ]);
         let began = Instant::now();
-        let (tested, error) = test_within(&settings(servers), Duration::from_millis(1000)).await.unwrap();
+        let mut events = Vec::new();
+        let (tested, error) = run_test(&settings(servers), Duration::from_millis(1000), |i, t| {
+            events.push((i, t.clone()));
+        }).await.unwrap();
+        assert_eq!(events[0].0, 0);
+        assert_eq!(events[0].1.protocols, ["UDP"]);
+        assert!(events.contains(&(0, tested[0].clone())));
+        for i in [1, 2] {
+            assert_eq!(events.iter().filter(|(index, _)| *index == i).count(), 1);
+            assert!(events.contains(&(i, Tested::default())));
+        }
         assert!(began.elapsed() < Duration::from_secs(4), "server keys side by side: {:?}", began.elapsed());
         assert!(tested[0].latency_ms.is_some_and(|ms| ms < 1000), "{tested:?}");
         assert_eq!(tested[0].protocols, ["UDP", "TCP"]);

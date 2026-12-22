@@ -1,9 +1,8 @@
 //! What the user adds as a profile, as the current app reads it (hiddify-app-main
 //! lib/utils/link_parsers.dart, lib/features/profile/data/profile_parser.dart): a subscription link,
-//! downloaded, or anything else the core's parser reads (share links, base64, sing-box, Clash,
+//! downloaded, or a local config (share links, base64, sing-box, Clash,
 //! WireGuard, OpenVPN).
 
-use crate::core::Core;
 use crate::store::Profile;
 use base64::Engine;
 use percent_encoding::percent_decode_str;
@@ -11,9 +10,8 @@ use std::collections::HashMap;
 use std::time::Duration;
 use url::Url;
 
-// subscription servers pick the format they answer in by it: the current app's, so they answer Jiyu
-// as they answer it; a profile may set its own
-pub const USER_AGENT: &str = "HiddifyNext/6.0.13 (linux) like ClashMeta v2ray sing-box";
+// Keep a profile's explicit override. Servers that detect sing-box can omit XHTTP entirely.
+pub use jiyu_net::fetch::SUBSCRIPTION_AGENT as USER_AGENT;
 
 /// The ways a subscription is downloaded (the core's fetch routes): its value, its label.
 pub const ROUTES: [(&str, &str); 4] = [("", "Direct"), ("fragment", "Fragment"), ("warp", "WARP"), ("mhr", "MHR")];
@@ -28,7 +26,7 @@ pub fn subscription(input: &str) -> Option<(String, String)> {
     let link = Url::parse(input).ok()?;
     let query = |key: &str| link.query_pairs().find(|(k, _)| k == key).map(|(_, v)| v.into_owned());
     match link.scheme() {
-        "http" | "https" if link.host_str().is_some() => Some((input.to_string(), query("name").unwrap_or_default())),
+        "http" | "https" if link.host_str().is_some() && link.username().is_empty() && link.password().is_none() => Some((input.to_string(), query("name").unwrap_or_default())),
         "hiddify" => match query("url") {
             Some(url) => Some((url, query("name").filter(|n| !n.is_empty()).unwrap_or_else(|| fragment(&link)))),
             // hiddify://<url>#name
@@ -51,7 +49,7 @@ fn fragment(link: &Url) -> String {
 
 /// Downloads a subscription: with Chrome's TLS handshake first, which some networks let through when
 /// they drop others, the profile's route's way (crate::fetch, as the core's FetchUrl); straight, then
-/// with reqwest's TLS too. Returns the body and the headers, names in lower case.
+/// with Firefox's too. Returns the body and the headers, names in lower case.
 pub async fn download(settings: &crate::store::Settings, url: &str, user_agent: &str, route: &str) -> Result<(String, HashMap<String, String>), String> {
     let user_agent = if user_agent.trim().is_empty() { USER_AGENT } else { user_agent.trim() };
     let core_error = match crate::fetch::download(settings, url, user_agent, route, Duration::from_secs(30)).await {
@@ -62,20 +60,14 @@ pub async fn download(settings: &crate::store::Settings, url: &str, user_agent: 
     if !route.is_empty() {
         return Err(format!("Could not download it through {}: {core_error}", route.to_uppercase()));
     }
-    let client = reqwest::Client::builder()
-        .user_agent(user_agent)
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let res = client.get(url).send().await.and_then(|r| r.error_for_status());
-    let res = res.map_err(|e| format!("Could not download it: {core_error}; {e}"))?;
-    let headers = res
-        .headers()
-        .iter()
-        .map(|(k, v)| (k.as_str().to_lowercase(), String::from_utf8_lossy(v.as_bytes()).into_owned()))
-        .collect();
-    let body = res.text().await.map_err(|e| e.to_string())?;
-    Ok((body, headers))
+    let way = jiyu_net::fetch::Way::Direct { hello: jiyu_net::tls::hello("firefox"), tricks: &Default::default() };
+    let headers = [("user-agent", user_agent.to_string()), ("accept", "*/*".to_string())];
+    let answer = jiyu_net::fetch::get(&way, url, &headers, Duration::from_secs(30)).await;
+    let (status, headers, body) = answer.map_err(|e| format!("Could not download it: {core_error}; {e}"))?;
+    if !(200..300).contains(&status) {
+        return Err(format!("Could not download it: {core_error}; HTTP {status}"));
+    }
+    Ok((String::from_utf8_lossy(&body).into_owned(), headers.into_iter().map(|(k, v)| (k.to_lowercase(), v)).collect()))
 }
 
 /// The headers a subscription writes at the top of its body ("#profile-title: …" or "//…"), names in
@@ -194,20 +186,35 @@ pub fn local_name(content: &str) -> String {
 }
 
 /// Reads what the user added: a subscription is downloaded, with the profile's user agent and route;
-/// whatever it is, the core must be able to run it, and its parse is kept as the profile's configs.
+/// the Rust importer normalizes the source and keeps the resulting profile configs.
 /// `name` is the user's, or empty; `known`, the profile updated: its parse is kept for the same content,
-/// so an update that changed nothing starts no core.
-pub async fn resolve(core: &Core, settings: &crate::store::Settings, name: &str, input: &str, user_agent: &str, route: &str, known: Option<&Profile>) -> Result<Profile, String> {
+/// so an unchanged subscription keeps the same config tags.
+pub async fn resolve(settings: &crate::store::Settings, name: &str, input: &str, user_agent: &str, route: &str, known: Option<&Profile>) -> Result<Profile, String> {
     let name = name.trim();
     if input.trim().is_empty() {
         return Err("Paste a subscription link, share links or a config.".into());
     }
     let parse = |content: String| async move {
         if let Some(parsed) = known.and_then(|k| same_parse(k, &content)) {
-            return Ok((content, parsed));
+            return Ok::<_, String>((content, parsed));
         }
-        let parsed = core.parse(&content).await?;
-        serde_json::from_str::<serde_json::Value>(&parsed).map(|p| (content, p)).map_err(|e| e.to_string())
+        let sources = nested_subscriptions(&content);
+        use futures_util::{StreamExt, stream};
+        let fetched = stream::iter(sources).map(|source| async move {
+            match source {
+                Source::Inline(value) => Some(value),
+                Source::Subscription(url) => download(settings, &url, user_agent, route).await.ok().map(|(body, _)| body),
+                Source::Outline(url, name) => {
+                    let (body, _) = download(settings, &url, user_agent, route).await.ok()?;
+                    match serde_json::from_str::<serde_json::Value>(&body) {
+                        Ok(config) => jiyu_net::import::outline(&config, &name).ok().map(|value| value.to_string()),
+                        Err(_) => Some(body),
+                    }
+                }
+            }
+        }).buffered(4).collect::<Vec<_>>().await;
+        let parsed = jiyu_net::import::parse_sources(fetched.iter().filter_map(Option::as_deref))?;
+        Ok((content, parsed))
     };
     let mut profile = Profile { user_agent: user_agent.trim().into(), route: route.into(), ..Default::default() };
     if let Some((url, link_name)) = subscription(input) {
@@ -216,16 +223,63 @@ pub async fn resolve(core: &Core, settings: &crate::store::Settings, name: &str,
         for (k, v) in body_headers(&body) {
             headers.entry(k).or_insert(v);
         }
-        let (content, parsed) = parse(body).await.map_err(|e| format!("The subscription is not a profile the core can run: {e}"))?;
+        let (content, parsed) = parse(body).await.map_err(|e| format!("Could not read the subscription: {e}"))?;
         profile.name = if name.is_empty() { remote_name(&url, &link_name, &headers) } else { name.to_string() };
         profile.usage = usage(&headers);
         (profile.content, profile.parsed, profile.url) = (content, parsed, url);
         return Ok(profile);
     }
-    let (content, parsed) = parse(input.trim().to_string()).await.map_err(|e| format!("Not a profile the core can run: {e}"))?;
+    let (content, parsed) = parse(input.trim().to_string()).await.map_err(|e| format!("Could not read the profile: {e}"))?;
     profile.name = if name.is_empty() { local_name(&content) } else { name.to_string() };
     (profile.content, profile.parsed) = (content, parsed);
     Ok(profile)
+}
+
+enum Source {
+    Inline(String),
+    Subscription(String),
+    Outline(String, String),
+}
+
+/// Subscription list entries are expanded one level deep, keeping their position in the list.
+fn nested_subscriptions(content: &str) -> Vec<Source> {
+    let source_url = |candidate: &str| {
+        if candidate.contains(char::is_whitespace) { return None; }
+        let url = Url::parse(candidate).ok()?;
+        if url.host_str().is_none() || !url.username().is_empty() || url.password().is_some() { return None; }
+        match url.scheme() {
+            "http" | "https" if url.fragment().is_none() && !url.path().trim_matches('/').is_empty() => {
+                Some(Source::Subscription(candidate.to_string()))
+            }
+            "ssconf" => {
+                let name = fragment(&url);
+                let mut url = Url::parse(&format!("https://{}", candidate.strip_prefix("ssconf://")?)).ok()?;
+                url.set_fragment(None);
+                Some(Source::Outline(url.to_string(), name))
+            }
+            _ => None,
+        }
+    };
+    let mut sources = Vec::new();
+    let mut inline = String::new();
+    let mut links = 0;
+    for line in content.lines() {
+        if let Some(source) = (line == line.trim_start()).then(|| source_url(line.trim())).flatten() {
+            if links == 32 { continue; }
+            links += 1;
+            if !inline.trim().is_empty() {
+                sources.push(Source::Inline(std::mem::take(&mut inline)));
+            }
+            sources.push(source);
+        } else {
+            inline.push_str(line);
+            inline.push('\n');
+        }
+    }
+    if !inline.trim().is_empty() {
+        sources.push(Source::Inline(inline));
+    }
+    sources
 }
 
 /// The profile's parse, when it was made of this very content.

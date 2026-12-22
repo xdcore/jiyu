@@ -223,8 +223,8 @@ fn nft_installed() -> bool {
     Command::new("nft").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok()
 }
 
-/// Lets the Rust engine's direct addresses through the block while it runs: the Go engine sends direct
-/// traffic from this service, the Rust one routes it back to the host's table, from the app's own socket.
+/// Lets the engine's direct addresses through the block while it runs: it routes them back to the host's table, from the
+/// app's own socket.
 // shortcut: one nft run a lookup that routes new direct addresses (a few ms); batch them if lookups slow down
 pub fn allow_direct(nets: &[(std::net::IpAddr, u8)]) {
     if nets.is_empty() || !ON.load(std::sync::atomic::Ordering::SeqCst) {

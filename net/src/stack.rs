@@ -14,12 +14,16 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, mpsc};
 
-/// Each TCP connection's buffers, each way
-const BUFFER: usize = 256 << 10;
+/// Bound packet buffering when a tunnel or its consumer falls behind: a connection's whole window may come at once.
+pub const PACKET_QUEUE: usize = 4096;
+
+/// Each TCP connection's buffers, each way: a connection's speed is at most this in a round trip. Memory is taken
+/// only for what waits in them.
+const BUFFER: usize = 4 << 20;
 /// Each inbound connection's, many at once from a TUN's apps
 const INBOUND_BUFFER: usize = 64 << 10;
 /// How long a taken connection may take to be established
@@ -30,6 +34,39 @@ struct Queue {
     rx: VecDeque<Vec<u8>>,
     tx: Vec<Vec<u8>>,
     mtu: usize,
+}
+
+/// A socket's two buffers, from the system itself: memory is taken as they fill, not when they are made (an allocator
+/// that reuses a block clears all of it), and goes back whole with them.
+struct Buffers {
+    at: *mut libc::c_void,
+    size: usize,
+}
+
+// SAFETY: the memory is its own, and reached only through the socket under the stack's lock
+unsafe impl Send for Buffers {}
+
+impl Buffers {
+    /// A TCP socket on buffers of `each` bytes, which must go before them.
+    fn socket(each: usize) -> io::Result<(tcp::Socket<'static>, Buffers)> {
+        // SAFETY: new private memory of this size, cut into two slices that nothing else has; they live in the socket,
+        // which Inner removes or drops before the Buffers
+        unsafe {
+            let at = libc::mmap(std::ptr::null_mut(), 2 * each, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE, -1, 0);
+            if at == libc::MAP_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+            let half = |i: usize| tcp::SocketBuffer::new(std::slice::from_raw_parts_mut(at.cast::<u8>().add(i * each), each));
+            Ok((tcp::Socket::new(half(0), half(1)), Buffers { at, size: 2 * each }))
+        }
+    }
+}
+
+impl Drop for Buffers {
+    fn drop(&mut self) {
+        // SAFETY: what mmap gave, once
+        unsafe { libc::munmap(self.at, self.size) };
+    }
 }
 
 struct Rx(Vec<u8>);
@@ -74,22 +111,34 @@ impl Device for Queue {
 struct Inner {
     iface: Interface,
     sockets: SocketSet<'static>,
+    /// after them: dropped last
+    buffers: HashMap<SocketHandle, Buffers>,
     queue: Queue,
     dns: Option<SocketHandle>,
     /// inbound: the connections taken, by source and destination (a SYN sent again is not a new one)
     taken: HashMap<(SocketAddr, SocketAddr), SocketHandle>,
     /// sockets whose stream is gone, removed once closed
     released: Vec<SocketHandle>,
+    // Overlapping bulk writers share one uplink, so leave less spare data per stream.
+    last_writer: Option<(SocketHandle, Instant)>,
+    shared_until: Option<Instant>,
 }
 
 impl Inner {
+    fn add(&mut self, socket: tcp::Socket<'static>, buffers: Buffers) -> SocketHandle {
+        let handle = self.sockets.add(socket);
+        self.buffers.insert(handle, buffers);
+        handle
+    }
+
     fn sweep(&mut self) {
-        let Inner { sockets, released, taken, .. } = self;
+        let Inner { sockets, buffers, released, taken, .. } = self;
         released.retain(|&h| {
             if sockets.get::<tcp::Socket>(h).state() != tcp::State::Closed {
                 return true;
             }
             sockets.remove(h);
+            buffers.remove(&h);
             taken.retain(|_, t| *t != h);
             false
         });
@@ -134,13 +183,13 @@ fn now() -> smoltcp::time::Instant {
 impl Stack {
     /// A stack with the tunnel's `addresses`, its packets at most `mtu` bytes, asking `dns` for names:
     /// what it sends goes to `out`, what the tunnel gives comes from `incoming`.
-    pub fn new(addresses: &[(IpAddr, u8)], mtu: u16, dns: IpAddr, out: mpsc::UnboundedSender<Vec<u8>>, incoming: mpsc::UnboundedReceiver<Vec<u8>>) -> Stack {
+    pub fn new(addresses: &[(IpAddr, u8)], mtu: u16, dns: IpAddr, out: mpsc::Sender<Vec<u8>>, incoming: mpsc::Receiver<Vec<u8>>) -> Stack {
         Stack::start(addresses, mtu, Some(dns), out, incoming, None)
     }
 
     /// A stack that takes every TCP connection its packets open, to any address: each one, once
     /// established, comes out of the receiver returned.
-    pub fn inbound(mtu: u16, out: mpsc::UnboundedSender<Vec<u8>>, incoming: mpsc::UnboundedReceiver<Vec<u8>>) -> (Stack, mpsc::UnboundedReceiver<Accepted>) {
+    pub fn inbound(mtu: u16, out: mpsc::Sender<Vec<u8>>, incoming: mpsc::Receiver<Vec<u8>>) -> (Stack, mpsc::UnboundedReceiver<Accepted>) {
         let (accepted, taken) = mpsc::unbounded_channel();
         // an address of its own only for smoltcp: replies go from the address each app asked for
         (Stack::start(&[(IpAddr::V4(Ipv4Addr::new(169, 254, 0, 2)), 32)], mtu, None, out, incoming, Some(accepted)), taken)
@@ -150,8 +199,8 @@ impl Stack {
         addresses: &[(IpAddr, u8)],
         mtu: u16,
         dns: Option<IpAddr>,
-        out: mpsc::UnboundedSender<Vec<u8>>,
-        mut incoming: mpsc::UnboundedReceiver<Vec<u8>>,
+        out: mpsc::Sender<Vec<u8>>,
+        mut incoming: mpsc::Receiver<Vec<u8>>,
         accepted: Option<mpsc::UnboundedSender<Accepted>>,
     ) -> Stack {
         let mut queue = Queue { rx: VecDeque::new(), tx: Vec::new(), mtu: usize::from(mtu) };
@@ -170,7 +219,7 @@ impl Stack {
         let mut first = [0u8; 2];
         let _ = getrandom::fill(&mut first);
         let shared = Arc::new(Shared {
-            inner: Mutex::new(Inner { iface, sockets, queue, dns, taken: HashMap::new(), released: Vec::new() }),
+            inner: Mutex::new(Inner { iface, sockets, buffers: HashMap::new(), queue, dns, taken: HashMap::new(), released: Vec::new(), last_writer: None, shared_until: None }),
             poke: Notify::new(),
             alive: AtomicBool::new(true),
             port: AtomicU16::new(49152 + u16::from_le_bytes(first) % 16000),
@@ -183,7 +232,9 @@ impl Stack {
                     let Inner { iface, sockets, queue, .. } = &mut *g;
                     iface.poll(now(), queue, sockets);
                     for packet in queue.tx.drain(..) {
-                        if out.send(packet).is_err() {
+                        // Never wait under the socket lock. TCP recovers a full queue as packet loss.
+                        if let Err(mpsc::error::TrySendError::Closed(_)) = out.try_send(packet) {
+                            driven.alive.store(false, Ordering::SeqCst);
                             return;
                         }
                     }
@@ -198,9 +249,25 @@ impl Stack {
                             return;
                         };
                         let mut g = driven.inner.lock().unwrap();
-                        for packet in std::iter::once(packet).chain(std::iter::from_fn(|| incoming.try_recv().ok())) {
+                        for packet in std::iter::once(packet).chain(std::iter::from_fn(|| incoming.try_recv().ok())).take(PACKET_QUEUE) {
                             if let Some(accepted) = &accepted {
                                 take(&driven, &mut g, &packet, accepted);
+                                if let Some(ip) = crate::packet::parse(&packet)
+                                    && ip.flow.protocol == crate::packet::TCP
+                                    && let IpAddr::V6(dst) = ip.flow.dst
+                                    && !dst.is_multicast() && !dst.is_unspecified()
+                                {
+                                    // smoltcp's AnyIP only accepts IPv4. Give it this packet's
+                                    // addressed IPv6 temporarily. TCP sockets retain their own endpoints.
+                                    let Inner { iface, sockets, queue, .. } = &mut *g;
+                                    iface.update_ip_addrs(|addrs| {
+                                        let _ = addrs.push(IpCidr::new(dst.into(), 128));
+                                    });
+                                    queue.rx.push_front(packet);
+                                    iface.poll_ingress_single(now(), queue, sockets);
+                                    iface.update_ip_addrs(|addrs| addrs.truncate(1));
+                                    continue;
+                                }
                             }
                             g.queue.rx.push_back(packet);
                         }
@@ -246,17 +313,19 @@ impl Stack {
     /// A TCP connection to `to` through the tunnel, once it is established.
     pub async fn connect(&self, to: SocketAddr) -> io::Result<TcpStream> {
         let shared = self.shared.clone();
-        let handle = {
+        let (handle, mtu) = {
             let mut g = shared.inner.lock().unwrap();
-            let mut socket = tcp::Socket::new(tcp::SocketBuffer::new(vec![0u8; BUFFER]), tcp::SocketBuffer::new(vec![0u8; BUFFER]));
+            let (mut socket, buffers) = Buffers::socket(BUFFER)?;
             let port = shared.port.fetch_add(1, Ordering::SeqCst).max(49152);
-            let Inner { iface, sockets, .. } = &mut *g;
-            socket.connect(iface.context(), to, port).map_err(|e| other(format!("{to}: {e:?}")))?;
-            sockets.add(socket)
+            socket.connect(g.iface.context(), to, port).map_err(|e| other(format!("{to}: {e:?}")))?;
+            (g.add(socket, buffers), g.queue.mtu)
         };
+        let start = Instant::now();
         shared.poke.notify_one();
-        let stream = TcpStream { shared, handle };
+        let mut stream = TcpStream { shared, handle, upload: None };
         std::future::poll_fn(|cx| stream.established(cx)).await.map_err(|e| io::Error::new(e.kind(), format!("{to}: {e}")))?;
+        let headers = if to.is_ipv4() { 40 } else { 60 };
+        stream.upload = Some(Upload::new(start.elapsed(), mtu.saturating_sub(headers).max(1)));
         Ok(stream)
     }
 
@@ -265,12 +334,12 @@ impl Stack {
         let shared = self.shared.clone();
         let handle = {
             let mut g = shared.inner.lock().unwrap();
-            let mut socket = tcp::Socket::new(tcp::SocketBuffer::new(vec![0u8; BUFFER]), tcp::SocketBuffer::new(vec![0u8; BUFFER]));
+            let (mut socket, buffers) = Buffers::socket(BUFFER)?;
             socket.listen(port).map_err(|e| other(format!("port {port}: {e:?}")))?;
-            g.sockets.add(socket)
+            g.add(socket, buffers)
         };
         Ok(async move {
-            let stream = TcpStream { shared, handle };
+            let stream = TcpStream { shared, handle, upload: None };
             std::future::poll_fn(|cx| stream.established(cx)).await?;
             Ok(stream)
         })
@@ -288,13 +357,13 @@ fn take(shared: &Arc<Shared>, g: &mut Inner, packet: &[u8], accepted: &mpsc::Unb
     if g.taken.contains_key(&(src, dst)) {
         return;
     }
-    let mut socket = tcp::Socket::new(tcp::SocketBuffer::new(vec![0u8; INBOUND_BUFFER]), tcp::SocketBuffer::new(vec![0u8; INBOUND_BUFFER]));
+    let Ok((mut socket, buffers)) = Buffers::socket(INBOUND_BUFFER) else { return };
     if socket.listen(smoltcp::wire::IpListenEndpoint { addr: Some(IpAddress::from(dst.ip())), port: dst.port() }).is_err() {
         return;
     }
-    let handle = g.sockets.add(socket);
+    let handle = g.add(socket, buffers);
     g.taken.insert((src, dst), handle);
-    let (stream, accepted) = (TcpStream { shared: shared.clone(), handle }, accepted.clone());
+    let (stream, accepted) = (TcpStream { shared: shared.clone(), handle, upload: None }, accepted.clone());
     tokio::spawn(async move {
         if let Ok(Ok(())) = tokio::time::timeout(HANDSHAKE, std::future::poll_fn(|cx| stream.established(cx))).await {
             let _ = accepted.send((stream, src, dst));
@@ -306,8 +375,55 @@ fn other(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
 
+// Limit the application's backlog to roughly one RTT of delivered bytes plus ACK headroom.
+// Reno still controls how much of this backlog is actually in flight.
+struct Upload {
+    rtt: Duration,
+    segment: usize,
+    limit: usize,
+    queued: usize,
+    since: Option<Instant>,
+    delivered: usize,
+}
+
+impl Upload {
+    fn new(rtt: Duration, segment: usize) -> Self {
+        Self {
+            rtt: rtt.max(Duration::from_millis(1)), segment,
+            limit: 2 * segment, queued: 0, since: None, delivered: 0,
+        }
+    }
+
+    fn allowance(&mut self, queued: usize, now: Instant, shared: bool) -> usize {
+        let acked = self.queued.saturating_sub(queued);
+        self.queued = queued;
+        if acked > 0 {
+            let elapsed = now.duration_since(*self.since.get_or_insert(now));
+            // Ignore the first ACK and gaps between separate bursts.
+            if elapsed.is_zero() || elapsed > self.rtt * 4 {
+                self.since = Some(now);
+                self.delivered = 0;
+            } else {
+                self.delivered += acked;
+                if elapsed >= self.rtt {
+                    let bdp = (self.delivered as u128 * self.rtt.as_micros() / elapsed.as_micros()) as usize;
+                    // Allow 20 ms of additional data, capped at half a round trip, with room for a delayed ACK.
+                    let headroom = (bdp as u128 * 20_000 / self.rtt.as_micros()) as usize;
+                    let extra = if shared { self.segment } else { 2 * self.segment };
+                    let target = bdp + headroom.min(bdp / 2).max(extra);
+                    self.limit = target.next_multiple_of(self.segment).max(2 * self.segment).min(BUFFER);
+                    self.since = Some(now);
+                    self.delivered = 0;
+                }
+            }
+        }
+        self.limit.saturating_sub(queued)
+    }
+}
+
 /// A TCP connection through the stack.
 pub struct TcpStream {
+    upload: Option<Upload>,
     shared: Arc<Shared>,
     handle: SocketHandle,
 }
@@ -374,16 +490,30 @@ impl AsyncRead for TcpStream {
 
 impl AsyncWrite for TcpStream {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
-        self.shared.check()?;
-        let mut g = self.shared.inner.lock().unwrap();
-        let socket = g.sockets.get_mut::<tcp::Socket>(self.handle);
+        let this = self.get_mut();
+        this.shared.check()?;
+        let mut g = this.shared.inner.lock().unwrap();
+        let Inner { sockets, last_writer, shared_until, .. } = &mut *g;
+        let socket = sockets.get_mut::<tcp::Socket>(this.handle);
         if !socket.may_send() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        if socket.can_send() {
-            let n = socket.send_slice(data).map_err(other)?;
+        if data.is_empty() { return Poll::Ready(Ok(0)); }
+        let available = this.upload.as_mut().map_or(data.len(), |upload| {
+            let now = Instant::now();
+            if data.len() >= upload.segment {
+                if last_writer.is_some_and(|(handle, time)| handle != this.handle && now.duration_since(time) <= upload.rtt) {
+                    *shared_until = Some(now + 2 * upload.rtt);
+                }
+                *last_writer = Some((this.handle, now));
+            }
+            upload.allowance(socket.send_queue(), now, shared_until.is_some_and(|end| end > now))
+        });
+        if socket.can_send() && available != 0 {
+            let n = socket.send_slice(&data[..available.min(data.len())]).map_err(other)?;
+            if let Some(upload) = &mut this.upload { upload.queued += n; }
             drop(g);
-            self.shared.poke.notify_one();
+            this.shared.poke.notify_one();
             return Poll::Ready(Ok(n));
         }
         socket.register_send_waker(cx.waker());
@@ -406,17 +536,37 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    #[test]
+    fn upload_backlog_tracks_delivery_and_ignores_idle_time() {
+        let rtt = Duration::from_millis(160);
+        let start = Instant::now();
+        let mut upload = Upload::new(rtt, 1200);
+        upload.queued = 7200;
+        assert_eq!(upload.allowance(7200, start, false), 0);
+        assert_eq!(upload.allowance(6000, start, false), 0);
+        assert_eq!(upload.allowance(0, start + rtt, false), 8400);
+        upload.queued = 8400;
+        assert_eq!(upload.allowance(0, start + rtt * 10, false), 8400);
+        upload.queued = 8400;
+        assert_eq!(upload.allowance(7200, start + rtt * 11, false), 0);
+        assert_eq!(upload.allowance(0, start + rtt * 12, true), 8400);
+        upload.queued = 7200;
+        assert_eq!(upload.allowance(0, start + rtt * 13, false), 9600);
+    }
+
     /// Two stacks wired to each other: a connection from one to a listener on the other, both ways.
     #[tokio::test]
     async fn a_connection_between_two_stacks() {
-        let (a_out, b_in) = mpsc::unbounded_channel();
-        let (b_out, a_in) = mpsc::unbounded_channel();
+        let (a_out, b_in) = mpsc::channel(PACKET_QUEUE);
+        let (b_out, a_in) = mpsc::channel(PACKET_QUEUE);
         let a_ip: IpAddr = "10.0.0.1".parse().unwrap();
         let b_ip: IpAddr = "10.0.0.2".parse().unwrap();
         let a = Stack::new(&[(a_ip, 32)], 1280, b_ip, a_out, a_in);
         let b = Stack::new(&[(b_ip, 32)], 1280, a_ip, b_out, b_in);
         let listener = b.listen(80).unwrap();
         let mut client = tokio::time::timeout(Duration::from_secs(5), a.connect(SocketAddr::new(b_ip, 80))).await.unwrap().unwrap();
+        assert!(matches!(client.shared.inner.lock().unwrap().sockets.get::<tcp::Socket>(client.handle)
+            .congestion_control(), tcp::CongestionControl::Reno));
         let big: Vec<u8> = (0..300_000u32).map(|i| i as u8).collect();
         let sent = big.clone();
         let writer = tokio::spawn(async move {
@@ -443,27 +593,32 @@ mod tests {
     /// the destination asked for; a closed one leaves the set.
     #[tokio::test]
     async fn inbound_takes_any_address() {
-        let (a_out, b_in) = mpsc::unbounded_channel();
-        let (b_out, a_in) = mpsc::unbounded_channel();
+        let (a_out, b_in) = mpsc::channel(PACKET_QUEUE);
+        let (b_out, a_in) = mpsc::channel(PACKET_QUEUE);
         let app_ip: IpAddr = "172.19.0.1".parse().unwrap();
-        let app = Stack::new(&[(app_ip, 30)], 1500, app_ip, a_out, a_in);
+        let app_v6: IpAddr = "fd00::42".parse().unwrap();
+        let app = Stack::new(&[(app_ip, 30), (app_v6, 128)], 1500, app_ip, a_out, a_in);
         let (inbound, mut taken) = Stack::inbound(1500, b_out, b_in);
-        for to in ["93.184.216.34:443", "1.2.3.4:80", "93.184.216.34:443"] {
+        for to in ["93.184.216.34:443", "[2001:db8::80]:80", "1.2.3.4:80", "[2001:db8:1::80]:80"] {
             let to: SocketAddr = to.parse().unwrap();
             let mut client = tokio::time::timeout(Duration::from_secs(5), app.connect(to)).await.unwrap().unwrap();
             let (mut served, src, dst) = tokio::time::timeout(Duration::from_secs(5), taken.recv()).await.unwrap().unwrap();
-            assert_eq!((src.ip(), dst), (app_ip, to));
+            assert_eq!((src.ip(), dst), (if to.is_ipv6() { app_v6 } else { app_ip }, to));
             client.write_all(b"hello").await.unwrap();
             let mut got = [0u8; 5];
             served.read_exact(&mut got).await.unwrap();
             served.write_all(&got.map(|b| b.to_ascii_uppercase())).await.unwrap();
             client.read_exact(&mut got).await.unwrap();
             assert_eq!(&got, b"HELLO");
-            drop(served);
+            client.shutdown().await.unwrap();
+            assert_eq!(tokio::time::timeout(Duration::from_secs(5), served.read(&mut got)).await.unwrap().unwrap(), 0);
+            served.shutdown().await.unwrap();
             assert_eq!(tokio::time::timeout(Duration::from_secs(5), client.read(&mut got)).await.unwrap().unwrap(), 0, "the end reaches the app");
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let left = inbound.shared.inner.lock().unwrap().taken.len();
-        assert!(left <= 3, "closed connections leave the set ({left} left)");
+        // A fully closed stream may remain in TIME-WAIT until smoltcp's timer expires.
+        let inner = inbound.shared.inner.lock().unwrap();
+        for &handle in inner.taken.values() {
+            assert_ne!(inner.sockets.get::<tcp::Socket>(handle).state(), tcp::State::Established);
+        }
     }
 }

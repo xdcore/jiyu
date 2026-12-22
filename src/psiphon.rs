@@ -7,83 +7,13 @@ use crate::argo;
 use crate::store::{self, Settings};
 use base64::Engine;
 use std::collections::{HashMap, VecDeque};
-use std::io::Read;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-/// The regions Psiphon can exit in (the current app's PsiphonRegion), AUTO first.
-pub const REGIONS: [(&str, &str); 32] = [
-    ("AUTO", "Auto"),
-    ("AT", "Austria"),
-    ("AU", "Australia"),
-    ("BE", "Belgium"),
-    ("BG", "Bulgaria"),
-    ("CA", "Canada"),
-    ("CH", "Switzerland"),
-    ("CZ", "Czech Republic"),
-    ("DE", "Germany"),
-    ("DK", "Denmark"),
-    ("EE", "Estonia"),
-    ("ES", "Spain"),
-    ("FI", "Finland"),
-    ("FR", "France"),
-    ("GB", "United Kingdom"),
-    ("HR", "Croatia"),
-    ("HU", "Hungary"),
-    ("IE", "Ireland"),
-    ("IN", "India"),
-    ("IT", "Italy"),
-    ("JP", "Japan"),
-    ("LV", "Latvia"),
-    ("NL", "Netherlands"),
-    ("NO", "Norway"),
-    ("PL", "Poland"),
-    ("PT", "Portugal"),
-    ("RO", "Romania"),
-    ("RS", "Serbia"),
-    ("SE", "Sweden"),
-    ("SG", "Singapore"),
-    ("SK", "Slovakia"),
-    ("US", "United States"),
-];
-
-/// The tunnel protocols Psiphon can be held to (the current app's psiphonProtocols).
-pub const PROTOCOLS: [&str; 15] = [
-    "SSH",
-    "OSSH",
-    "TLS-OSSH",
-    "SHADOWSOCKS-OSSH",
-    "UNFRONTED-MEEK-OSSH",
-    "UNFRONTED-MEEK-HTTPS-OSSH",
-    "UNFRONTED-MEEK-SESSION-TICKET-OSSH",
-    "FRONTED-MEEK-OSSH",
-    "FRONTED-MEEK-CDN-OSSH",
-    "FRONTED-MEEK-HTTP-OSSH",
-    "FRONTED-MEEK-CDN-HTTP-OSSH",
-    "QUIC-OSSH",
-    "FRONTED-MEEK-QUIC-OSSH",
-    "FRONTED-MEEK-CDN-QUIC-OSSH",
-    "CONJURE-OSSH",
-];
-
-/// The CDNs domain fronting goes through, by the core's set names (hiddify-sing-box
-/// protocol/psiphon/h_cdn_edges.go), with the names shown.
-pub const CDNS: [(&str, &str); 10] = [
-    ("psiphon-akamai", "Akamai"),
-    ("legacy-android-overrides", "Akamai (legacy)"),
-    ("curated-fronting", "Akamai (curated)"),
-    ("fastly", "Fastly"),
-    ("cloudflare", "Cloudflare"),
-    ("cloudfront", "Amazon CloudFront"),
-    ("psiphon-bunny", "Bunny CDN"),
-    ("google", "Google"),
-    ("github", "GitHub"),
-    ("vercel", "Vercel"),
-];
-
-/// Where Psiphon publishes its list (hiddify-core config.PsiphonServerListURL).
-pub const LIST_URL: &str = "https://s3.amazonaws.com//psiphon/web/mjr4-p23r-puwl/server_list_compressed";
+pub use jiyu_net::psiphon_options::{CDNS, LIST_URL, PROTOCOLS, REGIONS, Server, country, read_servers};
+#[cfg(test)]
+use jiyu_net::psiphon_options::server_runs;
 
 pub fn list_file() -> PathBuf {
     store::data_dir().join("psiphon_server_list")
@@ -96,95 +26,6 @@ pub fn with_list(mut settings: Settings) -> Settings {
         settings.psiphon_list = base64::engine::general_purpose::STANDARD.encode(bytes);
     }
     settings
-}
-
-pub fn country(code: &str) -> String {
-    REGIONS.iter().skip(1).find(|r| r.0 == code).map_or(code, |r| r.1).to_string()
-}
-
-/// One server of the list.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Server {
-    pub ip: String,
-    /// its country code
-    pub region: String,
-    /// the PROTOCOLS it runs
-    pub protocols: Vec<String>,
-    /// those it runs over TCP to its own address, with their ports
-    pub tcp_ports: Vec<(String, u16)>,
-}
-
-impl Server {
-    /// Whether Psiphon can reach it with protocol ("" any).
-    pub fn runs(&self, protocol: &str) -> bool {
-        protocol.is_empty() || self.protocols.iter().any(|p| p == protocol)
-    }
-
-    /// The port a TCP test dials: protocol's when it runs it over TCP, else its first.
-    pub fn tcp_port(&self, protocol: &str) -> Option<u16> {
-        self.tcp_ports.iter().find(|p| p.0 == protocol).or(self.tcp_ports.first()).map(|p| p.1)
-    }
-}
-
-/// The servers of a Psiphon server list: zlib-compressed signed JSON whose data has a server entry
-/// per line, in hex (four fields, then its JSON). A line it cannot read is left out; an error when
-/// it is not a list at all (a captive portal's page, a cut download).
-pub fn read_servers(bytes: &[u8]) -> Result<Vec<Server>, String> {
-    let not_a_list = || "not a Psiphon server list".to_string();
-    let mut text = String::new();
-    flate2::read::ZlibDecoder::new(bytes).read_to_string(&mut text).map_err(|_| not_a_list())?;
-    let package: serde_json::Value = serde_json::from_str(&text).map_err(|_| not_a_list())?;
-    let (Some(data), Some(_)) = (package["data"].as_str(), package["signature"].as_str()) else {
-        return Err(not_a_list());
-    };
-    Ok(data.lines().filter_map(read_entry).collect())
-}
-
-fn read_entry(line: &str) -> Option<Server> {
-    let hex = line.trim();
-    if hex.is_empty() || hex.len() % 2 == 1 || !hex.is_ascii() {
-        return None;
-    }
-    let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16)).collect::<Result<_, _>>().ok()?;
-    let text = String::from_utf8(bytes).ok()?;
-    let entry: serde_json::Value = serde_json::from_str(&text[text.find('{')?..]).ok()?;
-    let capabilities: Vec<&str> = entry["capabilities"].as_array().map(|a| a.iter().filter_map(|c| c.as_str()).collect()).unwrap_or_default();
-    let port = |key: &str| entry[key].as_u64().filter(|&p| p > 0 && p <= 65535).map(|p| p as u16);
-    let meek = port("meekServerPort");
-    // the ports Psiphon dials for each (GetDialPortNumber); TLS-OSSH shares the meek port without its own
-    let ports = [
-        ("OSSH", port("sshObfuscatedPort")),
-        ("TLS-OSSH", port("tlsOSSHPort").or(meek)),
-        ("SSH", port("sshPort")),
-        ("SHADOWSOCKS-OSSH", port("sshShadowsocksPort")),
-        ("UNFRONTED-MEEK-HTTPS-OSSH", meek),
-        ("UNFRONTED-MEEK-SESSION-TICKET-OSSH", meek),
-        ("UNFRONTED-MEEK-OSSH", meek),
-    ];
-    let protocols: Vec<String> = PROTOCOLS.iter().filter(|p| server_runs(&capabilities, p)).map(|p| p.to_string()).collect();
-    Some(Server {
-        ip: entry["ipAddress"].as_str()?.to_string(),
-        region: entry["region"].as_str().unwrap_or_default().to_string(),
-        tcp_ports: ports.iter().filter_map(|(p, port)| Some((p.to_string(), (*port)?))).filter(|p| protocols.contains(&p.0)).collect(),
-        protocols,
-    })
-}
-
-/// Whether a server of these capabilities runs protocol, as Psiphon decides it (serverEntry.go
-/// hasCapability): the name without -OSSH (and -CDN, the fork's CDN forms of the fronted ones),
-/// PASSTHROUGH suffixes and QUICv1 read as plain, TLS-OSSH also on the meek HTTPS ports with
-/// PASSTHROUGH-v2.
-pub fn server_runs(capabilities: &[&str], protocol: &str) -> bool {
-    let base = protocol.replacen("-CDN", "", 1);
-    let required = base.strip_suffix("-OSSH").unwrap_or(&base);
-    capabilities.iter().any(|&original| {
-        let mut capability = original.replace("-PASSTHROUGH-v2", "").replace("-PASSTHROUGH", "");
-        if capability == "QUICv1" {
-            capability = "QUIC".into();
-        }
-        capability == required
-            || required == "TLS" && matches!(original, "UNFRONTED-MEEK-HTTPS-PASSTHROUGH-v2" | "UNFRONTED-MEEK-SESSION-TICKET-PASSTHROUGH-v2")
-    })
 }
 
 /// Gets the list again over the settings' fetch route into the list file: how many servers it has.
@@ -277,6 +118,20 @@ impl State {
     }
 }
 
+/// One server's delay in ms through a Psiphon pinned to it, in the folder of its slot, whose files no other uses
+/// meanwhile; -1 when it did not work, and why.
+pub async fn delay(settings: &serde_json::Value, ip: &str, slot: usize) -> (i32, String) {
+    let data = store::data_dir().join("working").join(format!("psiphon-test-{slot}"));
+    if let Err(e) = std::fs::create_dir_all(&data) {
+        return (-1, format!("{}: {e}", data.display()));
+    }
+    let module = jiyu_net::go::Module { program: crate::core::psiphon_path(), data, past: None };
+    match jiyu_net::url_test::psiphon_server(settings, ip, &module).await {
+        Ok(delay) => ((delay.as_millis() as i32).max(1), String::new()),
+        Err(e) => (-1, e),
+    }
+}
+
 /// The time a TCP connection to ip:port takes, in ms; -1 when none comes up in 3 s.
 async fn tcp_delay(ip: &str, port: u16) -> i32 {
     let start = Instant::now();
@@ -287,22 +142,22 @@ async fn tcp_delay(ip: &str, port: u16) -> i32 {
 }
 
 /// Runs a test of the servers as the current app does: a TCP connection to each first, which only
-/// orders them (a middlebox can answer it), the fastest first; then a real Psiphon tunnel to each in
-/// the core, whose result counts. A server whose own port for the protocol refused twice is not
-/// tunneled: Psiphon would dial that port alone. tunnel is the core's test of one IP
-/// (Core::test_psiphon_server); done is told after each result.
+/// orders them (a middlebox can answer it), the fastest first; then a real Psiphon tunnel to each,
+/// whose result counts. A server whose own port for the protocol refused twice is not
+/// tunneled: Psiphon would dial that port alone. tunnel is the test of one IP, in the slot of its
+/// worker (delay); done is told after each result.
 pub async fn test<F>(
     state: Arc<Mutex<State>>,
     run: u64,
     servers: Vec<Server>,
     protocol: String,
-    tunnel: impl Fn(String) -> F + Clone + Send + 'static,
+    tunnel: impl Fn(String, usize) -> F + Clone + Send + 'static,
     done: impl Fn() + Clone + Send + 'static,
 ) where
     F: std::future::Future<Output = (i32, String)> + Send,
 {
     const PROBES: usize = 32;
-    // each tunnel is a Psiphon of its own in the core
+    // each tunnel is a Psiphon of its own
     const TUNNELS: usize = 8;
     let still = move |state: &Arc<Mutex<State>>| state.lock().unwrap().list.run == run;
 
@@ -343,7 +198,7 @@ pub async fn test<F>(
     ordered.sort_by_key(order);
     let queue = Arc::new(Mutex::new(VecDeque::from(ordered)));
     let workers: Vec<_> = (0..TUNNELS)
-        .map(|_| {
+        .map(|slot| {
             let (queue, state, probed, protocol, tunnel, done) = (queue.clone(), state.clone(), probed.clone(), protocol.clone(), tunnel.clone(), done.clone());
             tokio::spawn(async move {
                 while still(&state) {
@@ -351,7 +206,7 @@ pub async fn test<F>(
                     let own_port = server.tcp_ports.iter().find(|p| p.0 == protocol);
                     let (ms, error) = match own_port {
                         Some((_, port)) if probed.get(&server.ip) == Some(&-1) => (-1, format!("no TCP connection to its {protocol} port {port}")),
-                        _ => tunnel(server.ip.clone()).await,
+                        _ => tunnel(server.ip.clone(), slot).await,
                     };
                     state.lock().unwrap().result(run, &server.ip, ms, error);
                     done();
@@ -423,5 +278,22 @@ mod tests {
         st.clear();
         st.result(run, "1", 120, String::new());
         assert!(st.list.tests.is_empty());
+    }
+
+    /// Real tunnels, one to each of eight servers: XDG_DATA_HOME=$(mktemp -d) JIYU_PSIPHON=target/jiyu-psiphon
+    /// LIST=<a server_list_compressed> cargo test -p jiyu a_tunnel_to_each -- --ignored --nocapture
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "the internet"]
+    async fn a_tunnel_to_each() {
+        let list = std::fs::read(std::env::var("LIST").unwrap()).unwrap();
+        let settings = Settings { psiphon_list: base64::engine::general_purpose::STANDARD.encode(&list), ..Default::default() };
+        let settings: serde_json::Value = serde_json::from_str(&settings.core_json(false)).unwrap();
+        let servers = read_servers(&list).unwrap();
+        let step = servers.len() / 8;
+        let tests = servers.iter().step_by(step).take(8).enumerate().map(|(slot, s)| delay(&settings, &s.ip, slot));
+        let results = futures_util::future::join_all(tests).await;
+        results.iter().for_each(|(ms, why)| println!("{ms} ms {}", why.split(':').next_back().unwrap()));
+        assert!(results.iter().any(|r| r.0 > 0));
+        assert_eq!(delay(&settings, "192.0.2.1", 0).await.0, -1, "of no list");
     }
 }
