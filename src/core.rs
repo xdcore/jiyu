@@ -1,5 +1,5 @@
-//! Jiyu's own VPN service (service/), which runs every tunnel: installed, started and stopped over its gRPC API, a copy of
-//! hiddify-core's (proto/).
+//! Jiyu's own VPN service (service/), which runs every tunnel: installed, started and stopped over its gRPC API
+//! (proto/).
 
 #[allow(dead_code)]
 pub mod hcommon {
@@ -118,7 +118,7 @@ impl Core {
         jiyu_net::import::parse(content).map(|config| config.to_string())
     }
 
-    /// Connects a profile through the installed VPN service, as the current app does on Linux in
+    /// Connects a profile through the installed VPN service, as Hiddify does on Linux in
     /// every mode: the proxy modes run its engine without the TUN. The service is Jiyu's Rust one,
     /// reached directly; waiting is told when it has to be installed first, and the system asks for
     /// the administrator password.
@@ -210,7 +210,7 @@ impl Core {
     }
 
     /// Lifts a kill switch turned off, at once: the service applies the kill switch of a reload
-    /// first, then refuses the reload itself while no engine runs or without a config (current app's
+    /// first, then refuses the reload itself while no engine runs or without a config (Hiddify's
     /// applyKillSwitch). Turned on, it holds from the next connect.
     pub async fn apply_kill_switch(&self, settings: &Settings) {
         // no service: no block either

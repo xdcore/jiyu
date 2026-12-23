@@ -25,7 +25,7 @@ pub struct Settings {
     /// MHR, the way through the user's Google Apps Script (hiddify-core config/mhr.go MHROptions).
     pub mhr: Mhr,
     pub inbound: Inbound,
-    /// The fragment page: the current app's TLS tricks, without its padding and mixed SNI case.
+    /// The fragment page: Hiddify's TLS tricks, without its padding and mixed SNI case.
     pub tls_tricks: TlsTricks,
     pub spoof: Spoof,
     /// The uTLS fingerprint every TLS handshake imitates (crate::utls); "" Auto, the core's pick.
@@ -85,7 +85,7 @@ impl Default for Chain {
 
 pub use jiyu_net::chain::{CHAIN_STATUSES, chain_modes};
 
-/// The Proton profile's settings, as the current app's Settings > Proton keeps them (ProtonPrefs: those
+/// The Proton profile's settings, as Hiddify's Settings > Proton keeps them (ProtonPrefs: those
 /// backed up); the core reads them in config/proton.go ProtonOptions.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
@@ -108,7 +108,7 @@ impl Default for Proton {
     }
 }
 
-/// WARP (hiddify-core config/chain.go ChainWarpOptions), as the current app's Settings > WARP.
+/// WARP (hiddify-core config/chain.go ChainWarpOptions), as Hiddify's Settings > WARP.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
 pub struct Warp {
@@ -191,7 +191,7 @@ impl Default for Masque {
     }
 }
 
-/// Psiphon (ChainPsiphonOptions), as the current app's Settings > Psiphon.
+/// Psiphon (ChainPsiphonOptions), as Hiddify's Settings > Psiphon.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
 pub struct Psiphon {
@@ -296,7 +296,7 @@ pub struct TlsTricks {
 }
 
 impl Default for TlsTricks {
-    // the current app's defaults (config_option_repository.dart TlsTricksPrefs)
+    // Hiddify's defaults (config_option_repository.dart TlsTricksPrefs)
     fn default() -> Self {
         Self {
             hello: false,
@@ -336,7 +336,7 @@ impl Default for Spoof {
 }
 
 /// How apps reach the tunnel: the mode, the TUN and the local ports (hiddify-core config
-/// hiddify_option.go InboundOptions); the current app's Settings > Inbound.
+/// hiddify_option.go InboundOptions); Hiddify's Settings > Inbound.
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct Inbound {
@@ -365,7 +365,7 @@ pub struct Inbound {
 }
 
 impl Default for Inbound {
-    // the current app's defaults; every install gets a secret (its PreferencesVersion4Migration), and
+    // Hiddify's defaults; every install gets a secret (its PreferencesVersion4Migration), and
     // one removed stays removed: only a missing field makes a new one
     fn default() -> Self {
         Self {
@@ -398,7 +398,7 @@ impl Inbound {
     }
 }
 
-/// A new proxy secret as the current app makes it (proxy_secret.dart): 8 characters without the
+/// A new proxy secret as Hiddify makes it (proxy_secret.dart): 8 characters without the
 /// ones read alike (0/O, 1/l/I), a dash after the fourth.
 pub fn new_secret() -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
@@ -441,7 +441,7 @@ pub struct Mhr {
 }
 
 impl Default for Settings {
-    // the current app's defaults; custom noise starts from the balanced preset
+    // Hiddify's defaults; custom noise starts from the balanced preset
     fn default() -> Self {
         Self {
             dark: true,
@@ -549,7 +549,7 @@ impl Settings {
                 "config": self.argo_list,
                 "preferred": self.argo_preferred,
             },
-            // the core builds the built-in profiles from the unblocker's; the same for both hops, as the current app
+            // the core builds the built-in profiles from the unblocker's; the same for both hops, as Hiddify
             "extra-security": self.hop_json(false),
             "unblocker": self.hop_json(true),
             "enable-fake-dns": self.fake_dns,
@@ -577,7 +577,7 @@ impl Settings {
         // apart: one more key overflows json!'s recursion
         v["proton-fetch"] = json!({ "mode": self.fetch_mode(&self.proton.fetch_route) });
         v["proton"] = json!(self.proton_options);
-        // both hops' modes, as the current app sends them; the status says which one runs
+        // both hops' modes, as Hiddify sends them; the status says which one runs
         v["chain-status"] = json!(self.chain.status);
         // the cores' lines reach Jiyu over LogListener, which writes them only while asked (crate::logs)
         v["log-level"] = json!(self.log_level);
@@ -621,7 +621,7 @@ impl Settings {
             warp["clean-ip"] = json!(w.clean_ip.trim());
             warp["clean-port"] = json!(w.clean_port);
         }
-        // as the current app: a block left at its defaults is not sent, the core's own (MASQUE's
+        // as Hiddify: a block left at its defaults is not sent, the core's own (MASQUE's
         // HTTP version is "" then, which only nil reads as auto)
         if w.scanner != WarpScanner::default() {
             let s = &w.scanner;
@@ -890,7 +890,7 @@ mod tests {
         assert_eq!(hop["warp"], json!({ "license-key": "", "endpoint": "scan", "mtu": 0 }));
         assert_eq!(hop["psiphon"]["region"], "AUTO");
         assert!(hop["psiphon"]["edges"] == "" && hop["psiphon"].get("server-list").is_none());
-        // the same WARP and Psiphon for both hops, as the current app; each its own mode
+        // the same WARP and Psiphon for both hops, as Hiddify; each its own mode
         assert_eq!((&v["extra-security"]["warp"], &v["extra-security"]["psiphon"]), (&hop["warp"], &hop["psiphon"]));
         assert_eq!(hop["mode"], "psiphon");
 

@@ -1,4 +1,4 @@
-//! Proton's CAPTCHA page in a window of its own, as the current app shows it on Linux (hiddify-app-main
+//! Proton's CAPTCHA page in a window of its own, as Hiddify shows it on Linux (its
 //! linux/proton_captcha.cc, ProtonCaptchaPage): once solved the page posts `{type: "pm_captcha", token}`,
 //! and the window closes with that token. WebKitGTK is opened when needed, not linked: Jiyu starts and
 //! builds without it. GTK wants a main loop of its own, so the window runs in a process of its own,

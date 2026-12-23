@@ -1,5 +1,5 @@
 //! Routing: the built-in rules (LAN and Iran go direct) and the app's own copies of their rule-sets,
-//! as the current app does them (hiddify-app-main lib/features/route_rules: rules_notifier.dart
+//! as Hiddify does them (lib/features/route_rules: rules_notifier.dart
 //! BuiltinRule, data/rule_set_files.dart). The core uses a downloaded copy instead of fetching the
 //! rule-set itself (hiddify-core v2/config/route_rules.go localRuleSetCopy).
 
@@ -54,7 +54,7 @@ pub struct Rule {
     pub lists: BTreeMap<String, Vec<String>>,
 }
 
-/// The rules the app ships with, in the order a new list starts with (the current app's
+/// The rules the app ships with, in the order a new list starts with (Hiddify's
 /// BuiltinRule): always in the list, only switched and moved; their content comes from here, so an
 /// update can change it. A copy is the way to tailor one.
 pub const BUILTINS: [&str; 3] = ["bypassLan", "blockQuic", "bypassIran"];

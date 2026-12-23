@@ -38,7 +38,7 @@ slint::include_modules!();
 
 use jiyu_net::noise::LEVELS as NOISE_LEVELS;
 
-/// The current app's URL test addresses (config_option_repository.dart), then Custom.
+/// Hiddify's URL test addresses (config_option_repository.dart), then Custom.
 const URL_PRESETS: [&str; 11] = [
     "http://connectivitycheck.gstatic.com/generate_204",
     "http://www.gstatic.com/generate_204",
@@ -193,7 +193,7 @@ fn main() -> Result<(), slint::PlatformError> {
             };
             let (weak, failures) = (weak.clone(), failures.clone());
             tokio::spawn(async move {
-                // one after another, as the current app does
+                // one after another, as Hiddify does
                 for url in &urls {
                     let mut shown = None;
                     let progress = |part: Option<f32>| {
@@ -1018,7 +1018,7 @@ fn show_profiles(ui: &AppWindow, p: &store::Profiles) {
 fn usage_text(u: store::Usage) -> String {
     let gb = |b: u64| format!("{:.1} GB", b as f64 / 1e9);
     let used = u.upload + u.download;
-    // as the current app: no total, or one of 10 TB or more (what panels send for unlimited), is no limit
+    // as Hiddify: no total, or one of 10 TB or more (what panels send for unlimited), is no limit
     let traffic = if u.total == 0 || u.total >= 10 << 40 {
         format!("{} used of ∞", gb(used))
     } else {
@@ -2002,7 +2002,7 @@ fn rule_callbacks(ui: &AppWindow, settings: &Arc<Mutex<store::Settings>>, curren
     });
 }
 
-/// A new key for Code.gs, as the current app makes one: 32 random bytes, URL-safe base64.
+/// A new key for Code.gs, as Hiddify makes one: 32 random bytes, URL-safe base64.
 fn new_key() -> Result<String, String> {
     use base64::Engine;
     let mut bytes = [0u8; 32];

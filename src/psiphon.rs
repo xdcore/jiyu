@@ -131,7 +131,7 @@ async fn tcp_delay(ip: &str, port: u16) -> i32 {
     }
 }
 
-/// Runs a test of the servers as the current app does: a TCP connection to each first, which only
+/// Runs a test of the servers as Hiddify does: a TCP connection to each first, which only
 /// orders them (a middlebox can answer it), the fastest first; then a real Psiphon tunnel to each,
 /// whose result counts. A server whose own port for the protocol refused twice is not
 /// tunneled: Psiphon would dial that port alone. tunnel is the test of one IP (delay); done is told

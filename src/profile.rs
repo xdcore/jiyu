@@ -1,4 +1,4 @@
-//! What the user adds as a profile, as the current app reads it (hiddify-app-main
+//! What the user adds as a profile, as Hiddify reads it (its
 //! lib/utils/link_parsers.dart, lib/features/profile/data/profile_parser.dart): a subscription link,
 //! downloaded, or a local config (share links, base64, sing-box, Clash,
 //! WireGuard, OpenVPN).
@@ -17,7 +17,7 @@ pub use jiyu_net::fetch::SUBSCRIPTION_AGENT as USER_AGENT;
 pub const ROUTES: [(&str, &str); 4] = [("", "Direct"), ("fragment", "Fragment"), ("warp", "WARP"), ("mhr", "MHR")];
 
 /// The subscription a line links to, with the name the link gives: an http(s) URL, or a deep link
-/// of the current app's schemes (hiddify://install-config?url=…, v2ray://…?url=…).
+/// of Hiddify's schemes (hiddify://install-config?url=…, v2ray://…?url=…).
 pub fn subscription(input: &str) -> Option<(String, String)> {
     let input = input.trim();
     if input.lines().count() != 1 {
@@ -71,7 +71,7 @@ pub async fn download(settings: &crate::store::Settings, url: &str, user_agent: 
 }
 
 /// The headers a subscription writes at the top of its body ("#profile-title: …" or "//…"), names in
-/// lower case: the current app reads them as the HTTP headers.
+/// lower case: Hiddify reads them as the HTTP headers.
 pub fn body_headers(body: &str) -> HashMap<String, String> {
     body.lines()
         .map(str::trim)
@@ -102,7 +102,7 @@ pub fn usage(headers: &HashMap<String, String>) -> Option<crate::store::Usage> {
     Some(u)
 }
 
-/// A profile's name when the user gives none, as the current app picks it: the profile-title
+/// A profile's name when the user gives none, as Hiddify picks it: the profile-title
 /// header, the content-disposition file name, the link's fragment, the file name of its path.
 pub fn remote_name(url: &str, link_name: &str, headers: &HashMap<String, String>) -> String {
     let title = headers.get("profile-title").map(|t| match t.strip_prefix("base64:") {

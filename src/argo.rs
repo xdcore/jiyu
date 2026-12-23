@@ -1,5 +1,5 @@
 //! The built-in profiles, WARP, Psiphon and Argo: locked profiles the core builds from the settings
-//! (the current app's BuiltinProfile), and Argo's public servers, got and tested here (jiyu_net::argo).
+//! (Hiddify's BuiltinProfile), and Argo's public servers, got and tested here (jiyu_net::argo).
 
 use crate::store::{self, Settings};
 use jiyu_net::argo::Remote;
@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::time::SystemTime;
 
 /// The built-in profiles: the core's key (config BuiltinProfile) and the name the list shows.
-/// The built-in profiles, as the current app lists them (BuiltinProfile): the core builds each from its
+/// The built-in profiles, as Hiddify lists them (BuiltinProfile): the core builds each from its
 /// settings page's (Fragment's from the TLS tricks).
 pub const BUILTINS: [(&str, &str); 7] =
     [("warp", "WARP"), ("psiphon", "Psiphon"), ("proton", "Proton"), ("mhr", "MHR"), ("fragment", "Fragment"), ("dnstt", "DNSTT"), ("argo", "Argo")];

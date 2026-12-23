@@ -3,7 +3,7 @@ pub const CHAIN_STATUSES: [(&str, &str); 3] = [
     ("extra_security", "Extra security"),
     ("unblocker", "Unblocker"),
 ];
-/// The modes a hop offers, as the current app's ChainMode.extraSecurityModes and unblockerModes:
+/// The modes a hop offers, as Hiddify's ChainMode.extraSecurityModes and unblockerModes:
 /// the TLS tricks' fragment only gets past filtering, it hides nothing.
 pub fn chain_modes(status: &str) -> &'static [(&'static str, &'static str)] {
     const EXTRA: [(&str, &str); 5] = [

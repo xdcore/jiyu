@@ -29,7 +29,7 @@ pub fn default_ports(protocol: &str) -> &'static [u16] {
 }
 
 /// The account: Proton's session, the server picked, the device's key and certificate, the plan's ports.
-// shortcut: kept in the clear in an owner-only file, as the current app keeps it on Linux; the Secret Service would seal it
+// shortcut: kept in the clear in an owner-only file, as Hiddify keeps it on Linux; the Secret Service would seal it
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct Account {
@@ -314,7 +314,7 @@ impl State {
         self.pending = None;
     }
 
-    /// Settings > Proton's list for protocol (shown_protocol's), filtered as the current app filters it.
+    /// Settings > Proton's list for protocol (shown_protocol's), filtered as Hiddify filters it.
     pub fn rows(&self, protocol: &str, query: &str, hide_failed: bool) -> Vec<Row> {
         let query = query.trim().to_lowercase();
         let selected = self.account.server.as_str();

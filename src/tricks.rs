@@ -1,4 +1,4 @@
-//! The fragment page's values, as the current app's tls_tricks_page.dart takes them: ranges the
+//! The fragment page's values, as Hiddify's tls_tricks_page.dart takes them: ranges the
 //! core reads, the method and the presets.
 
 use crate::store::TlsTricks;
@@ -48,7 +48,7 @@ pub fn set_method(t: &mut TlsTricks, method: &str) {
     t.method = method.into();
 }
 
-/// The current app's presets (report.md's strong and max, and a light one without segments).
+/// Hiddify's presets (report.md's strong and max, and a light one without segments).
 pub const PRESETS: [&str; 3] = ["Strong", "Max", "Light 2-4"];
 
 pub fn preset(t: &mut TlsTricks, i: usize) {

@@ -6,7 +6,7 @@ use btls::sign::Verifier;
 use serde_json::{Map, Value};
 use std::io::Read;
 
-/// The regions Psiphon can exit in (the current app's PsiphonRegion), AUTO first.
+/// The regions Psiphon can exit in (Hiddify's PsiphonRegion), AUTO first.
 pub const REGIONS: [(&str, &str); 32] = [
     ("AUTO", "Auto"),
     ("AT", "Austria"),
