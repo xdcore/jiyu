@@ -165,10 +165,11 @@ impl Core {
         if before == "started" {
             let _ = tokio::time::timeout(Duration::from_secs(15), admin.stop(hcommon::Empty {})).await;
         }
-        // the service kills a start still running after a minute
-        let started = tokio::time::timeout(Duration::from_secs(70), admin.start(request))
+        // each way in has a limit of its own, and Tor's the first time is the longest
+        let within = jiyu_net::tor::FIRST + Duration::from_secs(15);
+        let started = tokio::time::timeout(within, admin.start(request))
             .await
-            .map_err(|_| "The VPN service did not answer in 70 s.".to_string())?
+            .map_err(|_| format!("The VPN service did not answer in {} s.", within.as_secs()))?
             // the user reads it: the reason, without gRPC's words around it
             .map_err(|e| e.message().trim_start_matches("start background core: ").to_string())?
             .into_inner();

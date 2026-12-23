@@ -8,7 +8,7 @@ use crate::relay::{Opening, Protocol, Target};
 use crate::tls::TlsStream;
 use crate::v2ray::{Outbound, Stream, Tls};
 use btls_sys as sys;
-use foreign_types::ForeignType;
+use foreign_types::{ForeignType, ForeignTypeRef};
 use ring::hmac;
 use std::ffi::{c_int, c_void};
 use std::io;
@@ -191,11 +191,14 @@ impl ShadowTls {
             unsafe { sys::SSL_set_max_proto_version(ssl.as_ptr(), sys::TLS1_2_VERSION as u16) };
         }
         if self.version == 3 {
-            // SAFETY: `password` is boxed and lives until the handshake is over, after which it is not asked for
+            // SAFETY: `password` is boxed and lives until the handshake is over, after which this is taken off; a handshake given up
+            // on drops `made` before it
             unsafe { sys::SSL_set_client_hello_cb(ssl.as_ptr(), Some(client_hello), (&raw const *password).cast_mut().cast()) };
         }
         let mut made = TlsStream::new(ssl, under).map_err(other)?;
         let shaken = tokio::time::timeout(std::time::Duration::from_secs(15), Pin::new(&mut made).connect()).await;
+        // SAFETY: the same connection, which outlives `password`
+        unsafe { sys::SSL_set_client_hello_cb(made.ssl().as_ptr(), None, std::ptr::null_mut()) };
         shaken.map_err(|_| other("the server did not answer"))?.map_err(other)?;
         drop(password);
         let under = made.get_mut();

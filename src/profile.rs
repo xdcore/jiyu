@@ -11,10 +11,9 @@ use std::time::Duration;
 use url::Url;
 
 // Keep a profile's explicit override. Servers that detect sing-box can omit XHTTP entirely.
-pub use jiyu_net::fetch::SUBSCRIPTION_AGENT as USER_AGENT;
+pub use jiyu_net::fetch::{ROUTES, SUBSCRIPTION_AGENT as USER_AGENT};
 
 /// The ways a subscription is downloaded (the core's fetch routes): its value, its label.
-pub const ROUTES: [(&str, &str); 4] = [("", "Direct"), ("fragment", "Fragment"), ("warp", "WARP"), ("mhr", "MHR")];
 
 /// The subscription a line links to, with the name the link gives: an http(s) URL, or a deep link
 /// of Hiddify's schemes (hiddify://install-config?url=…, v2ray://…?url=…).

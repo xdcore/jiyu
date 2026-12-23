@@ -2,7 +2,7 @@
 //! by VpnService so that the proxy's sockets and bootstrap DNS bypass this TUN.
 use crate::routing::{Action, Routing};
 use crate::traffic::Tun;
-use jiyu_net::{dns, fragment::Tricks, relay, stack::Stack, tun::{Udp, UdpFlow}};
+use jiyu_net::{dns, fragment::Tricks, relay, stack::Stack, tun::UdpFlow};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -134,7 +134,7 @@ impl Carrier {
                         Action::Direct | Action::DirectFragment => Datagrams::direct(&dns::Ways::plain(), to).await,
                         Action::Proxy => match &carrier {
                             Self::Mhr(_) => continue,
-                            Self::Chain(c) if c.exit.tcp_only() => continue,
+                            Self::Chain(c) if !c.exit.takes_udp(to.port()) => continue,
                             _ => Datagrams::through(&carrier, to).await,
                         }
                     };
@@ -357,33 +357,18 @@ pub(crate) async fn run(
     routing: Option<Arc<Routing>>,
     ready: impl FnOnce(),
 ) -> Result<(), String> {
-    let (to_tun, mut packets) = mpsc::channel(jiyu_net::stack::PACKET_QUEUE);
-    let (incoming, from_tun) = mpsc::channel(jiyu_net::stack::PACKET_QUEUE);
-    let (_stack, mut tcp) = Stack::inbound(mtu, to_tun.clone(), from_tun);
-    let (udp, mut flows) = Udp::new(to_tun);
-    let mut packet = vec![0; usize::from(mtu)];
     let mut live = Live::new();
     ready();
-    loop {
-        tokio::select! {
-            asked = live.asked() => answer_live(asked, current(), &routing),
-            result = tun.read(&mut packet) => {
-                let size = result.map_err(|_| "VPN read failed.")?;
-                if size == 0 { return Err("VPN interface closed.".into()); }
-                if !udp.take(&packet[..size]) {
-                    incoming.send(packet[..size].to_vec()).await.map_err(|_| "VPN stack stopped.")?;
-                }
-            }
-            Some(packet) = packets.recv() => {
-                tun.write(&packet).await?;
-            }
-            Some((stream, src, dst)) = tcp.recv() => {
-                tcp_flow(current(), routing.clone(), stream, src, dst);
-            }
-            Some(flow) = flows.recv() => {
-                udp_flow(current(), routing.clone(), flow);
-            }
-        }
+    let packets = jiyu_net::stack::run(&tun, mtu,
+        |stream, src, dst| tcp_flow(current(), routing.clone(), stream, src, dst),
+        |flow| udp_flow(current(), routing.clone(), flow));
+    let answers = async { loop { answer_live(live.asked().await, current(), &routing) } };
+    tokio::select! {
+        ended = packets => Err(match ended {
+            Err(e) if e.kind() != std::io::ErrorKind::UnexpectedEof => "VPN read failed.".into(),
+            _ => "VPN interface closed.".into(),
+        }),
+        () = answers => Ok(()),
     }
 }
 
@@ -455,13 +440,13 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), async {
             let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("trojan://password@{}?security=none", peer.local_addr().unwrap());
-            let (_, entries) = profiles::import(url).await.unwrap();
+            let (_, entries) = profiles::import(url, "", serde_json::Value::Null, std::path::Path::new("")).await.unwrap();
             let content = profiles::single(&entries[0]);
             let mut settings = serde_json::json!({"remote-dns-address":"tcp://192.0.2.1:5353"});
             let routing = Arc::new(Routing::new(&settings, std::path::Path::new(".")).unwrap());
             let (app, tun) = UnixDatagram::pair().unwrap();
             let fd = OwnedFd::from(tun.into_std().unwrap());
-            let tun = Tun::new(fd.into()).unwrap();
+            let tun = Tun::new(fd).unwrap();
             if chained {
                 settings["chain-status"] = "unblocker".into();
                 settings["unblocker"] = serde_json::json!({"mode":"fragment"});
@@ -497,11 +482,11 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(8), async {
             let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("trojan://password@{}?security=none", peer.local_addr().unwrap());
-            let (_, entries) = profiles::import(url).await.unwrap();
+            let (_, entries) = profiles::import(url, "", serde_json::Value::Null, std::path::Path::new("")).await.unwrap();
             let content = profiles::single(&entries[0]);
             let (app, tun) = UnixDatagram::pair().unwrap();
             let fd = OwnedFd::from(tun.into_std().unwrap());
-            let vpn = start(Tun::new(fd.into()).unwrap(), &serde_json::json!({}), &content, None).await;
+            let vpn = start(Tun::new(fd).unwrap(), &serde_json::json!({}), &content, None).await;
             let addr = "172.19.0.1".parse().unwrap();
             let to = "192.0.2.1:53".parse::<std::net::SocketAddr>().unwrap();
             let request = packet::udp(addr, 4000, to.ip(), to.port(), b"ask").unwrap();

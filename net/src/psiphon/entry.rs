@@ -44,9 +44,12 @@ pub const REGIONS: [(&str, &str); 32] = [
 
 /// The tunnel protocols it can be held to. The CDN forms go to edges that the scanner finds, or the user's own, the other
 /// fronted ones to those the server's entry names.
-pub const PROTOCOLS: [&str; 14] = [
+pub const PROTOCOLS: [&str; 17] = [
     "SSH",
     "OSSH",
+    "INPROXY-WEBRTC-OSSH",
+    "INPROXY-WEBRTC-SSH",
+    "CONJURE-OSSH",
     "TLS-OSSH",
     "SHADOWSOCKS-OSSH",
     "UNFRONTED-MEEK-OSSH",
@@ -60,6 +63,11 @@ pub const PROTOCOLS: [&str; 14] = [
     "FRONTED-MEEK-QUIC-OSSH",
     "FRONTED-MEEK-CDN-QUIC-OSSH",
 ];
+
+/// A protocol's name on the page: Conduit's have that of what carries them.
+pub fn called(protocol: &str) -> String {
+    protocol.replace("INPROXY-WEBRTC", "CONDUIT")
+}
 
 /// Where Psiphon publishes its list.
 pub const LIST_URL: &str = "https://s3.amazonaws.com//psiphon/web/mjr4-p23r-puwl/server_list_compressed";
@@ -83,6 +91,8 @@ pub struct Server {
     pub tcp_ports: Vec<(String, u16)>,
     /// its entry, the names in lower case: the lists have TlsOSSHPort beside sshPort, which Psiphon's own reader takes alike
     entry: Map<String, Value>,
+    /// it as Psiphon signed it, of a server that volunteers' devices lead to: their broker asks for it
+    pub(super) signed: Option<std::sync::Arc<Map<String, Value>>>,
 }
 
 impl Server {
@@ -120,9 +130,12 @@ impl Server {
         }
         let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16)).collect::<Result<_, _>>().ok()?;
         let text = String::from_utf8(bytes).ok()?;
-        let entry: Map<String, Value> = serde_json::from_str(&text[text.find('{')?..]).ok()?;
-        let entry = entry.into_iter().map(|(name, value)| (name.to_ascii_lowercase(), value)).collect();
+        let written: Map<String, Value> = serde_json::from_str(&text[text.find('{')?..]).ok()?;
+        let entry = written.iter().map(|(name, value)| (name.to_ascii_lowercase(), value.clone())).collect();
         let mut server = Server { entry, ..Default::default() };
+        if server.list("capabilities").iter().any(|c| c.starts_with("INPROXY-")) && !server.text("tag").is_empty() && !server.text("signature").is_empty() {
+            server.signed = Some(written.into());
+        }
         server.ip = server.text("ipaddress").parse::<std::net::IpAddr>().ok()?.to_string();
         server.region = server.text("region").to_string();
         server.protocols = PROTOCOLS.iter().filter(|p| server_runs(&server.list("capabilities"), p)).map(|p| p.to_string()).collect();
@@ -174,6 +187,9 @@ pub fn server_entries(data: &str) -> Vec<Server> {
 /// Whether a server of these capabilities runs protocol, as Psiphon decides it: the name without -OSSH (and -CDN, ours),
 /// PASSTHROUGH suffixes and QUICv1 read as plain, TLS-OSSH also on the meek HTTPS ports with PASSTHROUGH-v2.
 pub fn server_runs(capabilities: &[&str], protocol: &str) -> bool {
+    if protocol.starts_with("INPROXY-") {
+        return capabilities.contains(&protocol);
+    }
     let base = protocol.replacen("-CDN", "", 1);
     let required = base.strip_suffix("-OSSH").unwrap_or(&base);
     capabilities.iter().any(|&original| {

@@ -10,8 +10,8 @@ use std::time::SystemTime;
 /// The built-in profiles: the core's key (config BuiltinProfile) and the name the list shows.
 /// The built-in profiles, as Hiddify lists them (BuiltinProfile): the core builds each from its
 /// settings page's (Fragment's from the TLS tricks).
-pub const BUILTINS: [(&str, &str); 7] =
-    [("warp", "WARP"), ("psiphon", "Psiphon"), ("proton", "Proton"), ("mhr", "MHR"), ("fragment", "Fragment"), ("dnstt", "DNSTT"), ("argo", "Argo")];
+pub const BUILTINS: [(&str, &str); 8] =
+    [("warp", "WARP"), ("psiphon", "Psiphon"), ("tor", "Tor"), ("proton", "Proton"), ("mhr", "MHR"), ("fragment", "Fragment"), ("dnstt", "DNSTT"), ("argo", "Argo")];
 
 /// A built-in profile's config: one proxy that goes nowhere, so it reads as a single config, and should
 /// the core ever run it in place of what the settings build, nothing leaves unprotected.
@@ -176,9 +176,9 @@ pub fn read_list(region: &str) -> Result<Option<(Vec<String>, SystemTime)>, Stri
 /// Gets the list from Argo again, from any of its mirrors over the settings' fetch route, into the list
 /// file: never an older one than there is.
 pub async fn get_list(settings: &Settings) -> Result<(), String> {
-    let core = core_settings(settings)?;
-    let kept = std::fs::read_to_string(list_file()).ok().and_then(|t| Remote::parse(&t).ok()).map_or(0, |r| r.serial);
     let route = settings.fetch_mode(&settings.argo.fetch_route);
+    let core = crate::fetch::core(settings, &route)?;
+    let kept = std::fs::read_to_string(list_file()).ok().and_then(|t| Remote::parse(&t).ok()).map_or(0, |r| r.serial);
     jiyu_net::argo::fetch(&core, &route, &store::data_dir().join("warp.json"), kept, &list_file()).await.map(|_| ())
 }
 

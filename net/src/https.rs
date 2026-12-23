@@ -23,26 +23,6 @@ pub async fn request(
     tokio::time::timeout(timeout, send(method, url, headers, body, hello, tricks)).await.map_err(|_| format!("{url}: no answer in {} s", timeout.as_secs()))?
 }
 
-/// The same over the stack's tunnel (WARP's): the name asked of its DNS, TCP through it, the TLS on that
-/// (no TLS tricks: the tunnel hides it).
-pub async fn request_over(
-    stack: &crate::stack::Stack,
-    method: &str,
-    url: &str,
-    headers: &[(&str, String)],
-    body: Option<Vec<u8>>,
-    timeout: Duration,
-    hello: &crate::tls::Hello,
-) -> Result<(u16, Vec<u8>), String> {
-    let over = async {
-        let (uri, host, port) = target(url)?;
-        let ip = stack.resolve(&host).await.map_err(|e| e.to_string())?;
-        let tcp = stack.connect(std::net::SocketAddr::new(ip, port)).await.map_err(|e| format!("{host}: {e}"))?;
-        exchange(tcp, &uri, &host, method, headers, body, hello).await.map(|(status, _, body)| (status, body))
-    };
-    tokio::time::timeout(timeout, over).await.map_err(|_| format!("{url}: no answer in {} s", timeout.as_secs()))?
-}
-
 /// Sends a GET over an already connected byte stream with the same TLS and HTTP
 /// handling as a normal request. The caller selects the destination and deadline.
 pub async fn get_on<S>(stream: S, url: &str, hello: &crate::tls::Hello) -> Result<u16, String>

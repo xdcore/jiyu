@@ -1,6 +1,6 @@
 [package]
 name = "jiyu-net"
-version = "9.9.38"
+version = "9.9.39"
 edition = "2024"
 
 # The network code both the UI and the VPN service run: Chrome's TLS, WireGuard's UDP noise,
@@ -17,7 +17,7 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 base64 = "0.22"
 getrandom = "0.3"
 flate2 = "1"
-boringtun = { version = "0.6", default-features = false }
+boringtun = { version = "0.7", default-features = false }
 # AmneziaWG's own MACs, cookies and headers (src/awg.rs)
 blake2 = "0.10"
 chacha20 = "0.9"
@@ -25,6 +25,8 @@ chacha20poly1305 = "0.10"
 # NaCl's box, of Psiphon's meek (src/psiphon/meek.rs)
 salsa20 = "0.10"
 poly1305 = "0.8"
+# obfs4's keys, with a point of a small order added (src/tor/obfs4.rs)
+curve25519-dalek = "4"
 # Browsers' TLS (src/tls.rs): BoringSSL, Chrome's own library, as btls (its knobs for other browsers' hellos)
 btls = "0.5.6"
 btls-sys = "0.5.6"
@@ -42,6 +44,7 @@ h2 = "0.4"
 # Proton's SRP (src/srp.rs)
 bcrypt = "0.19"
 # a TCP/IP stack on a tunnel's packets (src/stack.rs)
+slab = "0.4"
 smoltcp = { version = "0.14.0", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-tcp-reno", "socket-udp", "socket-dns", "async"] }
 # MASQUE over HTTP/3 (src/quic.rs, src/h3.rs): quinn's QUIC with BoringSSL's TLS, ring's packet protection
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "ring"] }
@@ -50,13 +53,36 @@ ring = "0.17"
 # VMess's auth ID and old header (src/vmess.rs)
 crc32fast = "1"
 aes = "0.8"
+# WebRTC data channels (src/webrtc.rs): SCTP, on DTLS that is BoringSSL's
+sctp-proto = "0.11"
+# Tor (src/tor.rs): the Tor Project's own circuits, guards and directory, on our sockets, TLS and bridges
+rand = { version = "0.10", default-features = false, features = ["std", "thread_rng"] }
+tor-rtcompat = { version = "0.49", default-features = false, features = ["tokio"] }
+tor-chanmgr = { version = "0.49", default-features = false, features = ["pt-client"] }
+tor-circmgr = { version = "0.49", default-features = false, features = ["geoip"] }
+tor-dirmgr = { version = "0.49", default-features = false, features = ["bridge-client", "static", "geoip"] }
+tor-geoip = "0.49"
+tor-dircommon = { version = "0.49", default-features = false }
+tor-guardmgr = { version = "0.49", default-features = false, features = ["bridge-client", "pt-client"] }
+tor-linkspec = { version = "0.49", default-features = false, features = ["pt-client"] }
+tor-memquota = { version = "0.49", default-features = false }
+tor-netdir = { version = "0.49", default-features = false }
+tor-persist = { version = "0.49", default-features = false }
+tor-proto = { version = "0.49", default-features = false, features = ["tokio"] }
+tor-cell = { version = "0.49", default-features = false }
+safelog = { version = "0.10", default-features = false }
+fs-mistrust = { version = "0.16", default-features = false }
+async-trait = "0.1"
+tokio-util = { version = "0.7", features = ["compat"] }
 openvpn-connect = { version = "=0.1.2", features = ["vendor", "external-tun", "external-transport"] }
 
 [target.'cfg(any(target_os = "android", target_os = "linux"))'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]
-tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }
+# what Arti says of itself, for the examples: ARTI=debug
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }
 # a QUIC edge of another TLS library for crate::masque's HTTP/3 test
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "ring", "rustls-ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }

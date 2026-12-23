@@ -182,10 +182,14 @@ fn expand(raw: &str) -> Result<Vec<Value>, String> {
     let scheme = scheme.to_ascii_lowercase();
     match scheme.as_str() {
         "aether" => tunnel_links::aether(raw),
-        "slipnet" => match crate::tunnel_links::read(raw, "")?.0.swap_remove(0)["outbounds"].take() {
-            Value::Array(all) => Ok(all),
-            _ => Err(super::TUNNEL.into()),
-        },
+        "slipnet" => {
+            let mut read = crate::tunnel_links::read(raw, "")?.0.swap_remove(0);
+            match read["outbounds"].take() {
+                Value::Array(all) => Ok(all),
+                _ if read["protocol"] == "tor" => Ok(vec![crate::tunnel_links::tor(&read)]),
+                _ => Err(super::TUNNEL.into()),
+            }
+        }
         _ => one(raw).map(|value| value.into_iter().collect()),
     }
 }

@@ -1,4 +1,4 @@
-use jiyu_net::{dns, fetch::Route, tls};
+use jiyu_net::{dns, fetch::{ROUTES, Route}, tls};
 use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc};
 use crate::proton_client as api;
@@ -96,11 +96,9 @@ impl ApiRoute {
     }
     fn label(&self) -> &'static str {
         match self.mode.as_str() {
-            "fragment" => "Fragment",
             "warp" => "WARP WireGuard",
             "warp_masque" => "WARP MASQUE",
-            "mhr" => "MHR",
-            _ => "Direct",
+            mode => ROUTES.iter().find(|r| r.0 == mode).map_or("Direct", |r| r.1),
         }
     }
     fn send(&self, action: &str, data: Value) -> Result<Value, String> {
@@ -109,7 +107,9 @@ impl ApiRoute {
             .build()
             .map_err(|e| e.to_string())?;
         let device = self.data.join("proton-api-warp.json");
-        let route = runtime.block_on(Route::open(&self.settings, &self.mode, &device))?;
+        let mut settings = self.settings.clone();
+        crate::tunnels::for_route(&mut settings, &self.mode, &self.data)?;
+        let route = runtime.block_on(Route::open(&settings, &self.mode, &device))?;
         let dns = if matches!(route, Route::Direct(_)) {
             let [_, remote] = dns::Client::both(&self.settings, &dns::Ways::plain())?;
             Some(remote)

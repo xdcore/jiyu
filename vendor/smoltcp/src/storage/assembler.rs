@@ -93,9 +93,16 @@ impl Contig {
 /// A buffer (re)assembler.
 ///
 /// Currently, up to a hardcoded limit of 4 or 32 holes can be tracked in the buffer.
-#[derive(Debug, PartialEq, Eq, Clone)]
+#[derive(Debug, Eq, Clone)]
 pub struct Assembler {
-    contigs: [Contig; ASSEMBLER_MAX_SEGMENT_COUNT],
+    // Jiyu: as many as there are, and up to two empty ones. A connection with nothing out of order has none
+    contigs: alloc::vec::Vec<Contig>,
+}
+
+impl PartialEq for Assembler {
+    fn eq(&self, other: &Self) -> bool {
+        self.contigs.iter().filter(|c| c.has_data()).eq(other.contigs.iter().filter(|c| c.has_data()))
+    }
 }
 
 impl fmt::Display for Assembler {
@@ -133,9 +140,18 @@ impl defmt::Format for Assembler {
 impl Assembler {
     /// Create a new buffer assembler.
     pub const fn new() -> Assembler {
-        const EMPTY: Contig = Contig::empty();
         Assembler {
-            contigs: [EMPTY; ASSEMBLER_MAX_SEGMENT_COUNT],
+            contigs: alloc::vec::Vec::new(),
+        }
+    }
+
+    /// Room for one more range at each end of a hole, if there may be more.
+    fn room(&mut self) {
+        let len = self.contigs.len();
+        let used = self.contigs.iter().filter(|c| c.has_data()).count();
+        let wanted = (used + 2).min(ASSEMBLER_MAX_SEGMENT_COUNT);
+        if len < wanted {
+            self.contigs.resize(wanted, Contig::empty());
         }
     }
 
@@ -144,7 +160,7 @@ impl Assembler {
     }
 
     fn front(&self) -> Contig {
-        self.contigs[0]
+        self.contigs.first().copied().unwrap_or(Contig::empty())
     }
 
     /// Return length of the front contiguous range without removing it from the assembler
@@ -174,7 +190,8 @@ impl Assembler {
         }
 
         // Removing the last one.
-        self.contigs[self.contigs.len() - 1] = Contig::empty();
+        let last = self.contigs.len() - 1;
+        self.contigs[last] = Contig::empty();
     }
 
     /// Add a contig at the given index, and return a pointer to it.
@@ -197,6 +214,7 @@ impl Assembler {
         if size == 0 {
             return Ok(());
         }
+        self.room();
 
         let mut i = 0;
 
@@ -285,6 +303,9 @@ impl Assembler {
             0
         } else {
             self.remove_contig_at(0);
+            if self.is_empty() {
+                self.contigs = alloc::vec::Vec::new();
+            }
             debug_assert!(front.data_size > 0);
             front.data_size
         }
@@ -304,6 +325,9 @@ impl Assembler {
         // This is the only case where a segment at offset=0 would cause the
         // total amount of contigs to rise (and therefore can potentially cause
         // a TooManyHolesError). Handle it in a way that is guaranteed to succeed.
+        if offset == 0 && self.is_empty() {
+            return Ok(size);
+        }
         if offset == 0 && size < self.contigs[0].hole_size {
             self.contigs[0].hole_size -= size;
             return Ok(size);
@@ -354,7 +378,7 @@ mod test {
                     data_size,
                 };
             }
-            Assembler { contigs }
+            Assembler { contigs: contigs.to_vec() }
         }
     }
 

@@ -285,8 +285,7 @@ async fn way(peer: &Peer, private: &[u8; 32], noise: Option<&crate::noise::Noise
         .ok_or_else(|| format!("no address for {}", peer.host))?;
     let mut index = [0u8; 4];
     let _ = getrandom::fill(&mut index);
-    let mut tunn = Tunn::new(StaticSecret::from(*private), PublicKey::from(peer.public_key), None, None, u32::from_le_bytes(index) >> 8, None)
-        .map_err(|e| format!("WireGuard: {e}"))?;
+    let mut tunn = Tunn::new(StaticSecret::from(*private), PublicKey::from(peer.public_key), None, None, u32::from_le_bytes(index) >> 8, None);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
     let (udp, mut stream, _reading) = if peer.transport == Transport::Udp {
         let bind: SocketAddr = if address.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (std::net::Ipv6Addr::UNSPECIFIED, 0).into() };
@@ -474,7 +473,7 @@ mod tests {
     }
 
     fn responder(server: [u8; 32], client: [u8; 32]) -> Tunn {
-        Tunn::new(StaticSecret::from(server), PublicKey::from(&StaticSecret::from(client)), None, None, 7, None).unwrap()
+        Tunn::new(StaticSecret::from(server), PublicKey::from(&StaticSecret::from(client)), None, None, 7, None)
     }
 
     /// The client sockets a test server heard over UDP.

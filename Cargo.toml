@@ -9,10 +9,14 @@ btls-sys = { path = "vendor/btls-sys" }
 smoltcp = { path = "vendor/smoltcp" }
 # quinn-proto 0.11.19 with packets as small as a DNS question's ("Jiyu:" in src), without its tests
 quinn-proto = { path = "vendor/quinn-proto" }
+# tor-proto 0.49.0 with room for one circuit in a tunnel, as there is ("Jiyu:" in src): half its processor time; without its tests' data
+tor-proto = { path = "vendor/tor-proto" }
+# which country an exit is in: ours, a table of 270 KB that is unpacked only while a directory is read
+tor-geoip = { path = "vendor/tor-geoip" }
 
 [package]
 name = "jiyu"
-version = "9.9.38"
+version = "9.9.39"
 edition = "2024"
 
 [dependencies]
@@ -41,8 +45,7 @@ jiyu-net = { path = "net" }
 btls-sys = "0.5.6"
 
 [dev-dependencies]
-# boringtun's x25519-dalek pins this one
-curve25519-dalek = "=4.0.0-rc.3"
+curve25519-dalek = "4"
 
 [build-dependencies]
 slint-build = "1.19"
@@ -95,4 +98,39 @@ opt-level = "s"
 [profile.release.package.read-fonts]
 opt-level = "s"
 [profile.release.package.jiyu]
+opt-level = "s"
+# Tor's directory: read once an hour
+[profile.release.package.tor-netdoc]
+opt-level = "s"
+[profile.release.package.tor-dirmgr]
+opt-level = "s"
+[profile.release.package.tor-netdir]
+opt-level = "s"
+[profile.release.package.tor-guardmgr]
+opt-level = "s"
+[profile.release.package.tor-circmgr]
+opt-level = "s"
+[profile.release.package.tor-chanmgr]
+opt-level = "s"
+[profile.release.package.tor-linkspec]
+opt-level = "s"
+[profile.release.package.tor-cert]
+opt-level = "s"
+[profile.release.package.tor-persist]
+opt-level = "s"
+[profile.release.package.tor-consdiff]
+opt-level = "s"
+[profile.release.package.tor-dirclient]
+opt-level = "s"
+[profile.release.package.tor-dircommon]
+opt-level = "s"
+[profile.release.package.tor-relay-selection]
+opt-level = "s"
+[profile.release.package.tor-protover]
+opt-level = "s"
+[profile.release.package.tor-config]
+opt-level = "s"
+[profile.release.package.libsqlite3-sys]
+opt-level = "s"
+[profile.release.package.rusqlite]
 opt-level = "s"

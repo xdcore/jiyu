@@ -535,7 +535,13 @@ mod tests {
         let flat = json!({"outbounds": [{"protocol": "trojan", "settings": {"address": "h", "port": 1, "password": "p"}}]});
         let flat = parse(&flat.to_string()).unwrap();
         assert!(flat["outbounds"][0].get("tls").is_none());
-
+        // v2rayN writes a Mux that is off
+        let mux = |m: Value| parse(&json!({"outbounds": [{"protocol": "trojan", "settings": {"address": "h", "port": 1, "password": "p"}, "mux": m}]}).to_string()).unwrap()["outbounds"][0]["multiplex"].clone();
+        assert_eq!(mux(json!({"enabled": false, "concurrency": -1})), Value::Null);
+        assert_eq!(mux(json!({"enabled": true, "concurrency": -1, "xudpConcurrency": 16, "xudpProxyUDP443": "skip"})), json!({"enabled": true, "protocol": "mux.cool", "concurrency": -1, "xudp_concurrency": 16, "xudp_proxy_udp443": "skip"}));
+        let clash = parse("proxies:\n  - {name: a, type: trojan, server: h, port: 1, password: p, smux: {enabled: true, protocol: smux, max-streams: 4, padding: true, brutal-opts: {enabled: true, up: 50 Mbps, down: 100}}}\n").unwrap();
+        assert_eq!(clash["outbounds"][0]["multiplex"], json!({"enabled": true, "protocol": "smux", "max_streams": 4, "padding": true, "brutal": {"enabled": true, "up_mbps": 50, "down_mbps": 100}}));
+        assert!(crate::proxy::outbound(&clash["outbounds"][0], &Value::Null).is_ok());
     }
 
     #[test]

@@ -1,5 +1,12 @@
-//! The uTLS fingerprints Jiyu's Rust TLS (jiyu_net::tls::HELLOS) has, and the core keeps only those: by browser,
-//! newest first, under the names the core reads (hiddify-sing-box h_utls_xray_names.go). "" is Auto.
+//! The uTLS page of both apps: the fingerprints Jiyu's TLS (jiyu_net::tls::HELLOS) has, by browser, newest first, under
+//! the names `tls-fingerprint` takes. "" is Auto.
+
+use slint::{ModelRc, SharedString, VecModel};
+
+#[cfg(target_os = "android")]
+use crate::activity::{AppWindow, UtlsChoice};
+#[cfg(not(target_os = "android"))]
+use crate::{AppWindow, UtlsChoice};
 
 /// The families in the page's order; its logos (ui/app.slint) follow the same order.
 pub const FAMILIES: [(&str, &[(&str, &str)]); 2] = [
@@ -40,9 +47,51 @@ pub fn label_of(value: &str) -> String {
     FAMILIES.iter().flat_map(|(_, list)| list.iter()).find(|(v, _)| *v == value).map_or(value, |(_, l)| l).to_string()
 }
 
+/// The family that lists a fingerprint, -1 for Auto or one that is not listed.
+fn used_family(value: &str) -> i32 {
+    let f = family_of(value);
+    if FAMILIES[f].1.iter().any(|(v, _)| *v == value) { f as i32 } else { -1 }
+}
+
+/// The page with the fingerprint in use, the family it is in opened.
+pub fn show_page(ui: &AppWindow, value: &str) {
+    let names: Vec<SharedString> = FAMILIES.iter().map(|f| f.0.into()).collect();
+    ui.set_utls_families(ModelRc::new(VecModel::from(names)));
+    show(ui, value);
+    open_family(ui, family_of(value));
+}
+
+/// The fingerprint in use: the settings list's line, the selection and the family's dot. One the list no longer has is
+/// Auto, as the engine takes it.
+pub fn show(ui: &AppWindow, value: &str) {
+    let value = if used_family(value) < 0 { "" } else { value };
+    ui.set_utls_current(format!("Every TLS handshake looks like: {}", label_of(value)).into());
+    ui.set_utls_value(value.into());
+    ui.set_utls_used_family(used_family(value));
+}
+
+/// Opens a browser family's list.
+pub fn open_family(ui: &AppWindow, i: usize) {
+    let i = i.min(FAMILIES.len() - 1);
+    let (name, list) = FAMILIES[i];
+    let rows: Vec<UtlsChoice> = list.iter().map(|&(value, label)| UtlsChoice { value: value.into(), label: label.into() }).collect();
+    ui.set_utls_family(i as i32);
+    ui.set_utls_family_title(format!("{} FINGERPRINTS", name.to_uppercase()).into());
+    ui.set_utls_choices(ModelRc::new(VecModel::from(rows)));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn used_family_of_a_fingerprint() {
+        assert_eq!(used_family(""), -1);
+        assert_eq!(used_family("hellochrome_999"), -1);
+        assert_eq!(used_family("hellochrome_120"), 0);
+        assert_eq!(used_family("hellofirefox_120"), 1);
+        assert_eq!(used_family("hellogolang"), -1, "gone with the fingerprints Rust has not");
+    }
 
     #[test]
     fn every_fingerprint_once() {

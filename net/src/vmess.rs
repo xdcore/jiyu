@@ -11,8 +11,9 @@ use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
 use std::io::{self, IoSlice};
 use std::net::IpAddr;
 use std::ops::Range;
-use std::task::Poll;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
+use std::pin::Pin;
+use std::task::{Context, Poll, ready};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
 
 const TAG: usize = 16;
 /// sing-vmess's WriteChunkSize: its reader takes chunks up to 16 KiB
@@ -474,8 +475,12 @@ impl Client {
             Security::None => 5,
         });
         header.push(0);
-        header.push(if udp { 2 } else { 1 });
-        address(&mut header, target)?;
+        if crate::mux::is_cool(target) {
+            header.push(3);
+        } else {
+            header.push(if udp { 2 } else { 1 });
+            address(&mut header, target)?;
+        }
         header.extend_from_slice(&random[38..38 + padding]);
         header.extend(fnv1a(&header).to_be_bytes());
         // the AEAD header: auth ID, its length sealed, the nonce, the header sealed
@@ -670,34 +675,104 @@ impl<R: AsyncRead + Unpin> Receiver<R> {
 
     /// Reads what the stream has, waiting for a byte at least, its end or an error.
     async fn fill(&mut self) -> io::Result<()> {
+        std::future::poll_fn(|cx| self.poll_fill(cx)).await
+    }
+
+    fn poll_fill(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if let Some(e) = self.failed.take() {
-            return Err(e);
+            return Poll::Ready(Err(e));
         }
         let before = self.buf.len();
-        std::future::poll_fn(|cx| {
-            // a TLS record or a WebSocket message a read: all that are there go on together
-            while self.buf.len() < pool::SIZE {
-                match self.buf.poll_fill(&mut self.upstream, cx, pool::SIZE) {
-                    Poll::Ready(Ok(0)) => {
-                        self.eof = true;
-                        break;
-                    }
-                    Poll::Ready(Ok(_)) => {}
-                    Poll::Ready(Err(e)) if self.buf.len() == before => {
-                        let unanswered = matches!(self.opening, Opening::Answer(_));
-                        return Poll::Ready(Err(if unanswered { crate::vless::refused(e) } else { e }));
-                    }
-                    Poll::Ready(Err(e)) => {
-                        self.failed = Some(e);
-                        break;
-                    }
-                    Poll::Pending if self.buf.len() == before => return Poll::Pending,
-                    Poll::Pending => break,
+        // a TLS record or a WebSocket message a read: all that are there go on together
+        while self.buf.len() < pool::SIZE {
+            match self.buf.poll_fill(&mut self.upstream, cx, pool::SIZE) {
+                Poll::Ready(Ok(0)) => {
+                    self.eof = true;
+                    break;
                 }
+                Poll::Ready(Ok(_)) => {}
+                Poll::Ready(Err(e)) if self.buf.len() == before => {
+                    let unanswered = matches!(self.opening, Opening::Answer(_));
+                    return Poll::Ready(Err(if unanswered { crate::vless::refused(e) } else { e }));
+                }
+                Poll::Ready(Err(e)) => {
+                    self.failed = Some(e);
+                    break;
+                }
+                Poll::Pending if self.buf.len() == before => return Poll::Pending,
+                Poll::Pending => break,
             }
-            Poll::Ready(Ok(()))
-        })
-        .await
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// A connection's ways as one stream of its bytes, for what goes on it to be another protocol's.
+pub(crate) struct Both<W, R> {
+    send: Sender<W>,
+    receive: Receiver<R>,
+    /// what is left of the chunk that is there
+    chunk: Range<usize>,
+}
+
+impl<W, R> Both<W, R> {
+    /// `first` goes with the first bytes sent.
+    pub(crate) fn new((mut send, receive): (Sender<W>, Receiver<R>), first: &[u8]) -> Both<W, R> {
+        if !first.is_empty() {
+            send.body.chunk(first, &mut send.out);
+        }
+        Both { send, receive, chunk: 0..0 }
+    }
+}
+
+impl<W: Unpin, R: AsyncRead + Unpin> AsyncRead for Both<W, R> {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let s = self.get_mut();
+        while s.chunk.is_empty() {
+            match s.receive.chunk()? {
+                Some(chunk) if chunk.is_empty() => s.receive.over = true,
+                Some(chunk) => s.chunk = chunk,
+                None => {}
+            }
+            if s.chunk.is_empty() {
+                if s.receive.over || s.receive.ended()? {
+                    return Poll::Ready(Ok(()));
+                }
+                ready!(s.receive.poll_fill(cx))?;
+            }
+        }
+        let n = s.chunk.len().min(buf.remaining());
+        buf.put_slice(s.receive.buf.at(s.chunk.start..s.chunk.start + n));
+        s.chunk.start += n;
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<W: AsyncWrite + Unpin, R: Unpin> AsyncWrite for Both<W, R> {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+        let s = &mut self.get_mut().send;
+        // the request waits here for what goes with it
+        if s.out.len() >= CHUNK {
+            ready!(pool::drain(&mut s.upstream, &mut s.out, cx))?;
+        }
+        let data = &data[..data.len().min(SEND - s.out.len())];
+        for part in data.chunks(CHUNK) {
+            s.body.chunk(part, &mut s.out);
+        }
+        let _ = pool::drain(&mut s.upstream, &mut s.out, cx)?;
+        Poll::Ready(Ok(data.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let s = &mut self.get_mut().send;
+        ready!(pool::drain(&mut s.upstream, &mut s.out, cx))?;
+        Pin::new(&mut s.upstream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let s = &mut self.get_mut().send;
+        ready!(pool::drain(&mut s.upstream, &mut s.out, cx))?;
+        Pin::new(&mut s.upstream).poll_shutdown(cx)
     }
 }
 
@@ -747,8 +822,6 @@ pub(crate) fn parse_uuid(text: &str) -> Option<[u8; 16]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::pin::Pin;
-    use tokio::io::ReadBuf;
 
     #[test]
     fn small_parts() {

@@ -22,7 +22,9 @@ pub(crate) async fn servers(settings: &Value, data: &Path, refresh: bool) -> Res
         return std::fs::read(file).map_or_else(|_| Ok(built_in()), |list| read_servers(&list));
     }
     let route = settings["unblocker"]["psiphon"]["fetch"]["mode"].as_str().unwrap_or_default();
-    let route = jiyu_net::fetch::Route::open(settings, route, &data.join("warp.json")).await?;
+    let mut core = settings.clone();
+    crate::tunnels::for_route(&mut core, route, data)?;
+    let route = jiyu_net::fetch::Route::open(&core, route, &data.join("warp.json")).await?;
     let (status, _, bytes) = route.get(LIST_URL, &[], Duration::from_secs(30)).await?;
     if status != 200 {
         return Err(format!("Psiphon: server list returned HTTP {status}."));

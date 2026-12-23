@@ -140,7 +140,7 @@ impl Warp {
                         }
                         Action::Block => {
                             if let Some(reject) = packet::port_unreachable(data) {
-                                tun.write(&reject).await?;
+                                let _ = tun.write(&reject, &[]);
                             }
                             false
                         }
@@ -163,7 +163,8 @@ impl Warp {
                         {
                             tunnel_in.send(packet).await.map_err(|_| "VPN upstream stack stopped.")?;
                         } else {
-                            tun.write(&packet).await?;
+                            // one the kernel does not take is that one's loss
+                            let _ = tun.write(&packet, &[]);
                         }
                         false
                     } else {
@@ -171,7 +172,7 @@ impl Warp {
                     }
                 }
                 Some(packet) = local_packets.recv() => {
-                    tun.write(&packet).await?;
+                    let _ = tun.write(&packet, &[]);
                     false
                 }
                 Some(packet) = tunnel_packets.recv() => {
@@ -322,7 +323,7 @@ mod tests {
         let answer = jiyu_net::packet::udp(dns, 53, client, 1234, b"answer").unwrap();
         let (ready, wait) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
-            warp.run(&Tun::new(tun.into()).unwrap(), None, || { let _ = ready.send(()); }).await
+            warp.run(&Tun::new(tun).unwrap(), None, || { let _ = ready.send(()); }).await
         });
         tokio::time::timeout(Duration::from_secs(3), async {
             wait.await.unwrap();
@@ -351,7 +352,7 @@ mod tests {
         };
         let tun = OwnedFd::from(tun.into_std().unwrap());
         let task = tokio::spawn(async move {
-            warp.run(&Tun::new(tun.into()).unwrap(), Some(routing), || {}).await
+            warp.run(&Tun::new(tun).unwrap(), Some(routing), || {}).await
         });
         let query = jiyu_net::ech::query("example.org", 1, 12);
         let answer = jiyu_net::dns_message::fake_a(&query, "192.0.2.15".parse().unwrap()).unwrap();

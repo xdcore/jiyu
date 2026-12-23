@@ -410,10 +410,10 @@ impl Drop for Running {
     }
 }
 
-fn new_tunn(keys: &(StaticSecret, PublicKey, Option<[u8; 32]>, Option<u16>)) -> Result<Tunn, String> {
+fn new_tunn(keys: &(StaticSecret, PublicKey, Option<[u8; 32]>, Option<u16>)) -> Tunn {
     let mut index = [0u8; 4];
     let _ = getrandom::fill(&mut index);
-    Tunn::new(keys.0.clone(), keys.1, keys.2, keys.3, u32::from_le_bytes(index) >> 8, None).map_err(|e| format!("WireGuard: {e}"))
+    Tunn::new(keys.0.clone(), keys.1, keys.2, keys.3, u32::from_le_bytes(index) >> 8, None)
 }
 
 fn set_mark(fd: i32) -> std::io::Result<()> {
@@ -548,18 +548,6 @@ where
             _ => {}
         }
     })
-}
-
-/// What ended connections left goes back to the system: glibc's allocator keeps it for itself, and a burst of
-/// them stayed in the engine's memory for good.
-fn trim() {
-    // SAFETY: both only look at the allocator and give back what is free in it
-    #[cfg(target_env = "gnu")]
-    unsafe {
-        if libc::mallinfo2().fordblks > 8 << 20 {
-            libc::malloc_trim(0);
-        }
-    }
 }
 
 /// A proxy: each connection taken, carried.
@@ -970,9 +958,7 @@ impl Shared {
         };
         self.generation.fetch_add(1, Ordering::SeqCst);
         *self.link.write().await = Arc::new(link);
-        if let Ok(tunn) = new_tunn(&self.keys) {
-            *self.tunn.lock().unwrap() = tunn;
-        }
+        *self.tunn.lock().unwrap() = new_tunn(&self.keys);
         self.say(2, format!("WireGuard: {unanswered} handshakes unanswered: a new socket"));
         if self.transport == Transport::Udp {
             self.clone().spawn_udp_reader();
@@ -1458,7 +1444,7 @@ impl Running {
             });
         }
         let keys = (StaticSecret::from(plan.private_key), PublicKey::from(peer.public_key), plan.preshared, plan.keepalive);
-        let tunn = new_tunn(&keys)?;
+        let tunn = new_tunn(&keys);
         // a TUN left by an engine that died
         net::down();
         let takes_tcp = mhr.is_some() || proxy.is_some();
@@ -1774,7 +1760,7 @@ impl Running {
                         expire_flows(&shared.stats);
                     }
                     if n % 40 == 0 {
-                        trim();
+                        jiyu_net::pool::give_back(8 << 20);
                     }
                 }
             }));

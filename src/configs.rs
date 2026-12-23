@@ -58,6 +58,10 @@ pub fn summary(config: &Value) -> String {
             kind.push_str(mode);
         }
     }
+    if kind == "tor" {
+        let bridge = jiyu_net::tor::CHOICES.iter().find(|c| config["bridge"] == c.0).map_or("Auto", |c| c.1);
+        return format!("{kind} · {}", if bridge == "My own" { "its own bridges" } else { bridge });
+    }
     let (at, port) = if config["peers"].is_array() { (&config["peers"][0], "port") } else { (config, "server_port") };
     let server = at[if port == "port" { "address" } else { "server" }].as_str().filter(|s| !s.is_empty());
     match (server, at[port].as_u64()) {
@@ -171,6 +175,7 @@ fn own(kind: &str) -> Vec<(&'static str, &'static [Row])> {
         ],
         "openvpn-client" => vec![("OPENVPN", &[&[("network", "Network", Choice(&[("", "UDP"), ("udp", "UDP"), ("tcp", "TCP")]))], LOGIN])],
         "psiphon" => vec![("PSIPHON", &[&[("egress_region", "Region", Text)]])],
+        "tor" => vec![("TOR", &[&[("bridge", "Bridge", Choice(&jiyu_net::tor::CHOICES)), ("exit", "Exit country", Choice(&jiyu_net::tor::EXITS))], &[("lines", "\"My own\": its bridges, one on a line", Long)]])],
         _ => vec![],
     }
 }
@@ -190,13 +195,30 @@ fn transport(kind: &str) -> &'static [Row] {
     }
 }
 
+const MUX: Row = &[("multiplex.protocol", "Many connections on one", Choice(&[("", "Off"), ("mux.cool", "Xray Mux"), ("h2mux", "sing-box h2mux"), ("smux", "sing-box smux"), ("yamux", "sing-box yamux")]))];
+
+fn mux(kind: &str) -> &'static [Row] {
+    match kind {
+        "" => &[],
+        "mux.cool" => &[&[("multiplex.concurrency", "Streams to a connection", Number), ("multiplex.xudp_concurrency", "UDP's, apart", Number)],
+            &[("multiplex.xudp_proxy_udp443", "QUIC", Choice(&[("", "refused"), ("allow", "through it"), ("skip", "past it")]))]],
+        _ => &[&[("multiplex.max_streams", "Streams to a connection", Number), ("multiplex.max_connections", "Connections", Number)], &[("multiplex.padding", "Padding", Bool)]],
+    }
+}
+
+/// The Mux a config has on; empty: none.
+fn muxed(config: &Value) -> &str {
+    let m = &config["multiplex"];
+    if m["enabled"] == true { m["protocol"].as_str().filter(|p| !p.is_empty()).unwrap_or("h2mux") } else { "" }
+}
+
 /// The page's sections that say what a config is, whether it sets it or not; the paths it knows but does not show now are
 /// in the last, which is of no section.
 fn known(config: &Value) -> (Vec<(&'static str, Vec<Row>)>, Vec<&'static str>) {
     let kind = config["type"].as_str().unwrap_or("");
     let on = |path: &str| at(config, path) == &Value::Bool(true);
     let mut sections = vec![("CONFIG", vec![&[("tag", "Name", Text)][..]])];
-    if config["server"].is_string() || !matches!(kind, "wireguard" | "warp" | "masque" | "psiphon") && config["servers"].is_null() {
+    if config["server"].is_string() || !matches!(kind, "wireguard" | "warp" | "masque" | "psiphon" | "tor") && config["servers"].is_null() {
         sections[0].1.push(SERVER);
     }
     sections.extend(own(kind).into_iter().filter(|(title, _)| *title != "AMNEZIAWG" || config["awg"].is_object()).map(|(title, rows)| (title, rows.to_vec())));
@@ -226,6 +248,10 @@ fn known(config: &Value) -> (Vec<(&'static str, Vec<Row>)>, Vec<&'static str>) {
         sections.push(("TLS", tls));
     }
     let mut hidden = vec!["type", "tag", "detour"];
+    if streams || kind == "shadowsocks" {
+        sections.push(("MUX", [&[MUX], mux(muxed(config))].concat()));
+        hidden.push(if muxed(config).is_empty() { "multiplex" } else { "multiplex.enabled" });
+    }
     if !always && !on("tls.enabled") {
         hidden.extend(["tls.server_name", "tls.alpn", "tls.insecure", "tls.reality", "tls.ech", "tls.utls", "tls.enabled"]);
     }
@@ -248,6 +274,8 @@ pub fn sections(config: &Value) -> Vec<Section> {
             let text = match path {
                 "tag" => name(config),
                 "awg" => if value.is_object() { "awg".into() } else { String::new() },
+                "multiplex.protocol" => muxed(config).into(),
+                "multiplex.xudp_proxy_udp443" if value == "reject" => String::new(),
                 _ => text(value),
             };
             Field { path: path.into(), label: label.into(), text, kind }
@@ -317,6 +345,15 @@ pub fn set(config: &mut Value, field: &Field, text: &str) -> Result<(), String> 
         // AmneziaWG's own client's, till the config says others
         ("awg", Some(_)) if !config["awg"].is_object() => put(config, "awg", json!({"jc": 4, "jmin": 40, "jmax": 70})),
         ("awg", Some(_)) => {}
+        // the one's options are not the other's
+        ("multiplex.protocol", None) => take(config, "multiplex"),
+        ("multiplex.protocol", Some(value)) => {
+            if value == "mux.cool" || muxed(config) == "mux.cool" {
+                take(config, "multiplex");
+            }
+            put(config, "multiplex.enabled", json!(true));
+            put(config, "multiplex.protocol", value);
+        }
         // another's options are none of its own: the engine refuses them
         ("transport.type", value) => {
             let was = config["transport"].take();
@@ -458,6 +495,17 @@ mod tests {
         assert_eq!((field(&wg, "awg.jc").text.as_str(), field(&wg, "awg").text.as_str()), ("4", "awg"));
         put_in(&mut wg, "awg", "");
         assert!(wg.get("awg").is_none());
+        // a Mux's options go with it
+        put_in(&mut c, "multiplex.protocol", "mux.cool");
+        put_in(&mut c, "multiplex.concurrency", "4");
+        put_in(&mut c, "multiplex.protocol", "smux");
+        put_in(&mut c, "multiplex.max_streams", "9");
+        put_in(&mut c, "multiplex.protocol", "yamux");
+        assert_eq!(c["multiplex"], json!({"enabled": true, "protocol": "yamux", "max_streams": 9}));
+        c["multiplex"] = json!({"enabled": true});
+        assert_eq!(field(&c, "multiplex.protocol").text, "h2mux");
+        put_in(&mut c, "multiplex.protocol", "");
+        assert!(c.get("multiplex").is_none());
     }
 
     #[test]
@@ -473,6 +521,17 @@ mod tests {
         c["tag"] = "other § 2".into();
         replace(&mut p, second, c);
         assert_eq!(p["endpoints"][1]["tag"], "other § 0");
+    }
+
+    #[test]
+    fn tor_by_each_bridge() {
+        for (bridge, called) in jiyu_net::tor::CHOICES {
+            let mut c = json!({"type": "tor", "tag": "t", "lines": "192.0.2.1:9001 0123456789ABCDEF0123456789ABCDEF01234567"});
+            put_in(&mut c, "bridge", bridge);
+            jiyu_net::chain::supported(&json!({"outbounds": [c]}).to_string(), &Value::Null).unwrap();
+            assert_eq!(sections(&c).iter().map(|s| s.title.as_str()).collect::<Vec<_>>(), ["CONFIG", "TOR"]);
+            assert!(summary(&c).ends_with(if bridge == "custom" { "its own bridges" } else { called }));
+        }
     }
 
     /// No field is offered that the engine does not know: each one set, of every protocol, is taken.
@@ -520,6 +579,14 @@ mod tests {
                 let mut c = config.clone();
                 put_in(&mut c, "awg", "awg");
                 variants.push(c);
+            }
+            if matches!(config["type"].as_str(), Some("vless" | "vmess" | "trojan" | "shadowsocks")) {
+                for kind in ["mux.cool", "h2mux", "yamux"] {
+                    let mut c = config.clone();
+                    put_in(&mut c, "multiplex.protocol", kind);
+                    assert_eq!((field(&c, "multiplex.protocol").text.as_str(), &c["multiplex"]["enabled"]), (kind, &json!(true)));
+                    variants.push(c);
+                }
             }
             for c in variants {
                 supported(&c).unwrap_or_else(|e| panic!("{c}: {e}"));

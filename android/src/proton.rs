@@ -88,6 +88,7 @@ impl Proton {
                 Ok("warp") => "warp",
                 Ok("warp_masque") => "warp_masque",
                 Ok("fragment") => "fragment",
+                Ok("tor") => "tor",
                 Ok("mhr") => "mhr",
                 _ => "direct",
             },
@@ -506,8 +507,7 @@ pub(crate) fn bind(ui: &AppWindow, app: &AndroidApp, data: &Path) -> (Proton, sl
     let cached = !saved_list.is_null();
     let proton = Proton { app: app.clone(), data: data.to_owned(), events, then: Rc::default(), state: Rc::new(RefCell::new(State { account, servers: saved_list, cached, ..State::default() })) };
     ui.set_android_proton_ready(true);
-    ui.set_android_proton_route_labels(settings::labels(["Auto", "Direct", "Fragment", "WARP", "MHR"]));
-    ui.set_proton_route_note("Auto uses the connected built-in Fragment, WARP or MHR profile when available.".into());
+    ui.set_proton_route_note("Auto uses the connected built-in Fragment, WARP, Tor or MHR profile when available.".into());
     ui.set_proton_protocol_labels(settings::labels(["Auto", "UDP", "TCP", "Stealth"]));
     ui.set_proton_protocol_note("Auto tries UDP, then TCP, then Stealth.".into());
 

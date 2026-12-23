@@ -54,7 +54,7 @@ fn only(v: &Value, what: &str, known: &[&str]) -> Result<(), String> {
 
 /// Protocols Jiyu had on the Go core and has no more.
 pub fn removed(kind: &str) -> bool {
-    matches!(kind, "dnstt" | "masterdns" | "soar" | "tor" | "openconnect" | "snell" | "mieru" | "gooserelay" | "sudoku" | "bond" | "call" | "trusttunnel" | "xdrive" | "xray")
+    matches!(kind, "dnstt" | "masterdns" | "soar" | "openconnect" | "snell" | "mieru" | "gooserelay" | "sudoku" | "bond" | "call" | "trusttunnel" | "xdrive" | "xray")
 }
 
 /// Whether an entry of a profile reaches its server over UDP alone.
@@ -76,7 +76,7 @@ pub fn refused(content: &str) -> Option<String> {
 
 /// A profile's proxy; Err: one that is not run, and why.
 // shortcut: packet_encoding xudp goes as plain UDP but with Vision, a flow to one address; add it if apps need
-// full cone. multiplex is the client's choice, which the servers of it take without: not used
+// full cone
 pub fn outbound(o: &Value, settings: &Value) -> Result<Fixed, String> {
     if let Some(made) = protocol(o, settings) {
         return made;
@@ -118,7 +118,7 @@ pub fn outbound(o: &Value, settings: &Value) -> Result<Fixed, String> {
         "Trojan" => Client::Trojan(crate::trojan::Client::new(str_of(o, "password"))),
         _ => Client::Vless(crate::vless::Client::new(str_of(o, "uuid"), str_of(o, "flow"), str_of(o, "encryption"))?),
     };
-    let way = way(o, kind, client, settings)?;
+    let mut way = way(o, kind, client, settings)?;
     if let Client::Vless(c) = &way.client
         && c.vision()
         && !c.encrypted()
@@ -126,6 +126,7 @@ pub fn outbound(o: &Value, settings: &Value) -> Result<Fixed, String> {
     {
         return Err("VLESS's Vision is for TLS or REALITY on TCP, or for its own encryption".into());
     }
+    way.client = crate::mux::Client::new(way.client, &o["multiplex"])?;
     Ok(way)
 }
 
@@ -374,7 +375,9 @@ fn protocol(o: &Value, settings: &Value) -> Option<Result<Fixed, String>> {
                 Arc::new(hysteria::Client::new(false, &auth, quic_way(if alpn.is_empty() { b"\x08hysteria".to_vec() } else { alpn }, obfs), up, down))
             }
         };
-        way(&o, kind, Client::Other(client), settings)
+        let mut way = way(&o, kind, Client::Other(client), settings)?;
+        way.client = crate::mux::Client::new(way.client, &o["multiplex"])?;
+        Ok(way)
     })())
 }
 

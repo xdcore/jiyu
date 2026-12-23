@@ -248,7 +248,7 @@ mod tests {
         let awg = Awg::parse(&config).unwrap().unwrap_or_else(|| panic!("{config} sets something"));
         let keys = [[5u8; 32], [6u8; 32]];
         let public = keys.map(|k| PublicKey::from(&StaticSecret::from(k)).to_bytes());
-        let mut tunns = [0, 1].map(|i| Tunn::new(StaticSecret::from(keys[i]), PublicKey::from(public[1 - i]), None, None, i as u32, None).unwrap());
+        let mut tunns = [0, 1].map(|i| Tunn::new(StaticSecret::from(keys[i]), PublicKey::from(public[1 - i]), None, None, i as u32, None));
         let mut ends = [0, 1].map(|i| Session::new(awg.clone(), &public[1 - i], &public[i], false));
         let packet = crate::packet::udp("10.0.0.1".parse().unwrap(), 9, "10.0.0.2".parse().unwrap(), 9, &[7; 100]).unwrap();
         let (mut out, mut wire, mut got) = (vec![0; 2048], Vec::new(), 0);

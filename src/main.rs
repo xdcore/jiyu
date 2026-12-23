@@ -11,6 +11,7 @@ mod profile;
 mod proton;
 mod proton_api;
 mod psiphon;
+mod tor;
 mod resolvers;
 mod rules;
 mod rule_ui;
@@ -28,7 +29,7 @@ use crate::core::hcommon::Empty;
 use crate::core::hcore::{ConnectionInfo, CoreStates, LogRequest};
 use crate::core::{Core, ServiceClient};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -224,6 +225,13 @@ fn main() -> Result<(), slint::PlatformError> {
     proton_callbacks(&ui, &settings, &proton_state);
     refresh_proton(&ui, &proton_state, &settings);
     url_test::callbacks(&ui, &settings, &profiles, &argo_state, &proton_state);
+    tor::bind(&ui, store::data_dir(), {
+        let settings = settings.clone();
+        move || serde_json::from_str(&settings.lock().unwrap().core_json(false)).unwrap_or_default()
+    }, {
+        let weak = ui.as_weak();
+        move || weak.unwrap().invoke_settings_changed()
+    });
     resolvers::bind(&ui, &store::data_dir());
     tunnels::bind(&ui, &store::data_dir());
     ui.on_dnstt_export({
@@ -385,13 +393,13 @@ fn main() -> Result<(), slint::PlatformError> {
             if let Err(e) = store::save_settings(&s) {
                 ui.set_message(format!("Could not save settings: {e}").into());
             }
-            show_utls(&ui, &s.tls_fingerprint);
+            utls::show(&ui, &s.tls_fingerprint);
         }
     });
 
     ui.on_utls_open_family({
         let weak = ui.as_weak();
-        move |i| open_utls_family(&weak.unwrap(), i.max(0) as usize)
+        move |i| utls::open_family(&weak.unwrap(), i.max(0) as usize)
     });
 
     ui.on_select_profile({
@@ -692,11 +700,16 @@ fn main() -> Result<(), slint::PlatformError> {
             proton_state.clone(),
             logs.clone(),
         );
+        // the connect under way, which a tap gives up
+        let connecting: RefCell<Option<tokio::task::AbortHandle>> = RefCell::default();
         move || {
             let ui = weak.unwrap();
             let state = ui.get_state();
             ui.set_message("".into());
-            if state == "on" {
+            if state == "on" || state == "connecting" {
+                if let Some(task) = connecting.borrow_mut().take() {
+                    task.abort();
+                }
                 set_state(&ui, "stopping", "Disconnecting…");
                 stop_watching(&watchers);
                 let (weak, core) = (weak.clone(), core.clone());
@@ -719,7 +732,7 @@ fn main() -> Result<(), slint::PlatformError> {
             set_state(&ui, "connecting", "Connecting…");
             let (weak, core, watchers, traffic, proton_state, logs) =
                 (weak.clone(), core.clone(), watchers.clone(), traffic.clone(), proton_state.clone(), logs.clone());
-            tokio::spawn(async move {
+            let task = tokio::spawn(async move {
                 let waiting = || {
                     let _ = weak.upgrade_in_event_loop(|ui| ui.set_status_text("Installing the VPN service: enter your password".into()));
                 };
@@ -745,6 +758,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                 }
             });
+            *connecting.borrow_mut() = Some(task.abort_handle());
         }
     });
 
@@ -1208,34 +1222,7 @@ fn show_settings(ui: &AppWindow, s: &store::Settings) {
     ui.set_trick_segment_sleep(t.segment_sleep.as_str().into());
     ui.set_trick_segment_max_split(t.segment_max_split.as_str().into());
 
-    let names: Vec<SharedString> = utls::FAMILIES.iter().map(|f| f.0.into()).collect();
-    ui.set_utls_families(ModelRc::new(VecModel::from(names)));
-    show_utls(ui, &s.tls_fingerprint);
-    open_utls_family(ui, utls::family_of(&s.tls_fingerprint));
-}
-
-/// The family that lists a fingerprint, -1 for Auto or one that is not listed.
-fn used_family(value: &str) -> i32 {
-    let f = utls::family_of(value);
-    if utls::FAMILIES[f].1.iter().any(|(v, _)| *v == value) { f as i32 } else { -1 }
-}
-
-/// The uTLS page's fingerprint in use: the settings list's line, the selection and the family's dot. One
-/// the list no longer has (saved before only Rust's fingerprints were kept) is Auto, as the core takes it.
-fn show_utls(ui: &AppWindow, value: &str) {
-    let value = if used_family(value) < 0 { "" } else { value };
-    ui.set_utls_current(format!("Every TLS handshake looks like: {}", utls::label_of(value)).into());
-    ui.set_utls_value(value.into());
-    ui.set_utls_used_family(used_family(value));
-}
-
-/// Opens a browser family's list on the uTLS page.
-fn open_utls_family(ui: &AppWindow, i: usize) {
-    let (name, list) = utls::FAMILIES[i.min(utls::FAMILIES.len() - 1)];
-    let rows: Vec<UtlsChoice> = list.iter().map(|&(value, label)| UtlsChoice { value: value.into(), label: label.into() }).collect();
-    ui.set_utls_family(i.min(utls::FAMILIES.len() - 1) as i32);
-    ui.set_utls_family_title(format!("{} FINGERPRINTS", name.to_uppercase()).into());
-    ui.set_utls_choices(ModelRc::new(VecModel::from(rows)));
+    utls::show_page(ui, &s.tls_fingerprint);
 }
 
 fn read_settings(ui: &AppWindow, s: &mut store::Settings) {
@@ -1444,9 +1431,10 @@ fn show_warp_psiphon(ui: &AppWindow, s: &store::Settings) {
     let strings = |v: Vec<String>| ModelRc::new(VecModel::from(v.into_iter().map(SharedString::from).collect::<Vec<_>>()));
     ui.set_psiphon_region_labels(strings(psiphon::REGIONS.iter().map(|r| r.1.to_string()).collect()));
     ui.set_psiphon_region(psiphon::REGIONS.iter().position(|r| r.0 == p.region).unwrap_or(0) as i32);
-    ui.set_psiphon_protocol_labels(strings(std::iter::once("Auto").chain(psiphon::PROTOCOLS).map(String::from).collect()));
+    ui.set_psiphon_protocol_labels(strings(std::iter::once("Auto").chain(psiphon::PROTOCOLS).map(psiphon::called).collect()));
     ui.set_psiphon_protocol(psiphon::PROTOCOLS.iter().position(|&x| x == p.protocol).map_or(0, |i| i as i32 + 1));
     ui.set_psiphon_route(profile::ROUTES.iter().position(|r| r.0 == p.fetch_route).unwrap_or(0) as i32);
+    tor::show(ui, &serde_json::to_value(&s.tor).unwrap_or_default(), &store::data_dir());
     ui.set_psiphon_edges(p.edges.as_str().into());
     ui.set_psiphon_names(p.server_names.as_str().into());
 }
@@ -1485,6 +1473,7 @@ fn read_warp_psiphon(ui: &AppWindow, s: &mut store::Settings) {
     p.fetch_route = profile::ROUTES.get(ui.get_psiphon_route() as usize).map_or("", |r| r.0).into();
     p.edges = ui.get_psiphon_edges().trim().to_string();
     p.server_names = ui.get_psiphon_names().trim().to_string();
+    s.tor = serde_json::from_value(tor::read(ui)).unwrap_or_default();
 }
 
 /// The Psiphon page's servers: the list the app got, tested and pinned (psiphon.rs).
@@ -1635,9 +1624,9 @@ fn refresh_psiphon(ui: &AppWindow, state: &PsiphonState, settings: &Arc<Mutex<st
             let server = st.servers.get(ip);
             let runs = server.is_some_and(|s| s.runs(&p.protocol));
             let detail = server.map_or(String::new(), |s| {
-                let protocols = s.protocols.join(" · ");
+                let protocols = psiphon::called(&s.protocols.join(" · "));
                 let head = psiphon::country(&s.region);
-                if runs { format!("{head} · {protocols}") } else { format!("{head} · no {} · {protocols}", p.protocol) }
+                if runs { format!("{head} · {protocols}") } else { format!("{head} · no {} · {protocols}", psiphon::called(&p.protocol)) }
             });
             let (state, result) = match st.list.tests.get(ip) {
                 _ if st.list.testing.contains(ip) => ("testing", String::new()),
@@ -2069,6 +2058,7 @@ fn show_chain(ui: &AppWindow, s: &store::Settings) {
     ui.set_chain_edit_section(match key {
         "warp" => 10,
         "psiphon" => 11,
+        "tor" => 15,
         "proton" => 12,
         "argo" => 9,
         "fragment" => 7,
@@ -2295,6 +2285,8 @@ fn refresh_proton(ui: &AppWindow, state: &ProtonState, settings: &Arc<Mutex<stor
         match p.fetch_route.as_str() {
             "fragment" => "Splits the TLS ClientHello, no tunnel.",
             "warp" => "A WARP tunnel for Proton's fetches only.",
+            "tor" => "Tor for Proton's fetches only, by its own page's settings.",
+            "dnstt" => "The DNS tunnel picked on DNSTT's page, for Proton's fetches only.",
             "mhr" => "Through MHR's Google front.",
             _ => "Straight to Proton's API.",
         }
@@ -2332,15 +2324,6 @@ mod tests {
         assert_eq!(open_at("3"), (Some(3), None));
         assert_eq!(open_at(""), (None, None));
         assert_eq!(open_at("x:2"), (None, Some(2)));
-    }
-
-    #[test]
-    fn used_family_of_a_fingerprint() {
-        assert_eq!(used_family(""), -1);
-        assert_eq!(used_family("hellochrome_999"), -1);
-        assert_eq!(used_family("hellochrome_120"), 0);
-        assert_eq!(used_family("hellofirefox_120"), 1);
-        assert_eq!(used_family("hellogolang"), -1, "gone with the fingerprints Rust has not");
     }
 
     fn conn(process: &str, pid: u32, kind: &str, total: (i64, i64), speed: (i64, i64)) -> ConnectionInfo {

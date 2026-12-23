@@ -11,7 +11,7 @@ pub(super) fn aether(raw: &str) -> Result<Vec<Value>, String> {
     let name = link.tag("Aether");
     let mut outer = Vec::new();
     let mut inner = Vec::new();
-    if !get(&["tor"]).is_empty() { return Err("Tor is not supported.".into()); }
+    if !get(&["tor"]).is_empty() { return Err("Aether's Tor is not supported.".into()); }
     let mut proxy = json!({"type": "psiphon", "tag": name});
     set(&mut proxy, "egress_region", &get(&["region"]).to_ascii_uppercase());
     match get(&["psiphon"]) {

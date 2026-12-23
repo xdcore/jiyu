@@ -11,14 +11,16 @@ use crate::phy::PacketMeta;
 #[cfg(feature = "async")]
 use crate::socket::WakerRegistration;
 use crate::socket::{Context, PollAt};
-use crate::storage::{Assembler, RingBuffer};
+use crate::storage::Assembler;
 use crate::time::{Duration, Instant};
 use crate::wire::{
     IpAddress, IpEndpoint, IpListenEndpoint, IpProtocol, IpRepr, TCP_HEADER_LEN, TcpControl,
     TcpRepr, TcpSeqNumber, TcpTimestampGenerator, TcpTimestampRepr,
 };
 
+mod buffer;
 mod congestion;
+mod sender;
 
 macro_rules! tcp_trace {
     ($($arg:expr),*) => (net_log!(trace, $($arg),*));
@@ -99,7 +101,7 @@ impl Display for RecvError {
 impl core::error::Error for RecvError {}
 
 /// A TCP socket ring buffer.
-pub type SocketBuffer<'a> = RingBuffer<'a, u8>;
+pub use buffer::{Memory, SocketBuffer};
 
 /// The state of a TCP socket, according to [RFC 793].
 ///
@@ -460,6 +462,17 @@ pub enum CongestionControl {
     Cubic,
 }
 
+/// Jiyu: what a connection goes over.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum Path {
+    /// As smoltcp has it.
+    Plain,
+    /// This device's own kernel is the other end: nothing in between is slow, or loses.
+    Near,
+    /// A network.
+    Far,
+}
+
 /// A Transmission Control Protocol socket.
 ///
 /// A TCP socket may passively listen for connections or actively connect to another endpoint.
@@ -549,10 +562,17 @@ pub struct Socket<'a> {
     rx_waker: WakerRegistration,
     #[cfg(feature = "async")]
     tx_waker: WakerRegistration,
+    /// Jiyu: the sender is woken once no more than this waits to be sent
+    #[cfg(feature = "async")]
+    tx_low: usize,
 
     /// If this is set, we will not send a SYN|ACK until this is unset.
     #[cfg(feature = "socket-tcp-pause-synack")]
     synack_paused: bool,
+
+    /// Jiyu: with another than `Plain`, what is sent once it is established, and again, is the sender's to say
+    path: Path,
+    sender: Option<alloc::boxed::Box<sender::Sender>>,
 }
 
 const DEFAULT_MSS: usize = 536;
@@ -626,9 +646,14 @@ impl<'a> Socket<'a> {
             rx_waker: WakerRegistration::new(),
             #[cfg(feature = "async")]
             tx_waker: WakerRegistration::new(),
+            #[cfg(feature = "async")]
+            tx_low: usize::MAX,
 
             #[cfg(feature = "socket-tcp-pause-synack")]
             synack_paused: false,
+
+            path: Path::Plain,
+            sender: None,
         }
     }
 
@@ -724,6 +749,74 @@ impl<'a> Socket<'a> {
     #[cfg(feature = "async")]
     pub fn register_send_waker(&mut self, waker: &Waker) {
         self.tx_waker.register(waker)
+    }
+
+    /// Jiyu: wakes who waits to send only once no more than this many bytes are left to be sent.
+    #[cfg(feature = "async")]
+    pub fn set_send_low(&mut self, bytes: usize) {
+        self.tx_low = bytes;
+    }
+
+    /// Jiyu: how what is sent is paced, and what is lost found.
+    pub fn set_path(&mut self, path: Path) {
+        self.path = path;
+    }
+
+    /// Jiyu: how long the first packet waits for its answer; the next ones twice as long as the one before.
+    pub fn set_first_timeout(&mut self, timeout: Duration) {
+        self.rtte.rto = timeout.total_millis() as u32;
+    }
+
+    /// Jiyu: how many bytes are worth giving it now: over a network a little more than goes out at once, which would only grow
+    /// old here.
+    pub fn send_room(&self) -> usize {
+        let ahead = self.sender.as_ref().map_or(usize::MAX, |s| s.ahead());
+        self.tx_buffer.window().min(ahead.saturating_sub(self.unsent()))
+    }
+
+    /// Jiyu: to be told before something is given it to send.
+    pub fn filling(&mut self, now: Instant) {
+        if let Some(sender) = &mut self.sender {
+            sender.filled(now);
+        }
+    }
+
+    fn unsent(&self) -> usize {
+        self.tx_buffer.len().saturating_sub(self.remote_last_seq - self.local_seq_no)
+    }
+
+    /// Wakes who waits to send, once there is room worth it.
+    fn room_made(&mut self) {
+        #[cfg(feature = "async")]
+        if match &self.sender {
+            Some(sender) if self.path == Path::Far => self.unsent() <= sender.ahead() / 2,
+            _ => self.tx_buffer.len() <= self.tx_low,
+        } {
+            self.tx_waker.wake();
+        }
+    }
+
+    /// What the sender says is next, where it is there to say.
+    fn plan(&self, now: Instant) -> Option<sender::Plan> {
+        let fin = match self.state {
+            State::Established | State::CloseWait => false,
+            State::FinWait1 | State::Closing | State::LastAck => true,
+            _ => return None,
+        };
+        let sender = self.sender.as_ref()?;
+        Some(sender.plan(now, self.local_seq_no, self.remote_last_seq, self.tx_buffer.len(), self.remote_win_len, fin))
+    }
+
+    /// The bytes that are there behind a hole, the last to come first.
+    fn ranges(&self, ack: TcpSeqNumber) -> [Option<(u32, u32)>; 3] {
+        let mut ranges = [None; 3];
+        let all = || self.assembler.iter_data().map(|(left, right)| (ack + left, ack + right));
+        let latest = self.local_rx_last_seq.and_then(|seq| all().find(|r| r.0 <= seq && r.1 >= seq));
+        let others = all().filter(|r| Some(*r) != latest);
+        for (to, r) in ranges.iter_mut().zip(latest.into_iter().chain(others)) {
+            *to = Some((r.0.0 as u32, r.1.0 as u32));
+        }
+        ranges
     }
 
     /// Return the timeout duration.
@@ -907,7 +1000,12 @@ impl<'a> Socket<'a> {
 
         self.state = State::Closed;
         self.timer = Timer::new();
+        let first = self.rtte.rto;
         self.rtte = RttEstimator::default();
+        if self.path != Path::Plain {
+            self.rtte.rto = first;
+        }
+        self.sender = None;
         self.assembler = Assembler::new();
         self.tx_buffer.clear();
         self.rx_buffer.clear();
@@ -1357,10 +1455,15 @@ impl<'a> Socket<'a> {
     ///
     /// See also [recv](#method.recv).
     pub fn recv_slice(&mut self, data: &mut [u8]) -> Result<usize, RecvError> {
-        self.recv_impl(|rx_buffer| {
+        let size = self.recv_impl(|rx_buffer| {
             let size = rx_buffer.dequeue_slice(data);
             (size, size)
-        })
+        })?;
+        // Jiyu: nothing waits here, so its memory is not kept
+        if self.rx_buffer.is_empty() && self.assembler.is_empty() {
+            self.rx_buffer.rest();
+        }
+        Ok(size)
     }
 
     /// Peek at a sequence of received octets without removing them from
@@ -1501,6 +1604,11 @@ impl<'a> Socket<'a> {
             // length fields in the option) MUST specify the contiguous block of data containing
             // the segment which triggered this ACK, unless that segment advanced the
             // Acknowledgment Number field in the header.
+            if self.path != Path::Plain {
+                reply_repr.sack_ranges = self.ranges(reply_repr.ack_number.unwrap_or_default());
+                ip_reply_repr.set_payload_len(reply_repr.buffer_len());
+                return (ip_reply_repr, reply_repr);
+            }
             reply_repr.sack_ranges[0] = None;
 
             let ack = reply_repr.ack_number.unwrap_or(TcpSeqNumber(0));
@@ -2056,6 +2164,16 @@ impl<'a> Socket<'a> {
             }
         }
 
+        if self.path != Path::Plain && self.sender.is_none() && matches!(self.state, State::Established | State::CloseWait) {
+            if let Some(ack) = repr.ack_number {
+                self.rtte.on_ack(cx.now(), ack);
+            }
+            let far = self.path == Path::Far;
+            let rtt = (far && self.rtte.have_measurement).then(|| Duration::from_millis(self.rtte.srtt.max(1).into()));
+            let mss = (cx.ip_mtu() - ip_repr.header_len() - TCP_HEADER_LEN).min(self.remote_mss);
+            self.sender = Some(alloc::boxed::Box::new(sender::Sender::new(cx.now(), mss, rtt, far)));
+        }
+
         // Update remote state.
         self.remote_last_ts = Some(cx.now());
 
@@ -2083,16 +2201,21 @@ impl<'a> Socket<'a> {
             );
             self.tx_buffer.dequeue_allocated(ack_len);
 
-            // There's new room available in tx_buffer, wake the waiting task if any.
-            #[cfg(feature = "async")]
-            self.tx_waker.wake();
+            if self.tx_buffer.is_empty() {
+                self.tx_buffer.rest();
+            }
         }
 
         if let Some(ack_number) = repr.ack_number {
             // TODO: When flow control is implemented,
             // refractor the following block within that implementation
 
+            if let Some(sender) = &mut self.sender {
+                sender.on_ack(cx.now(), ack_number, repr.sack_ranges);
+            }
+
             match self.local_rx_last_ack {
+                _ if self.sender.is_some() => {}
                 // Duplicate ACK if payload empty and ACK doesn't move send window ->
                 // Increment duplicate ACK count, notify congestion controller and
                 // set for retransmit if we just received the third duplicate ACK
@@ -2163,6 +2286,9 @@ impl<'a> Socket<'a> {
             if self.remote_last_seq < self.local_seq_no {
                 self.remote_last_seq = self.local_seq_no
             }
+            if ack_len > 0 {
+                self.room_made();
+            }
         }
 
         // update last remote tsval
@@ -2209,12 +2335,6 @@ impl<'a> Socket<'a> {
         }
 
         let assembler_was_empty = self.assembler.is_empty();
-
-        // Jiyu: nothing waits here, so it starts over. It went on around the whole buffer, and all of its memory was taken
-        // by a connection that never had more than a little waiting.
-        if assembler_was_empty && self.rx_buffer.is_empty() {
-            self.rx_buffer.clear();
-        }
 
         // Try adding payload octets to the assembler.
         let Ok(contig_len) = self
@@ -2303,6 +2423,10 @@ impl<'a> Socket<'a> {
     }
 
     fn seq_to_transmit(&self, cx: &mut Context) -> bool {
+        if let Some(plan) = self.plan(cx.now()) {
+            return matches!(plan, sender::Plan::Send { .. });
+        }
+
         // Fast retransmits should always send, even if later congestion checks would disallow
         if self.pending_fast_retransmit && !self.tx_buffer.is_empty() {
             return true;
@@ -2477,6 +2601,14 @@ impl<'a> Socket<'a> {
             // If a timeout expires, we should abort the connection.
             net_debug!("timeout exceeded");
             self.set_state(State::Closed);
+        } else if let Some(sender) = &mut self.sender
+            && self.state != State::Closed
+        {
+            if sender.gone(cx.now()) {
+                self.set_state(State::Closed);
+            } else {
+                sender.on_time(cx.now());
+            }
         } else if self.timer.should_retransmit(cx.now()) {
             if let Timer::Retransmit { .. } = self.timer {
                 // If a retransmit timer expired, we should resend data starting at the last ACK.
@@ -2544,7 +2676,12 @@ impl<'a> Socket<'a> {
         } else if self.timer.should_close(cx.now()) {
             // If we have spent enough time in the TIME-WAIT state, close the socket.
             tcp_trace!("TIME-WAIT timer expired");
-            self.reset();
+            // Jiyu: not before all of it is read, which is lost then
+            if self.rx_buffer.is_empty() {
+                self.reset();
+            } else {
+                self.timer.set_for_close(cx.now());
+            }
             return Ok(());
         } else {
             return Ok(());
@@ -2581,6 +2718,9 @@ impl<'a> Socket<'a> {
         };
 
         let mut is_zero_window_probe = false;
+        // what of it is the sender's: which one again, and whether with its FIN
+        let mut went = None;
+        let plan = self.plan(cx.now());
 
         #[cfg_attr(
             not(feature = "segmentation-offload"),
@@ -2620,6 +2760,23 @@ impl<'a> Socket<'a> {
 
             // We transmit data in all states where we may have data in the buffer,
             // or the transmit half of the connection is still open.
+            _ if let Some(sender::Plan::Send { seq, len, fin, again }) = plan => {
+                repr.seq_number = seq;
+                repr.payload = self.tx_buffer.get_allocated(seq - self.local_seq_no, len);
+                // it may be cut where the buffer goes round
+                let fin = fin && repr.payload.len() == len;
+                went = Some((again, fin));
+                if fin {
+                    repr.control = TcpControl::Fin;
+                } else if (self.path == Path::Far || cfg!(windows)) && seq + repr.payload.len() == self.local_seq_no + self.tx_buffer.len() {
+                    // Linux's kernel wakes who reads without a push, and would answer each one; Windows' waits for one
+                    repr.control = TcpControl::Psh;
+                }
+            }
+
+            // no more than an acknowledgement, but for a closed window
+            _ if plan.is_some() && !self.timer.should_zero_window_probe(cx.now()) => {}
+
             State::Established
             | State::FinWait1
             | State::Closing
@@ -2786,6 +2943,10 @@ impl<'a> Socket<'a> {
             repr.max_seg_size = Some(max_segment_size as u16);
         }
 
+        if self.remote_has_sack && repr.is_empty() && !self.assembler.is_empty() {
+            repr.sack_ranges = self.ranges(self.remote_seq_no + self.rx_buffer.len());
+        }
+
         // Actually send the packet. If this succeeds, it means the packet is in
         // the device buffer, and its transmission is imminent. If not, we might have
         // a number of problems, e.g. we need neighbor discovery.
@@ -2832,6 +2993,18 @@ impl<'a> Socket<'a> {
             .max(repr.seq_number + repr.segment_len());
         self.remote_last_ack = repr.ack_number;
         self.remote_last_win = repr.window_len;
+
+        if let Some((again, fin)) = went {
+            let (seq, len) = (repr.seq_number, repr.payload.len());
+            if let Some(sender) = &mut self.sender {
+                // with no room to wait in, it is not for want of more
+                let more = self.remote_last_seq < self.local_seq_no + self.tx_buffer.len()
+                    || self.tx_buffer.window() < self.tx_buffer.capacity() / 8;
+                sender.sent(cx.now(), seq, len, fin, again, more);
+            }
+            self.room_made();
+            return Ok(());
+        }
 
         if repr.segment_len() > 0 {
             self.rtte
@@ -2898,8 +3071,14 @@ impl<'a> Socket<'a> {
                 (_, _) => PollAt::Ingress,
             };
 
+            let sender_poll_at = match (self.plan(cx.now()), self.sender.as_ref().and_then(|s| s.at())) {
+                (Some(sender::Plan::At(at)), other) => PollAt::Time(other.map_or(at, |o| o.min(at))),
+                (Some(_), Some(at)) => PollAt::Time(at),
+                _ => PollAt::Ingress,
+            };
+
             // We wait for the earliest of our timers to fire.
-            *[self.timer.poll_at(), timeout_poll_at, delayed_ack_poll_at]
+            *[self.timer.poll_at(), timeout_poll_at, delayed_ack_poll_at, sender_poll_at]
                 .iter()
                 .min()
                 .unwrap_or(&PollAt::Ingress)

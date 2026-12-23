@@ -2,17 +2,15 @@
 //! test alone, with no TUN and no root; or through the connection there is.
 
 use crate::chain::{Chain, Hop, Plan, active, quiet};
-use crate::relay::{self, Target};
-use crate::{dns, dns_message, https, mhr};
+use crate::{dns, https, mhr};
 use serde_json::{Value, json};
-use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 const DEFAULT: &str = "https://1.1.1.1";
-/// How long a tunnel may take to open: WARP scans and Argo signs in first
-const OPEN: Duration = Duration::from_secs(60);
+/// How long MHR's scan for a Google front may take
+const SCAN: Duration = Duration::from_secs(60);
 /// The first request also waits for the proxy's own connection
 const FIRST: Duration = Duration::from_secs(20);
 const NEXT: Duration = Duration::from_secs(10);
@@ -58,7 +56,8 @@ pub async fn delay(settings: &Value, config: &str, data: &Path) -> Result<Durati
     };
     let Some(plan) = plan else { return relayed(settings, mhr::plain_dial(), &url).await };
     let opening = Chain::open(&plan, dns::Ways::plain(), data, quiet());
-    let chain = tokio::time::timeout(OPEN, opening).await.map_err(|_| format!("no tunnel in {} s", OPEN.as_secs()))??;
+    let within = plan.within();
+    let chain = tokio::time::timeout(within, opening).await.map_err(|_| format!("no tunnel in {} s", within.as_secs()))??;
     let tested = if profile == "mhr" { relayed(settings, chain.exit.dial(), &url).await } else { through(&chain.exit, settings, &url, FIRST).await };
     // nothing waits for Argo's goodbye
     tokio::spawn(async move { chain.goodbye().await });
@@ -113,7 +112,7 @@ async fn better(within: Duration, first: impl Future<Output = Result<(), String>
 async fn relayed(settings: &Value, dial: mhr::Dial, url: &str) -> Result<Duration, String> {
     let relay = mhr::Relay::new(mhr::Options::from_settings(settings)?, dial);
     // the front's scan is no part of a request
-    tokio::time::timeout(OPEN, relay.front()).await.map_err(|_| "MHR: no Google front answered")??;
+    tokio::time::timeout(SCAN, relay.front()).await.map_err(|_| "MHR: no Google front answered")??;
     let ask = || async {
         let request = mhr::Request { method: "GET".into(), url: url.into(), ..Default::default() };
         relay.fetch(request).await.map(|_| ())
@@ -123,44 +122,9 @@ async fn relayed(settings: &Value, dial: mhr::Dial, url: &str) -> Result<Duratio
 
 async fn through(exit: &Hop, settings: &Value, url: &str, first: Duration) -> Result<Duration, String> {
     let (_, host, port) = https::web_target(url)?;
-    let target = match (host.parse::<IpAddr>(), exit.parts()) {
-        (Ok(ip), _) => Target::Ip(SocketAddr::new(ip, port)),
-        // the proxy looks the name up
-        (_, Some(_)) => Target::Name(host, port),
-        _ => Target::Ip(SocketAddr::new(resolve(exit, settings, &host).await?, port)),
-    };
-    let ask = || async {
-        let (ours, theirs) = tokio::io::duplex(64 << 10);
-        let carried = async {
-            match (exit.parts(), &target) {
-                (Some((client, way)), target) => relay::relay(client, way, target, theirs).await,
-                (None, Target::Ip(to)) => exit.tcp(theirs, *to).await,
-                (None, Target::Name(..)) => unreachable!("looked up"),
-            }
-        };
-        // the way's own reason, where the request only sees its connection closed
-        tokio::select! {
-            biased;
-            Err(e) = carried => Err(e.to_string()),
-            answered = https::get_on(ours, url, crate::tls::hello("chrome")) => answered.map(|_| ()),
-        }
-    };
-    better(first, ask(), ask()).await
-}
-
-/// The name's address, of the user's remote DNS through the exit.
-async fn resolve(exit: &Hop, settings: &Value, name: &str) -> Result<IpAddr, String> {
-    let [_, remote] = dns::Client::both(settings, &dns::Ways::plain())?;
-    let question = crate::ech::query(name, 1, 0);
-    let asked = async {
-        if matches!(remote.server().kind, dns::Kind::Udp | dns::Kind::Local) {
-            exit.dns(remote.at().await?, &question).await.ok_or_else(|| "no answer".to_string())
-        } else {
-            remote.through(std::sync::Arc::new(exit.clone())).ask(&question).await
-        }
-    };
-    let answer = tokio::time::timeout(FIRST, asked).await.unwrap_or_else(|_| Err("no answer".into())).map_err(|e| format!("Remote DNS through it: {e}"))?;
-    dns_message::addresses(&answer).first().map(|a| a.0).ok_or_else(|| format!("Remote DNS has no address for {name}"))
+    let target = exit.target(settings, &host, port).await?;
+    let ask = || exit.ask(&target, |io| https::get_on(io, url, crate::tls::hello("chrome")));
+    better(first, async { ask().await.map(drop) }, async { ask().await.map(drop) }).await
 }
 
 /// A stream with a name for Debug, which the TLS under a request wants.
@@ -191,13 +155,13 @@ impl AsyncWrite for Plain {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
     /// A web server that answers each request with a 204, and an HTTP proxy in front of it.
-    async fn site_and_proxy() -> (String, u16) {
+    pub(crate) async fn site_and_proxy() -> (String, u16) {
         let (site, proxy) = (TcpListener::bind("127.0.0.1:0").await.unwrap(), TcpListener::bind("127.0.0.1:0").await.unwrap());
         let (url, port) = (format!("http://{}/generate_204", site.local_addr().unwrap()), proxy.local_addr().unwrap().port());
         async fn head(tcp: &mut tokio::net::TcpStream) -> String {

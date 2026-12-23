@@ -37,6 +37,7 @@ pub struct Settings {
     /// The one WARP and the one Psiphon: their built-in profiles' and the fetch routes'.
     pub warp: Warp,
     pub psiphon: Psiphon,
+    pub tor: Tor,
     /// Proton's profile settings; the account itself is crate::proton's, apart from the settings.
     pub proton: Proton,
     /// The chain's hop around the profile that connects: Home's quick settings.
@@ -56,6 +57,9 @@ pub struct Settings {
     pub argo_preferred: Vec<String>,
     #[serde(skip)]
     pub psiphon_list: String,
+    /// the bridges of Tor's service that the app has got
+    #[serde(skip)]
+    pub tor_bridges: String,
     /// The Proton profile's options (crate::proton::connection_options), when it connects.
     #[serde(skip)]
     pub proton_options: Option<serde_json::Value>,
@@ -219,6 +223,16 @@ impl Default for Psiphon {
             server_names: String::new(),
         }
     }
+}
+
+/// Tor: which kind of bridge it goes by (jiyu_net::tor::CHOICES; "" Auto), and the user's own, a line each.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct Tor {
+    pub bridge: String,
+    pub lines: String,
+    /// the country of its exits (jiyu_net::tor::EXITS); "" any
+    pub exit: String,
 }
 
 /// "a, b\nc": its items, trimmed, the empty ones left out.
@@ -467,10 +481,12 @@ impl Default for Settings {
             dnstt: Dnstt::default(),
             warp: Warp::default(),
             psiphon: Psiphon::default(),
+            tor: Tor::default(),
             builtin_profile: String::new(),
             argo_list: String::new(),
             argo_preferred: Vec::new(),
             psiphon_list: String::new(),
+            tor_bridges: String::new(),
             proton: Proton::default(),
             proton_options: None,
             chain: Chain::default(),
@@ -577,6 +593,10 @@ impl Settings {
         // apart: one more key overflows json!'s recursion
         v["proton-fetch"] = json!({ "mode": self.fetch_mode(&self.proton.fetch_route) });
         v["proton"] = json!(self.proton_options);
+        // the service may have to get Argo's list itself
+        if self.argo.fetch_route == "dnstt" {
+            let _ = crate::tunnels::for_route(&mut v, "dnstt", &data_dir());
+        }
         // both hops' modes, as Hiddify sends them; the status says which one runs
         v["chain-status"] = json!(self.chain.status);
         // the cores' lines reach Jiyu over LogListener, which writes them only while asked (crate::logs)
@@ -608,7 +628,7 @@ impl Settings {
         v.to_string()
     }
 
-    /// WARP and Psiphon as a chain hop's (ChainHopOptions), without a mode: the chain is off. The
+    /// WARP, Psiphon and Tor as a chain hop's (ChainHopOptions), without a mode: the chain is off. The
     /// core hands the unblocker's Psiphon server list to every Psiphon: with_list for that one only.
     fn hop_json(&self, with_list: bool) -> serde_json::Value {
         let (w, p) = (&self.warp, &self.psiphon);
@@ -661,7 +681,8 @@ impl Settings {
         if with_list && !self.psiphon_list.is_empty() {
             psiphon["server-list"] = json!(self.psiphon_list);
         }
-        json!({ "warp": warp, "psiphon": psiphon })
+        let tor = json!({ "bridge": self.tor.bridge, "lines": self.tor.lines, "exit": self.tor.exit, "fetched": self.tor_bridges });
+        json!({ "warp": warp, "psiphon": psiphon, "tor": tor })
     }
 
     /// A fetch route as the core reads it: WARP is the WARP of the settings, over MASQUE too.

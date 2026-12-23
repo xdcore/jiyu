@@ -1,18 +1,8 @@
-use std::{
-    fs::File,
-    io::{self, Read, Write},
-    sync::{Arc, atomic::{AtomicU64, Ordering::Relaxed}},
-    time::Instant,
-};
+pub(crate) use jiyu_net::stack::Tun;
+use jiyu_net::stack::Counters;
+use std::{sync::{Arc, atomic::Ordering::Relaxed}, time::Instant};
 #[cfg(target_os = "android")]
 use std::sync::Mutex;
-use tokio::io::{Interest, unix::AsyncFd};
-
-#[derive(Default)]
-struct Counters {
-    up: AtomicU64,
-    down: AtomicU64,
-}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Sample {
@@ -23,37 +13,9 @@ pub(crate) struct Sample {
 }
 
 /// Both Android packet engines count bytes at the application-facing VPN fd.
-pub(crate) struct Tun {
-    io: AsyncFd<File>,
-    counters: Arc<Counters>,
-}
-
-impl Tun {
-    pub(crate) fn new(file: File) -> Result<Self, String> {
-        // SAFETY: the File owns a nonblocking descriptor that stays open in AsyncFd.
-        let io = unsafe { AsyncFd::register(file) }.map_err(|_| "Cannot monitor the VPN interface.")?;
-        Ok(Self { io, counters: Arc::default() })
-    }
-
-    #[cfg(target_os = "android")]
-    pub(crate) fn track(&self) {
-        *SESSION.lock().unwrap() = Some(Meter::new(self.counters.clone(), Instant::now()));
-    }
-
-    pub(crate) async fn read(&self, bytes: &mut [u8]) -> io::Result<usize> {
-        let n = self.io.async_io(Interest::READABLE, |mut fd| fd.read(bytes)).await?;
-        self.counters.up.fetch_add(n as u64, Relaxed);
-        Ok(n)
-    }
-
-    pub(crate) async fn write(&self, packet: &[u8]) -> Result<(), String> {
-        self.io.async_io(Interest::WRITABLE, |mut fd| {
-            if fd.write(packet)? != packet.len() { return Err(io::ErrorKind::WriteZero.into()); }
-            Ok(())
-        }).await.map_err(|_| "VPN write failed.")?;
-        self.counters.down.fetch_add(packet.len() as u64, Relaxed);
-        Ok(())
-    }
+#[cfg(target_os = "android")]
+pub(crate) fn track(tun: &Tun) {
+    *SESSION.lock().unwrap() = Some(Meter::new(tun.counters.clone(), Instant::now()));
 }
 
 struct Meter {
@@ -111,12 +73,12 @@ mod tests {
     #[tokio::test]
     async fn counts_vpn_packets_and_samples_elapsed_time() {
         let (app, tunnel) = UnixDatagram::pair().unwrap();
-        let tun = Tun::new(OwnedFd::from(tunnel.into_std().unwrap()).into()).unwrap();
+        let tun = Tun::new(OwnedFd::from(tunnel.into_std().unwrap())).unwrap();
         let start = Instant::now();
         let mut meter = Meter::new(tun.counters.clone(), start);
         app.send(b"request!").await.unwrap();
         assert_eq!(tun.read(&mut [0; 64]).await.unwrap(), 8);
-        tun.write(b"response!!!!").await.unwrap();
+        tun.write(b"response", b"!!!!").unwrap();
         assert_eq!(app.recv(&mut [0; 64]).await.unwrap(), 12);
         assert_eq!(meter.sample(start + Duration::from_secs(2)), Sample {
             up: 4, down: 6, up_total: 8, down_total: 12,

@@ -5,9 +5,10 @@ use serde_json::Value;
 use std::{cell::RefCell, future::Future, path::Path, sync::Arc, time::Duration};
 
 #[cfg(target_os = "android")]
-pub(crate) const PROFILES: [(&str, &str); 7] = [
+pub(crate) const PROFILES: [(&str, &str); 8] = [
     ("warp", "WARP"),
     ("psiphon", "Psiphon"),
+    ("tor", "Tor"),
     ("proton", "Proton"),
     ("mhr", "MHR"),
     ("fragment", "Fragment"),

@@ -92,7 +92,7 @@ impl Carrier {
             Proxy::Fragment(tricks) => (Way::Chain(jiyu_net::chain::Chain::fragment(ways, tricks.clone())), None),
             Proxy::Chain(plan) => {
                 let chain = jiyu_net::chain::Chain::open(plan, ways, &crate::data_dir(), log).await?;
-                if chain.exit.tcp_only() && matches!(remote.kind, Kind::Quic | Kind::Http3(_)) {
+                if !chain.exit.takes_udp(remote.port) && matches!(remote.kind, Kind::Quic | Kind::Http3(_)) {
                     return Err("This exit carries TCP only: choose TCP, TLS or HTTPS for Remote DNS".into());
                 }
                 (Way::Chain(chain), None)
@@ -167,8 +167,8 @@ impl Carrier {
     }
 
     pub async fn datagrams(self: &Arc<Self>, to: SocketAddr) -> std::io::Result<jiyu_net::inbound::Datagrams> {
-        if let Way::Chain(chain) = self.way() && chain.exit.tcp_only() {
-            return Err(std::io::Error::other("This carrier supports TCP only"));
+        if let Way::Chain(chain) = self.way() && !chain.exit.takes_udp(to.port()) {
+            return Err(std::io::Error::other("This carrier takes no UDP to this port"));
         }
         jiyu_net::inbound::Datagrams::through(&CarrierDns(Arc::downgrade(self)), to).await
     }

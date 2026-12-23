@@ -168,13 +168,14 @@ pub fn plan(start: &AdminBgStartRequest) -> Result<Plan, String> {
             let single = || connections(Some(Proxy::Chain(jiyu_net::chain::Plan::single(&s, &start.config_content))));
             match &jiyu_net::config::hops(&start.config_content)?[..] {
                 [one] if str_of(one, "type") == "wireguard" => wireguard_config(one, &s).or_else(|_| single())?,
-                [one] if matches!(str_of(one, "type"), "vmess" | "trojan" | "vless") && !jiyu_net::proxy::needs_udp(one) => {
+                // a mux's connections stay on the thread that has theirs
+                [one] if matches!(str_of(one, "type"), "vmess" | "trojan" | "vless") && !jiyu_net::proxy::needs_udp(one) && one["multiplex"]["enabled"] != true => {
                     connections(Some(Proxy::Fixed(jiyu_net::proxy::outbound(one, &s)?)))?
                 }
                 _ => single()?,
             }
         }
-        "psiphon" => connections(Some(Proxy::Chain(jiyu_net::chain::Plan::single(&s, &start.config_content))))?,
+        "psiphon" | "tor" => connections(Some(Proxy::Chain(jiyu_net::chain::Plan::single(&s, &start.config_content))))?,
         "fragment" => connections(Some(Proxy::Fragment(jiyu_net::fragment::Tricks::from_settings(&s, true)?)))?,
         "argo" => connections(Some(Proxy::Argo(jiyu_net::argo::Options::from_settings(&s)?)))?,
         "proton" => proton(&s)?,
@@ -482,7 +483,7 @@ mod tests {
         };
         assert_eq!(why(vpn(), config(&|o| o["tls"]["disable_sni"] = json!(true))), "Trojan's TLS with disable_sni");
         assert_eq!(why(vpn(), config(&|o| o["tls"]["certificate_sha256"] = json!(["ab"]))), "Trojan's pinned certificate, which is not a SHA-256");
-        assert!(fixed(config(&|o| o["multiplex"] = json!({"enabled": true}))).tls.is_some(), "the server takes it without");
+        assert!(matches!(plan(&start(vpn(), config(&|o| o["multiplex"] = json!({"enabled": true})))).unwrap().proxy, Some(Proxy::Chain(p)) if p.is_single()), "a mux's connections stay together");
         assert_eq!(fixed(config(&|o| o["tls"]["certificate_sha256"] = json!(["AB".repeat(32)]))).tls.unwrap().pins, [[0xab; 32]]);
         let mut chained = vpn();
         chained["chain-status"] = json!("extra_security");
@@ -506,7 +507,7 @@ mod tests {
             other => panic!("{other:?}"),
         };
         let reality = json!({"enabled": true, "server_name": "s.test", "reality": {"enabled": true, "public_key": key, "short_id": "ab"}});
-        let v = fixed(json!({"flow": "xtls-rprx-vision", "tls": reality, "multiplex": {"enabled": true}}));
+        let v = fixed(json!({"flow": "xtls-rprx-vision", "tls": reality}));
         assert_eq!((v.client.name(), v.tls.unwrap().reality.is_some(), v.transport), ("VLESS", true, Over::Tcp));
         // the download goes to a server of its own, in TLS of its own
         let v = fixed(json!({"encryption": encryption, "transport": {"type": "xhttp", "mode": "stream-up", "path": "/x", "host": "h.test",
@@ -520,6 +521,12 @@ mod tests {
         let header = json!({"type": "http", "version": 1, "host": ["a.test", "b.test"], "path": "/a,/b"});
         assert_eq!(fixed(json!({"transport": header, "tls": {"enabled": true}})).transport, Over::Http { hosts: vec!["a.test".into(), "b.test".into()], paths: vec!["/a".into(), "/b".into()], headers: vec![] });
         assert_eq!(http(&fixed(json!({"transport": {"type": "http", "path": "/p"}, "tls": {"enabled": true}})).transport), (Mode::StreamOne, Version::H2), "v2ray's HTTP/2");
+        assert!(matches!(with(json!({"multiplex": {"enabled": true, "protocol": "smux"}})).unwrap().proxy, Some(Proxy::Chain(p)) if p.is_single()));
+        // Tor, as a config and as the built-in one
+        assert!(matches!(plan(&start(vpn(), json!({"outbounds": [{"type": "tor", "bridge": "obfs4"}]}))).unwrap().proxy, Some(Proxy::Chain(p)) if p.is_single()));
+        let mut tor = vpn();
+        tor["builtin-profile"] = "tor".into();
+        assert!(matches!(plan(&start(tor, json!({"outbounds": []}))).unwrap().proxy, Some(Proxy::Chain(p)) if p.is_single() && p.first == "tor"));
         for (why, more) in [
             ("VLESS's Vision is for TLS or REALITY on TCP, or for its own encryption", json!({"flow": "xtls-rprx-vision"})),
             ("VLESS: the flow xtls-rprx-direct", json!({"flow": "xtls-rprx-direct"})),
@@ -604,7 +611,7 @@ mod tests {
         for (why, p) in [
             ("SOCKS with udp_over_tcp", proxy("socks", json!({"udp_over_tcp": {"enabled": true}}))),
             ("HTTP proxy over HTTP/2 or HTTP/3", proxy("http", json!({"version": 2}))),
-            ("tor is no longer supported", proxy("tor", json!({}))),
+            ("snell is no longer supported", proxy("snell", json!({}))),
             ("vmess with finalmask, which Jiyu does not support", proxy("vmess", json!({"finalmask": {"tcp": [1]}}))),
         ] {
             assert_eq!(p.err().unwrap(), why);

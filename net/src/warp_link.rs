@@ -891,8 +891,7 @@ async fn wireguard(wire: Wire, keys: &Keypair, addresses: Vec<(IpAddr, u8)>, noi
     let own = StaticSecret::from(keys.private);
     let awg = keys.awg.as_ref().map(|a| crate::awg::Session::new(a.clone(), &keys.public, PublicKey::from(&own).as_bytes(), keys.bare.load(Ordering::Relaxed)));
     let rekey = keys.awg.as_ref().and_then(|a| a.rekey());
-    let mut tunn = Tunn::new(own, PublicKey::from(keys.public), keys.psk, Some(crate::warp::KEEPALIVE), u32::from_le_bytes(index) >> 8, None)
-        .map_err(|e| e.to_string())?;
+    let mut tunn = Tunn::new(own, PublicKey::from(keys.public), keys.psk, Some(crate::warp::KEEPALIVE), u32::from_le_bytes(index) >> 8, None);
     let mut messages = Messages { wire, noise: noise.cloned(), reserved: keys.reserved, awg, dressed: Vec::new(), unanswered: 0 };
     let (mut out, mut buf) = (vec![0u8; 65536 + 64], vec![0u8; 65536]);
     // the handshake, sent again each second
@@ -1082,7 +1081,7 @@ mod tests {
                         if !noisy.remove(&from) { closed.insert(from); }
                         if closed.contains(&from) { continue }
                         ports.borrow_mut().push(from.port());
-                        session = Tunn::new(StaticSecret::from(server_key), PublicKey::from(&StaticSecret::from(client_key)), None, None, 9, None).ok();
+                        session = Some(Tunn::new(StaticSecret::from(server_key), PublicKey::from(&StaticSecret::from(client_key)), None, None, 9, None));
                     }
                     let Some(tunn) = session.as_mut().filter(|_| !closed.contains(&from)) else { continue };
                     let back = match tunn.decapsulate(None, message, &mut out) {
@@ -1267,7 +1266,7 @@ mod tests {
         let far = Stack::new(&[("10.9.0.1".parse().unwrap(), 32)], 1280, DNS, far_out, far_in);
         let listener = far.listen(80).unwrap();
         tokio::spawn(async move {
-            let mut tunn = Tunn::new(StaticSecret::from(server_key), PublicKey::from(&StaticSecret::from(client_key)), None, None, 9, None).unwrap();
+            let mut tunn = Tunn::new(StaticSecret::from(server_key), PublicKey::from(&StaticSecret::from(client_key)), None, None, 9, None);
             let (mut buf, mut out) = (vec![0u8; 65536], vec![0u8; 65536 + 64]);
             let mut client = None;
             loop {
@@ -1345,7 +1344,7 @@ mod tests {
                     flow[0].starts_with(&[0xc9, 1])
                 };
                 if closed || n != 148 { continue }
-                let tunn = session.insert(Tunn::new(StaticSecret::from(server_key), PublicKey::from(&StaticSecret::from(client_key)), None, None, 9, None).unwrap());
+                let tunn = session.insert(Tunn::new(StaticSecret::from(server_key), PublicKey::from(&StaticSecret::from(client_key)), None, None, 9, None));
                 if let TunnResult::WriteToNetwork(b) = tunn.decapsulate(None, &buf[..n], &mut out) {
                     udp.send_to(b, from).await.unwrap();
                 }

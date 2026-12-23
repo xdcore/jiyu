@@ -69,6 +69,52 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Headed<S> {
     }
 }
 
+/// A stream that begins with some bytes of ours, which go with the first that are written.
+pub(crate) struct Begins<S> {
+    io: S,
+    out: Buffer,
+}
+
+impl<S> Begins<S> {
+    pub fn new(io: S, first: &[u8]) -> Begins<S> {
+        let mut out = Buffer::default();
+        out.put(first);
+        Begins { io, out }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Begins<S> {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Begins<S> {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+        let s = self.get_mut();
+        if s.out.is_empty() {
+            return Pin::new(&mut s.io).poll_write(cx, data);
+        }
+        if s.out.len() > 32 << 10 {
+            ready!(pool::drain(&mut s.io, &mut s.out, cx))?;
+        }
+        let part = &data[..data.len().min(32 << 10)];
+        s.out.put(part);
+        let _ = pool::drain(&mut s.io, &mut s.out, cx)?;
+        Poll::Ready(Ok(part.len()))
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let s = self.get_mut();
+        ready!(pool::drain(&mut s.io, &mut s.out, cx))?;
+        Pin::new(&mut s.io).poll_flush(cx)
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let s = self.get_mut();
+        ready!(pool::drain(&mut s.io, &mut s.out, cx))?;
+        Pin::new(&mut s.io).poll_shutdown(cx)
+    }
+}
+
 /// How a protocol cuts a stream in frames.
 pub(crate) trait Codec: Send + Unpin {
     /// The start of `data` as a frame added to `out`: how much of it that is.
@@ -99,6 +145,11 @@ pub(crate) struct Framed<S, C> {
 impl<S, C> Framed<S, C> {
     pub fn new(io: S, codec: C) -> Framed<S, C> {
         Framed { io, codec, out: Buffer::default(), data: Vec::new(), plain: 0..0, unread: 0..0, frame: None }
+    }
+
+    /// One whose first bytes, from `at` on, were read already.
+    pub fn after(io: S, codec: C, data: Vec<u8>, at: usize) -> Framed<S, C> {
+        Framed { unread: at..data.len(), data, ..Framed::new(io, codec) }
     }
 }
 

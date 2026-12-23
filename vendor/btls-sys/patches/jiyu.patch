@@ -132,6 +132,23 @@ index 1380bea..5e92a35 100644
    if (hs->selected_ech_config &&
        !RAND_bytes(hs->inner_client_random, sizeof(hs->inner_client_random))) {
      return ssl_hs_error;
+diff --git a/ssl/handshake_server.cc b/ssl/handshake_server.cc
+index 5d119ef..7f9be2d 100644
+--- a/ssl/handshake_server.cc
++++ b/ssl/handshake_server.cc
+@@ -240,9 +240,10 @@ static TLS12ServerParams choose_params(SSL_HANDSHAKE *hs,
+     ERR_clear_error();
+ 
+     // ECDSA keys must additionally be checked against the peer's supported
+-    // curve list.
++    // curve list. Jiyu: but for WebRTC's devices, some of which draw that list
++    // by lot to look like none, and take P-256's certificates all the same.
+     int key_type = EVP_PKEY_id(cred->pubkey.get());
+-    if (key_type == EVP_PKEY_EC) {
++    if (key_type == EVP_PKEY_EC && !SSL_is_dtls(hs->ssl)) {
+       uint16_t group_id;
+       if (!ssl_nid_to_group_id(&group_id,
+                                EVP_PKEY_get_ec_curve_nid(cred->pubkey.get())) ||
 diff --git a/ssl/internal.h b/ssl/internal.h
 index c80e565..cb86d68 100644
 --- a/ssl/internal.h

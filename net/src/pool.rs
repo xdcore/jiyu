@@ -116,6 +116,27 @@ impl Buffer {
     }
 }
 
+/// The system has back what the allocator holds for nothing, once that is more than `most` bytes: it keeps all that something large
+/// or a burst of connections took, for good.
+pub fn give_back(most: usize) {
+    // SAFETY: these only look at the allocator, and give back what is free in it
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        if libc::mallinfo2().fordblks > most {
+            libc::malloc_trim(0);
+        }
+    }
+    #[cfg(target_os = "android")]
+    unsafe {
+        unsafe extern "C" {
+            fn mallopt(what: libc::c_int, value: libc::c_int) -> libc::c_int;
+        }
+        const M_PURGE: libc::c_int = -101;
+        let _ = most;
+        mallopt(M_PURGE, 0);
+    }
+}
+
 /// Writes what is in `out`, all of it.
 pub fn drain<S: AsyncWrite + Unpin>(io: &mut S, out: &mut Buffer, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
     while !out.is_empty() {

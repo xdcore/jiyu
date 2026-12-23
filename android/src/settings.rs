@@ -1,13 +1,13 @@
 use crate::activity::AppWindow;
-use jiyu_net::psiphon::{PROTOCOLS, REGIONS};
+use jiyu_net::fetch::ROUTES;
+use jiyu_net::psiphon::{PROTOCOLS, REGIONS, called};
 use serde_json::{Value, json};
 use slint::{ModelRc, SharedString, VecModel};
 use std::path::Path;
 
 const NETWORKS: &[&str] = &["public", "bridge", "falcon"];
 const ARGO_REGIONS: &[&str] = &["ir", "other"];
-const FETCH: &[&str] = &["", "fragment", "warp", "mhr"];
-const PROTON_FETCH: &[&str] = &["auto", "direct", "fragment", "warp", "mhr"];
+const PROTON_FETCH: &[&str] = &["auto", "direct", "fragment", "warp", "tor", "dnstt", "mhr"];
 const ENDPOINTS: &[&str] = &["profile", "scan", "custom"];
 const HTTP: &[&str] = &["auto", "h3", "h2"];
 const TEST_URLS: &[&str] = &[
@@ -80,6 +80,18 @@ fn selected<'a>(items: &[&'a str], index: i32) -> &'a str {
     items.get(index as usize).copied().unwrap_or(items[0])
 }
 
+/// A fetch route as its box has it, and back.
+pub(crate) fn route_key(index: i32) -> &'static str {
+    ROUTES.get(index as usize).map_or("", |r| r.0)
+}
+pub(crate) fn route_index(key: &str) -> i32 {
+    ROUTES.iter().position(|r| r.0 == key).unwrap_or(0) as i32
+}
+/// The route's mode: WARP's is its tunnel's.
+pub(crate) fn fetch_mode(settings: &Value, route: &str) -> String {
+    if route == "warp" { settings["warp-mode"].as_str().unwrap_or(route) } else { route }.into()
+}
+
 use jiyu_net::chain::{CHAIN_STATUSES, chain_modes};
 
 pub(crate) fn show_chain(ui: &AppWindow, saved: &Value) {
@@ -95,7 +107,7 @@ pub(crate) fn show_chain(ui: &AppWindow, saved: &Value) {
     ui.set_chain_mode(mode as i32);
     let (id, name) = modes.get(mode).copied().unwrap_or(("", ""));
     ui.set_chain_edit_section(match id {
-        "warp" => 10, "psiphon" => 11, "proton" => 12, "argo" => 9, "fragment" => 7, _ => -1,
+        "warp" => 10, "psiphon" => 11, "tor" => 15, "proton" => 12, "argo" => 9, "fragment" => 7, _ => -1,
     });
     let name = if id == "profile" { "The last config selected under Mine" } else { name };
     ui.set_chain_note(match status {
@@ -142,12 +154,14 @@ pub(crate) fn show(ui: &AppWindow, value: &Value) {
     ui.set_proton_port(value["proton-ui"]["port-index"].as_i64().unwrap_or_default().clamp(0, 64) as i32);
     ui.set_proton_server_name(text(&value["proton-ui"]["sni"]));
     ui.set_proton_route(position(PROTON_FETCH, &value["proton-fetch"]["mode"], 0));
-    ui.set_android_argo_route_labels(labels(["Direct", "Fragment", "WARP", "MHR"]));
-    ui.set_route_labels(labels(["Direct", "Fragment", "WARP", "MHR"]));
+    ui.set_android_argo_route_labels(labels(ROUTES.map(|r| r.1)));
+    ui.set_route_labels(labels(ROUTES.map(|r| r.1)));
+    ui.set_android_proton_route_labels(labels(std::iter::once("Auto").chain(ROUTES.map(|r| r.1))));
     ui.set_region_labels(labels(["Iran", "Elsewhere"]));
     ui.set_tricks_presets(labels(["Strong", "Max", "Light 2-4"]));
     ui.set_psiphon_region_labels(labels(REGIONS.iter().map(|&(_, name)| name)));
-    ui.set_psiphon_protocol_labels(labels(std::iter::once("Auto").chain(PROTOCOLS)));
+    let protocols: Vec<_> = std::iter::once("Auto").chain(PROTOCOLS).map(called).collect();
+    ui.set_psiphon_protocol_labels(labels(protocols.iter().map(String::as_str)));
     let warp = &value["unblocker"]["warp"];
     let scan = &warp["scanner"];
     let masque = &warp["masque"];
@@ -181,7 +195,7 @@ pub(crate) fn show(ui: &AppWindow, value: &Value) {
     ui.set_argo_ip(text(if argo["ip"].is_null() { &argo["falcon-ip"] } else { &argo["ip"] }));
     ui.set_argo_spoof(flag(&argo["spoof"]));
     ui.set_argo_picked(text(&argo["server"]));
-    ui.set_argo_route(position(FETCH, &argo["route"], 0));
+    ui.set_argo_route(route_index(argo["route"].as_str().unwrap_or_default()));
     ui.set_argo_region(position(ARGO_REGIONS, &value["region"], 0));
 
     let dnstt = &value["dnstt"];
@@ -204,6 +218,7 @@ pub(crate) fn show(ui: &AppWindow, value: &Value) {
     ui.set_mhr_worker(text(&mhr["worker-url"]));
     ui.set_mhr_front(text(&mhr["front-address"]));
     ui.set_mhr_names(joined(&mhr["server-names"], "\n"));
+    crate::utls::show_page(ui, value["tls-fingerprint"].as_str().unwrap_or_default());
     let tricks = &value["tls-tricks"];
     ui.set_trick_hello(flag(&tricks["enable-fragment"]));
     ui.set_trick_segments(flag(&tricks["enable-segment-fragment"]));
@@ -224,7 +239,7 @@ pub(crate) fn show(ui: &AppWindow, value: &Value) {
     let p = was.as_ref().unwrap_or(p);
     ui.set_psiphon_region(REGIONS.iter().position(|r| Some(r.0) == p["region"].as_str()).unwrap_or_default() as i32);
     ui.set_psiphon_protocol(PROTOCOLS.iter().position(|&x| Some(x) == p["protocol"].as_str()).map_or(0, |i| i as i32 + 1));
-    ui.set_psiphon_route(position(FETCH, &p["route"], 0));
+    ui.set_psiphon_route(route_index(p["route"].as_str().unwrap_or_default()));
     ui.set_psiphon_pinned(text(&p["server"]));
     ui.set_psiphon_edges(text(&p["edges"]));
     ui.set_psiphon_names(text(&p["server-names"]));
@@ -233,9 +248,9 @@ pub(crate) fn show(ui: &AppWindow, value: &Value) {
 pub(crate) fn snapshot(ui: &AppWindow) -> Value {
     let masque = ui.get_warp_tunnel() == 1;
     let warp_mode = if masque { "warp_masque" } else { "warp" };
-    let route = selected(FETCH, ui.get_argo_route());
+    let route = route_key(ui.get_argo_route());
     let route_mode = if route == "warp" { warp_mode } else { route };
-    let psiphon_route = selected(FETCH, ui.get_psiphon_route());
+    let psiphon_route = route_key(ui.get_psiphon_route());
     let psiphon_mode = if psiphon_route == "warp" { warp_mode } else { psiphon_route };
     let psiphon_protocol = (ui.get_psiphon_protocol() > 0).then(||
         PROTOCOLS.get((ui.get_psiphon_protocol() - 1) as usize).copied()
@@ -291,6 +306,7 @@ pub(crate) fn snapshot(ui: &AppWindow) -> Value {
         "enable-fake-dns": ui.get_fake_dns(),
         "chain-status": status,
         "extra-security": {"mode": mode.filter(|_| status == "extra_security")},
+        "tls-fingerprint": ui.get_utls_value().as_str(),
         "connection-test-url": if (0..TEST_URLS.len() as i32 - 1).contains(&ui.get_url_test_index()) {
             TEST_URLS[ui.get_url_test_index() as usize].to_owned()
         } else { ui.get_url_test().trim().to_owned() },
@@ -309,7 +325,7 @@ pub(crate) fn snapshot(ui: &AppWindow) -> Value {
         },
         "proton-fetch": { "mode": selected(PROTON_FETCH, ui.get_proton_route()) },
         "warp-mode": warp_mode,
-        "unblocker": { "warp": warp, "psiphon": psiphon, "mode":mode.filter(|_| status == "unblocker") },
+        "unblocker": { "warp": warp, "psiphon": psiphon, "tor": crate::tor::read(ui), "mode":mode.filter(|_| status == "unblocker") },
         "region": selected(ARGO_REGIONS, ui.get_argo_region()),
         "argo": {
             "network": selected(NETWORKS, ui.get_argo_network()),

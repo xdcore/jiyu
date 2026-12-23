@@ -15,6 +15,7 @@ const RECEIVE: u32 = 1024;
 const SEND: u32 = 256;
 const LEAST_RTO: u32 = 200;
 const MOST_RTO: u32 = 8000;
+const STEADY: u32 = 60_000;
 /// Longer than a packet is late
 const AGAIN: Duration = Duration::from_secs(4);
 
@@ -69,6 +70,11 @@ impl Kcp {
             conversation, most: mtu - HEADER, start: Instant::now(), queue: VecDeque::new(), window: VecDeque::new(), next: 0, theirs: 32,
             srtt: 0, variation: 0, rto: 1000, came: BTreeMap::new(), expected: 0, acks: Vec::new(), tell: false, again: 0, latest: 0, #[cfg(test)] counts: [0; 3], moved: Instant::now(), had: (0, Instant::now()), forgotten: false,
         }
+    }
+
+    /// One over a way that loses nothing as long as it is there: what is on it goes again when `hurry` says so, not by the time.
+    pub fn steady(conversation: u32, mtu: usize) -> Kcp {
+        Kcp { rto: STEADY, ..Kcp::new(conversation, mtu) }
     }
 
     fn now(&self) -> u32 {
@@ -150,6 +156,9 @@ impl Kcp {
     }
 
     fn round_trip(&mut self, rtt: u32) {
+        if self.rto == STEADY {
+            return;
+        }
         if self.srtt == 0 {
             (self.srtt, self.variation) = (rtt.max(1), rtt / 2);
         } else {
@@ -173,6 +182,13 @@ impl Kcp {
     pub fn wait(&self) -> Option<u32> {
         let now = self.now();
         self.window.iter().map(|s| if after(s.due, now) { s.due.wrapping_sub(now) } else { 0 }).min()
+    }
+
+    /// All that is not acknowledged goes again now: what carried it is gone.
+    pub fn hurry(&mut self) {
+        let now = self.now();
+        self.window.iter_mut().for_each(|s| s.due = now);
+        self.tell = true;
     }
 
     fn opens(&self) -> bool {

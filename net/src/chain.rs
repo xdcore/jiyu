@@ -6,15 +6,17 @@ pub const CHAIN_STATUSES: [(&str, &str); 3] = [
 /// The modes a hop offers, as Hiddify's ChainMode.extraSecurityModes and unblockerModes:
 /// the TLS tricks' fragment only gets past filtering, it hides nothing.
 pub fn chain_modes(status: &str) -> &'static [(&'static str, &'static str)] {
-    const EXTRA: [(&str, &str); 5] = [
+    const EXTRA: [(&str, &str); 6] = [
         ("warp", "WARP"),
         ("psiphon", "Psiphon"),
+        ("tor", "Tor"),
         ("proton", "Proton"),
         ("argo", "Argo"),
         ("profile", "Config"),
     ];
-    const UNBLOCKER: [(&str, &str); 6] = [
+    const UNBLOCKER: [(&str, &str); 7] = [
         ("psiphon", "Psiphon"),
+        ("tor", "Tor"),
         ("warp", "WARP"),
         ("proton", "Proton"),
         ("argo", "Argo"),
@@ -31,7 +33,7 @@ use crate::{
     argo, dns, fragment::Tricks, masque::Ech, mhr::Dial, openvpn, packet,
     proxy::{self, Fixed}, psiphon,
     relay::{self, Target},
-    stack::Stack, tun::UdpFlow, v2ray::{Outbound, Transport}, warp_link::{self, Packets},
+    stack::Stack, tor, tun::UdpFlow, v2ray::{Outbound, Transport}, warp_link::{self, Packets},
 };
 use serde_json::Value;
 use std::{
@@ -64,13 +66,19 @@ enum Kind {
     OpenVpn,
     Ip,
     Psiphon,
+    Tor,
     Proxy,
+}
+/// The hops that carry TCP alone, by their keys and configs' types.
+fn tcp_only(hop: &str) -> Option<&'static str> {
+    [("psiphon", "Psiphon"), ("tor", "Tor")].into_iter().find(|(key, _)| *key == hop).map(|(_, name)| name)
 }
 fn kind(entry: &Value) -> Kind {
     match entry["type"].as_str().unwrap_or("") {
         "openvpn-client" | "openvpn-server" => Kind::OpenVpn,
         "wireguard" | "warp" | "masque" => Kind::Ip,
         "psiphon" => Kind::Psiphon,
+        "tor" => Kind::Tor,
         _ => Kind::Proxy,
     }
 }
@@ -85,14 +93,19 @@ pub fn supported(config: &str, s: &Value) -> Result<(), String> {
             Kind::OpenVpn => openvpn::check(entry)?,
             Kind::Ip => warp_link::check(entry)?,
             Kind::Psiphon => {}
+            Kind::Tor => tor::check(entry)?,
             Kind::Proxy => drop(proxy::outbound(entry, s)?),
         }
-        if hops.get(i + 1).is_some_and(|next| matches!(kind(next), Kind::Psiphon)) && proxy::needs_udp(entry) {
-            return Err("Psiphon carries TCP only, and this needs UDP".into());
+        if let Some(name) = hops.get(i + 1).and_then(|next| tcp_only(next["type"].as_str()?)) && proxy::needs_udp(entry) {
+            return Err(format!("{name} cannot carry this: it needs UDP"));
         }
+    }
+    if hops.iter().filter(|hop| hop["type"] == "tor").count() > 1 {
+        return Err(TOR_TWICE.into());
     }
     Ok(())
 }
+const TOR_TWICE: &str = "Tor does not go through Tor";
 impl Plan {
     /// An IP carrier for modes that forward connections through the userspace stack.
     pub fn single(s: &Value, content: &str) -> Self {
@@ -101,6 +114,12 @@ impl Plan {
     }
 
     pub fn is_single(&self) -> bool { self.last.is_empty() }
+
+    /// How long it may take to open: WARP scans and Argo signs in, and Tor gets its directory the first time.
+    pub fn within(&self) -> Duration {
+        let tor = self.first == "tor" || self.last == "tor" || crate::config::hops(&self.config).is_ok_and(|hops| hops.iter().any(|hop| hop["type"] == "tor"));
+        if tor { tor::FIRST + Duration::from_secs(5) } else { Duration::from_secs(60) }
+    }
 
     pub fn new(s: &Value, content: &str) -> Result<Self, String> {
         let main = s["builtin-profile"]
@@ -134,21 +153,21 @@ impl Plan {
         if main == "profile" || hop == "profile" {
             supported(config, s)?;
         }
-        if first == "psiphon" && last == "profile" && crate::config::hops(config)?.last().is_some_and(proxy::needs_udp) {
+        if [first, last].contains(&"tor") && [first, last].contains(&"profile") && crate::config::hops(config)?.iter().any(|hop| hop["type"] == "tor") {
+            return Err(TOR_TWICE.into());
+        }
+        let tcp_only = tcp_only(first);
+        if tcp_only.is_some() && last == "profile" && crate::config::hops(config)?.last().is_some_and(proxy::needs_udp) {
             return Err("This config requires UDP. Select another first hop.".into());
         }
         if first == "mhr" {
             return Err("MHR relays web requests only. Use it with an Unblocker.".into());
         }
-        if first == "psiphon" && last == "warp" {
-            return Err(
-                "Psiphon requires WARP over MASQUE (HTTP/2). WireGuard needs UDP.".into(),
-            );
+        if let Some(name) = tcp_only && last == "warp" {
+            return Err(format!("{name} requires WARP over MASQUE (HTTP/2). WireGuard needs UDP."));
         }
-        if first == "psiphon" && last == "proton"
-            && s["proton"]["protocol"] == "wireguard-udp"
-        {
-            return Err("Select Proton TCP or Stealth over Psiphon.".into());
+        if let Some(name) = tcp_only && last == "proton" && s["proton"]["protocol"] == "wireguard-udp" {
+            return Err(format!("Select Proton TCP or Stealth over {name}."));
         }
         let mut settings = s.clone();
         if hop.starts_with("warp") && s[key]["warp"].is_object() {
@@ -287,6 +306,25 @@ impl Hop {
             _ => None,
         }
     }
+    /// Once this device goes to `to` from another address than now, so a connection of before is of a network that is gone; never,
+    /// where this is no way of its own.
+    pub(crate) async fn moved(&self, to: IpAddr) {
+        let Some(udp) = self.here() else { return std::future::pending().await };
+        let to = SocketAddr::new(to, 443);
+        let from = || async {
+            let socket = udp(to).ok()?;
+            socket.connect(to).await.ok()?;
+            Some(socket.local_addr().ok()?.ip())
+        };
+        let mut first = from().await;
+        loop {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            // with no network there is no address: the next one tells
+            if let Some(now) = from().await && *first.get_or_insert(now) != now {
+                return;
+            }
+        }
+    }
     /// The proxy it is, when it is one.
     pub(crate) fn parts(&self) -> Option<(&relay::Client, &Outbound)> {
         match self.0.as_ref() {
@@ -300,6 +338,13 @@ impl Hop {
             Leg::Fixed(client, _) => client.tcp_only(),
             Leg::Fragment(parent, _) => parent.tcp_only(),
             _ => false,
+        }
+    }
+    /// Whether a UDP flow to `port` goes through it.
+    pub fn takes_udp(&self, port: u16) -> bool {
+        match &*self.0 {
+            Leg::Fragment(parent, _) => parent.takes_udp(port),
+            _ => self.parts().is_none_or(|(client, _)| client.takes(port)),
         }
     }
     pub async fn tcp<S: AsyncRead + AsyncWrite + Unpin>(
@@ -453,7 +498,7 @@ impl Hop {
         }
         // a server with no UDP, as SOCKS ones often: its DNS goes over TCP then
         let udp = match self.parts() {
-            Some((c, o)) if !c.tcp_only() => c.open(o, &Target::Ip(to), true).await.ok(),
+            Some((c, o)) if self.takes_udp(to.port()) => c.open(o, &Target::Ip(to), true).await.ok(),
             _ => None,
         };
         let mut buf = vec![0; 65535];
@@ -477,6 +522,54 @@ impl Hop {
             socket.recv(&mut buf).await.ok()?
         };
         (n >= 12 && buf.get(..2) == query.get(..2)).then(|| buf[..n].to_vec())
+    }
+}
+/// How long a name's address may take through a hop
+const LOOKUP: Duration = Duration::from_secs(20);
+impl Hop {
+    /// A name and a port as it takes them: a proxy looks the name up itself; for the others, the user's remote DNS through them.
+    pub async fn target(&self, settings: &Value, host: &str, port: u16) -> Result<Target, String> {
+        Ok(match (host.parse::<IpAddr>(), self.parts()) {
+            (Ok(ip), _) => Target::Ip(SocketAddr::new(ip, port)),
+            (_, Some(_)) => Target::Name(host.into(), port),
+            _ => Target::Ip(SocketAddr::new(self.resolve(settings, host).await?, port)),
+        })
+    }
+
+    async fn resolve(&self, settings: &Value, name: &str) -> Result<IpAddr, String> {
+        let [_, remote] = dns::Client::both(settings, &dns::Ways::plain())?;
+        let question = crate::ech::query(name, 1, 0);
+        let asked = async {
+            if matches!(remote.server().kind, dns::Kind::Udp | dns::Kind::Local) {
+                self.dns(remote.at().await?, &question).await.ok_or_else(|| "no answer".to_string())
+            } else {
+                remote.through(Arc::new(self.clone())).ask(&question).await
+            }
+        };
+        let answer = tokio::time::timeout(LOOKUP, asked).await.unwrap_or_else(|_| Err("no answer".into())).map_err(|e| format!("Remote DNS through it: {e}"))?;
+        crate::dns_message::addresses(&answer).first().map(|a| a.0).ok_or_else(|| format!("Remote DNS has no address for {name}"))
+    }
+
+    /// What `request` gets on a connection through it; the way's own reason, where the request only sees its connection closed.
+    pub async fn ask<T, F>(&self, target: &Target, request: impl FnOnce(tokio::io::DuplexStream) -> F) -> Result<T, String>
+    where
+        F: Future<Output = Result<T, String>>,
+    {
+        let (ours, theirs) = tokio::io::duplex(64 << 10);
+        let carried = async {
+            match (self.parts(), target) {
+                (Some((client, way)), target) => relay::relay(client, way, target, theirs).await,
+                (None, Target::Ip(to)) => self.tcp(theirs, *to).await,
+                (None, Target::Name(..)) => Err(other("no name goes through it")),
+            }
+        };
+        let answered = request(ours);
+        tokio::pin!(carried, answered);
+        tokio::select! {
+            biased;
+            Err(e) = &mut carried => Err(e.to_string()),
+            answer = &mut answered => answer,
+        }
     }
 }
 impl dns::Tunnel for Hop {
@@ -568,6 +661,7 @@ impl Chain {
                                 let place = psiphon::Place { hop: first.clone(), servers: servers.clone(), data: folder.clone(), nested: inner, log: log.clone() };
                                 psiphon(&s, entry["egress_region"].as_str(), place).await?
                             }
+                            Kind::Tor => onion(entry, &s, first.clone(), &servers, data, &log).await?,
                             Kind::Proxy => {
                                 let fixed = proxy::outbound(entry, &s)?;
                                 let mut way = outbound(&fixed, &first, &servers, &s).await?;
@@ -639,6 +733,7 @@ impl Chain {
                     let inner = nested && plan.first != "fragment";
                     psiphon(&s, None, psiphon::Place { hop: first.clone(), servers: servers.clone(), data: folder.clone(), nested: inner, log: log.clone() }).await?
                 }
+                "tor" => onion(&s["unblocker"]["tor"], &s, first.clone(), &servers, data, &log).await?,
                 "mhr" if nested => continue,
                 _ => return Err(format!("Unsupported chain profile: {key}")),
             };
@@ -692,6 +787,16 @@ async fn outbound(
     way.chain = Some(first.clone());
     way.udp_noise = crate::noise::from_settings(s)?.map(Arc::new);
     Ok(way)
+}
+/// Tor's leg, which dials by itself too. `own`: a config of the type, or the settings of the built-in one.
+async fn onion(own: &Value, s: &Value, hop: Hop, servers: &[Arc<dns::Client>; 2], data: &Path, log: &Log) -> Result<Leg, String> {
+    if data.as_os_str().is_empty() {
+        return Err("Tor needs a folder for its directory".into());
+    }
+    let nowhere = Outbound::new(vec![], None, Transport::Tcp, hop.dial());
+    let place = tor::Place { hop, servers: servers.clone(), data: data.join(tor::FOLDER), log: log.clone() };
+    let tunnel = tor::Tunnel::open(own, s, place).await.map_err(|e| format!("Tor: {e}"))?;
+    Ok(Leg::Fixed(relay::Client::Other(Arc::new(tunnel)), nowhere))
 }
 /// Psiphon's leg: it dials by itself.
 async fn psiphon(s: &Value, region: Option<&str>, place: psiphon::Place) -> Result<Leg, String> {
@@ -802,8 +907,7 @@ mod tests {
                                     None,
                                     5,
                                     None,
-                                )
-                                .unwrap();
+                                );
                             let mut out = vec![0; 65536];
                             let (mut read, mut write) = socket.into_split();
                             let (raw, mut input) = mpsc::channel(16);

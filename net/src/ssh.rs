@@ -715,7 +715,14 @@ pub(crate) struct Keep {
     turns: Option<Arc<Turns>>,
     /// whether the server goes on with the answer to one that has no more to say
     half_closes: bool,
+    /// what answers the server's own requests of the name RELAYED
+    relay: Option<Relay>,
 }
+
+/// What a request of the server's has, to the answer to it; None: it gets none.
+pub(crate) type Relay = Arc<dyn Fn(Vec<u8>) -> Pin<Box<dyn Future<Output = Option<Vec<u8>>> + Send>> + Send + Sync>;
+/// A server of Psiphon's asks a broker of Conduit's through the client
+const RELAYED: &str = "psiphon-inproxy-relay";
 
 /// How a connection's channels do, for what carries it.
 #[derive(Default)]
@@ -728,15 +735,15 @@ pub(crate) struct Turns {
 
 impl Default for Keep {
     fn default() -> Keep {
-        Keep { idle: Some(IDLE), quiet: Duration::from_secs(15), answer: Duration::from_secs(8), room: ROOM, turns: None, half_closes: true }
+        Keep { idle: Some(IDLE), quiet: Duration::from_secs(15), answer: Duration::from_secs(8), room: ROOM, turns: None, half_closes: true, relay: None }
     }
 }
 
 impl Keep {
     /// Psiphon's: its servers let a new channel have 128 KB, whatever is asked, and more only once it is there; and they
     /// close one whose client has no more to say, its answer still on the way.
-    pub fn psiphon(answer: Duration, turns: Option<Arc<Turns>>) -> Keep {
-        Keep { idle: None, quiet: Duration::from_secs(crate::sealed::between(50, 80).into()), answer, room: 128 << 10, turns, half_closes: false }
+    pub fn psiphon(answer: Duration, turns: Option<Arc<Turns>>, relay: Option<Relay>) -> Keep {
+        Keep { idle: None, quiet: Duration::from_secs(crate::sealed::between(50, 80).into()), answer, room: 128 << 10, turns, half_closes: false, relay }
     }
 }
 
@@ -753,6 +760,8 @@ struct State {
     /// messages that wait for a key exchange's end, and those that wait for the next
     held: Vec<Vec<u8>>,
     later: Vec<Vec<u8>>,
+    /// what the server asks to be relayed
+    relayed: Vec<Vec<u8>>,
     busy: bool,
     channels: HashMap<u32, Channel>,
     next: u32,
@@ -863,8 +872,11 @@ impl State {
         match message[0] {
             DISCONNECT => return Err(parted(message)),
             GLOBAL => {
-                m.string()?;
-                if m.u8()? != 0 {
+                let relayed = m.string()? == RELAYED.as_bytes();
+                let answered = m.u8()? != 0;
+                if relayed && self.keep.relay.is_some() {
+                    self.relayed.push(m.0.to_vec());
+                } else if answered {
                     self.put(&[&[GLOBAL_FAILED]])?;
                 }
                 return Ok(());
@@ -1006,6 +1018,14 @@ impl Driver {
                     let message = self.read.data.at(at);
                     if !(KEXINIT..AUTH).contains(&message[0]) {
                         s.message(message)?;
+                        for asked in std::mem::take(&mut s.relayed) {
+                            let (relay, mux) = (s.keep.relay.clone().expect("asked for it"), self.mux.clone());
+                            tokio::spawn(async move {
+                                if let Some(answer) = relay(asked).await {
+                                    let _ = mux.0.lock().unwrap().put(&[&[GLOBAL_DONE], &answer]);
+                                }
+                            });
+                        }
                         continue;
                     }
                     let message = message.to_vec();
@@ -1043,7 +1063,7 @@ impl Mux {
     fn start(link: Link, keep: Keep, answers: VecDeque<(Instant, Answered)>) -> Arc<Mux> {
         let (now, idle, answer) = (Instant::now(), keep.idle, keep.answer);
         let size = if keep.turns.is_some() { keep.room * 2 } else { keep.room };
-        let state = State { out: link.out, keep, answers, trip: link.trip, size, held: vec![], later: vec![], busy: false, channels: HashMap::new(), next: 0, driver: None, writers: vec![], over: None, heard: now, asked: None, used: now };
+        let state = State { out: link.out, keep, answers, trip: link.trip, size, held: vec![], later: vec![], relayed: vec![], busy: false, channels: HashMap::new(), next: 0, driver: None, writers: vec![], over: None, heard: now, asked: None, used: now };
         let mux = Arc::new(Mux(Mutex::new(state), tokio::sync::Notify::new()));
         let mut driver = Driver { mux: mux.clone(), io: link.io, read: link.read, kex: link.kex, sending: Buffer::default(), flushed: true, tick: tokio::time::interval(Duration::from_secs(4)) };
         tokio::spawn(async move {

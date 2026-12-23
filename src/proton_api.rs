@@ -10,7 +10,7 @@ use crate::store::Settings;
 #[cfg(target_os = "android")]
 use crate::proton_api::messages::*;
 #[cfg(not(target_os = "android"))]
-use jiyu_net::fragment::Tricks;
+use jiyu_net::fetch::Route;
 use jiyu_net::tls::Hello;
 use base64::Engine as _;
 use serde::Serialize;
@@ -32,22 +32,17 @@ const CODE_KEY_IN_USE: i32 = 2500;
 const UDP_PORTS: [i32; 5] = [88, 1224, 51820, 500, 4500];
 /// a filtered API answers nothing: each request gives up soon
 const REQUEST_TIME: Duration = Duration::from_secs(20);
-const MHR_TIME: Duration = Duration::from_secs(60);
 
-/// How this module reaches Proton's API: the TLS's browser, and the TLS tricks' fragments on a direct
-/// TCP, or WARP: a tunnel of the app's own (jiyu_net::warp_link) for the core's settings, over MASQUE
-/// when the bool says so, or MHR: each call relayed by the user's Apps Script (its options, or why
-/// MHR is not set up).
+/// How this module reaches Proton's API: the TLS's browser, and the fetch route.
 pub struct Way {
     #[cfg(target_os = "android")]
     pub mobile: crate::proton_api::Mobile,
     pub hello: &'static Hello,
+    /// the core's settings, and the route's key
     #[cfg(not(target_os = "android"))]
-    pub tricks: Tricks,
+    pub settings: Value,
     #[cfg(not(target_os = "android"))]
-    pub warp: Option<(Value, bool)>,
-    #[cfg(not(target_os = "android"))]
-    pub mhr: Option<jiyu_net::mhr::Options>,
+    pub mode: String,
 }
 
 /// Select the Proton API transport from the app's settings. Session identity
@@ -55,17 +50,8 @@ pub struct Way {
 #[cfg(not(target_os = "android"))]
 pub fn way(settings: &Settings) -> Result<Way, String> {
     let fingerprint = if settings.tls_fingerprint.is_empty() { "chrome" } else { settings.tls_fingerprint.as_str() };
-    let hello = jiyu_net::tls::hello(fingerprint);
-    let config = || serde_json::from_str::<Value>(&settings.core_json(false)).map_err(|e| e.to_string());
-    let route = settings.fetch_mode(&settings.proton.fetch_route);
-    let (tricks, warp, mhr) = match route.as_str() {
-        "" | "direct" => (Tricks::default(), None, None),
-        "fragment" => (Tricks::from_settings(&config()?, true)?, None, None),
-        "warp" | "warp_masque" => (Tricks::default(), Some((config()?, route == "warp_masque")), None),
-        "mhr" => (Tricks::default(), None, Some(jiyu_net::mhr::Options::from_settings(&config()?)?)),
-        _ => return Err(format!("Proton: unsupported API route {route:?}")),
-    };
-    Ok(Way { hello, tricks, warp, mhr })
+    let mode = settings.fetch_mode(&settings.proton.fetch_route);
+    Ok(Way { hello: jiyu_net::tls::hello(fingerprint), settings: crate::fetch::core(settings, &mode)?, mode })
 }
 
 enum Error {
@@ -103,12 +89,9 @@ fn int(v: &Value, name: &str) -> i64 {
 
 struct Client {
     way: Way,
-    /// WARP's tunnel, opened at the first request that goes over it, for the client's calls
+    /// opened at the first request, for the client's calls
     #[cfg(not(target_os = "android"))]
-    stack: tokio::sync::OnceCell<jiyu_net::stack::Stack>,
-    /// MHR's relay, the same way
-    #[cfg(not(target_os = "android"))]
-    relay: tokio::sync::OnceCell<std::sync::Arc<jiyu_net::mhr::Relay>>,
+    route: tokio::sync::OnceCell<Route>,
     device: String,
     model: String,
     uid: String,
@@ -123,9 +106,7 @@ impl Client {
         let s = session.cloned().unwrap_or_default();
         Client { way,
             #[cfg(not(target_os = "android"))]
-            stack: Default::default(),
-            #[cfg(not(target_os = "android"))]
-            relay: Default::default(),
+            route: Default::default(),
             device: s.android_device, model: s.android_model, uid: s.uid, access: s.access_token, refresh: s.refresh_token, human: String::new() }
     }
 
@@ -170,44 +151,22 @@ impl Client {
             headers.push(("content-type", "application/json; charset=utf-8".into()));
         }
         headers.extend(extra.iter().cloned());
-        let (url, body) = (format!("{API}{path}"), payload.map(<[u8]>::to_vec));
+        let request = jiyu_net::mhr::Request {
+            url: format!("{API}{path}"),
+            method: method.into(),
+            body: payload.map(<[u8]>::to_vec).unwrap_or_default(),
+            content_type: headers.iter().find(|(k, _)| *k == "content-type").map(|(_, v)| v.clone()).unwrap_or_default(),
+            headers: headers.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+        };
         #[cfg(target_os = "android")]
-        {
-            let request = jiyu_net::mhr::Request {
-                url, method: method.into(), body: body.unwrap_or_default(),
-                content_type: headers.iter().find(|(k,_)| *k == "content-type").map(|(_,v)|v.clone()).unwrap_or_default(),
-                headers: headers.into_iter().map(|(k,v)|(k.to_owned(),v)).collect(),
-            };
-            let mobile = &self.way.mobile;
-            let timeout = if matches!(mobile.route, jiyu_net::fetch::Route::Mhr(_)) { MHR_TIME } else { REQUEST_TIME };
-            return mobile.route.https_request(request, self.way.hello, mobile.dns.as_deref(), timeout).await
-                .map(|(code,_,body)|(code,body)).map_err(Error::Other);
-        }
+        let (route, dns, said) = (&self.way.mobile.route, self.way.mobile.dns.as_deref(), |e: String| Error::Other(e));
         #[cfg(not(target_os = "android"))]
-        {
-        if let Some(options) = &self.way.mhr {
-            let relay = self.relay.get_or_init(|| async { jiyu_net::mhr::Relay::new(options.clone(), jiyu_net::mhr::plain_dial()) }).await;
-            let content_type = headers.iter().find(|(n, _)| *n == "content-type").map_or(String::new(), |(_, v)| v.clone());
-            let request = jiyu_net::mhr::Request {
-                method: method.into(),
-                url,
-                headers: headers.iter().map(|(n, v)| (n.to_string(), v.clone())).collect(),
-                body: body.unwrap_or_default(),
-                content_type,
-            };
-            // a script run, and the front's scan before the first
-            let answer = tokio::time::timeout(MHR_TIME, relay.fetch(request)).await.map_err(|_| Error::Other("proton: MHR: no answer in 60 s".into()))?;
-            return answer.map(|a| (if a.status == 0 { 200 } else { a.status }, a.body)).map_err(|e| Error::Other(format!("proton: {e}")));
-        }
-        match &self.way.warp {
-            None => jiyu_net::https::request(method, &url, &headers, body, REQUEST_TIME, self.way.hello, &self.way.tricks).await,
-            Some((settings, masque)) => {
-                let stack = self.stack.get_or_try_init(|| open_warp(settings, *masque)).await.map_err(|e| Error::Other(format!("proton: {e}")))?;
-                jiyu_net::https::request_over(stack, method, &url, &headers, body, REQUEST_TIME, self.way.hello).await
-            }
-        }
-        .map_err(|e| Error::Other(format!("proton: {e}")))
-        }
+        let said = |e: String| Error::Other(format!("proton: {e}"));
+        #[cfg(not(target_os = "android"))]
+        let warp = crate::store::data_dir().join("warp.json");
+        #[cfg(not(target_os = "android"))]
+        let (route, dns) = (self.route.get_or_try_init(|| Route::open(&self.way.settings, &self.way.mode, &warp)).await.map_err(said)?, None);
+        route.https_request(request, self.way.hello, dns, REQUEST_TIME).await.map(|(status, _, body)| (status, body)).map_err(said)
     }
 
     /// One call: its answer's JSON (or a file's bytes: raw), an access token the API refuses refreshed
@@ -468,15 +427,6 @@ impl Client {
 }
 
 /// A body as Newtonsoft writes it: declared order, nulls, <>& as they are.
-/// WARP for this app's own calls: its device kept in the app's folder; a scan for a peer included, within a minute.
-#[cfg(not(target_os = "android"))]
-async fn open_warp(settings: &Value, masque: bool) -> Result<jiyu_net::stack::Stack, String> {
-    let mut store = jiyu_net::warp_link::Store::open(crate::store::data_dir().join("warp.json"));
-    tokio::time::timeout(Duration::from_secs(60), jiyu_net::warp_link::open(settings, masque, &mut store))
-        .await
-        .map_err(|_| "WARP: no tunnel in 60 s".to_string())?
-}
-
 fn json(body: &impl Serialize) -> String {
     serde_json::to_string(body).unwrap_or_default()
 }
@@ -600,17 +550,25 @@ mod tests {
 
     #[cfg(not(target_os = "android"))]
     #[test]
-    fn desktop_api_routes_resolve_in_rust_or_report_configuration_errors() {
+    fn a_route_is_warps_tunnel_too() {
         let mut settings = Settings::default();
-        for route in ["", "direct", "fragment", "warp", "warp_masque"] {
+        for (route, mode) in [("", ""), ("fragment", "fragment"), ("tor", "tor"), ("mhr", "mhr"), ("warp", settings.warp.tunnel.clone().as_str())] {
             settings.proton.fetch_route = route.into();
-            assert!(way(&settings).is_ok(), "{route}");
+            assert_eq!(way(&settings).unwrap_or_else(|e| panic!("{route}: {e}")).mode, mode);
         }
-        settings.proton.fetch_route = "invalid".into();
-        assert!(way(&settings).err().unwrap().contains("unsupported API route"));
-        settings.proton.fetch_route = "mhr".into();
+    }
+
+    /// What is not set up is said by the first request.
+    #[cfg(not(target_os = "android"))]
+    #[tokio::test]
+    async fn a_route_that_is_not_there_says_so() {
+        let mut settings = Settings::default();
         settings.mhr.deployment_ids.clear();
-        assert!(way(&settings).err().unwrap().contains("deployment ID"));
+        for (route, why) in [("invalid", "fetch route invalid"), ("mhr", "deployment ID")] {
+            settings.proton.fetch_route = route.into();
+            let said = Client::new(None, way(&settings).unwrap()).send("GET", "tests/ping", None, &[]).await.err().unwrap().shown().1;
+            assert!(said.contains(why), "{said}");
+        }
     }
 
     #[test]
@@ -656,7 +614,7 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn proton_signs_the_modulus_srp_reads() {
-        let mut client = Client::new(None, Way { hello: jiyu_net::tls::hello("chrome"), tricks: Tricks::default(), warp: None, mhr: None });
+        let mut client = Client::new(None, Way { hello: jiyu_net::tls::hello("chrome"), settings: Value::Null, mode: String::new() });
         let unauth = client.call("POST", "auth/v4/sessions", None, &[]).await.unwrap_or_else(|e| panic!("{:?}", e.shown()));
         client.take_tokens(&unauth);
         let info = client.call("POST", "auth/v4/info", Some(r#"{"Username":"jiyu-srp-check","Intent":"Proton"}"#.into()), &[]).await;

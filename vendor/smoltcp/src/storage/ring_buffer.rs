@@ -45,6 +45,11 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
         }
     }
 
+    /// Jiyu: what it was made on.
+    pub(crate) fn into_storage(self) -> ManagedSlice<'a, T> {
+        self.storage
+    }
+
     /// Clear the ring buffer.
     pub fn clear(&mut self) {
         self.read_at = 0;

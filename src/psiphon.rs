@@ -9,18 +9,19 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-pub use jiyu_net::psiphon::{LIST_URL, PROTOCOLS, REGIONS, Server, country, read_servers};
+pub use jiyu_net::psiphon::{LIST_URL, PROTOCOLS, REGIONS, Server, called, country, read_servers};
 
 pub fn list_file() -> PathBuf {
     store::data_dir().join("psiphon_server_list")
 }
 
 /// settings with the list the app got, for the core that connects or tests: it goes with every
-/// Psiphon it runs.
+/// Psiphon it runs, and the bridges with every Tor.
 pub fn with_list(mut settings: Settings) -> Settings {
     if let Ok(bytes) = std::fs::read(list_file()) {
         settings.psiphon_list = base64::engine::general_purpose::STANDARD.encode(bytes);
     }
+    settings.tor_bridges = jiyu_net::tor::fetched(&store::data_dir()).0;
     settings
 }
 

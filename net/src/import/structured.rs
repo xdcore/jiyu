@@ -183,6 +183,13 @@ fn xray(item: &Value, remarks: Option<&str>) -> Result<Option<Value>, String> {
     };
     let detour = item["proxySettings"]["tag"].as_str().or(item["streamSettings"]["sockopt"]["dialerProxy"].as_str());
     if let Some(detour) = detour { out["detour"] = json!(detour); }
+    let mux = &item["mux"];
+    if mux["enabled"] == true && matches!(kind, "vmess" | "vless" | "trojan" | "shadowsocks") {
+        out["multiplex"] = json!({"enabled": true, "protocol": "mux.cool"});
+        for (dst, src) in [("concurrency", "concurrency"), ("xudp_concurrency", "xudpConcurrency"), ("xudp_proxy_udp443", "xudpProxyUDP443")] {
+            if !mux[src].is_null() { out["multiplex"][dst] = mux[src].clone(); }
+        }
+    }
     Ok(Some(out))
 }
 
@@ -249,6 +256,17 @@ fn clash(p: &Value) -> Result<Value, String> {
     };
     out["tag"] = json!(tag);
     link::set(&mut out, "detour", &text(&p["dialer-proxy"]));
+    let mux = &p["smux"];
+    if mux["enabled"] == true && matches!(mapped, "vless" | "trojan" | "vmess" | "shadowsocks") {
+        out["multiplex"] = json!({"enabled": true});
+        for (dst, src) in [("protocol", "protocol"), ("max_connections", "max-connections"), ("min_streams", "min-streams"), ("max_streams", "max-streams"), ("padding", "padding")] {
+            if !mux[src].is_null() { out["multiplex"][dst] = mux[src].clone(); }
+        }
+        let brutal = &mux["brutal-opts"];
+        if brutal["enabled"] == true {
+            out["multiplex"]["brutal"] = json!({"enabled": true, "up_mbps": number(&brutal["up"]), "down_mbps": number(&brutal["down"])});
+        }
+    }
     Ok(out)
 }
 

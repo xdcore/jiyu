@@ -31,6 +31,9 @@ struct Library {
     /// the user's names of subscriptions, by their link
     #[serde(default)]
     names: HashMap<String, String>,
+    /// and the fetch routes they are downloaded by, but for Direct
+    #[serde(default)]
+    routes: HashMap<String, String>,
     selected: usize,
     #[serde(default)]
     show_builtins: bool,
@@ -164,6 +167,7 @@ impl Library {
         } else {
             self.entries.retain(|(s, _)| *s != source);
             self.names.remove(&source);
+            self.routes.remove(&source);
         }
         ui.set_message("".into());
         self.show(ui);
@@ -175,9 +179,14 @@ impl Library {
         self.groups.get(ui.get_profile_index() as usize)?.get(i as usize).copied()
     }
 
+    fn take_route(&mut self, source: &str, route: &str) {
+        if route.is_empty() { self.routes.remove(source) } else { self.routes.insert(source.into(), route.into()) };
+    }
+
     /// Gives the subscription at `old` its name, and what `new` had when it is another link.
     fn rename(&mut self, ui: &AppWindow, old: &str, new: &str, name: &str) {
         self.names.remove(old);
+        self.routes.remove(old);
         if !name.trim().is_empty() {
             self.names.insert(new.into(), name.trim().into());
         }
@@ -188,10 +197,11 @@ impl Library {
         self.save(ui);
     }
 
-    fn update(&mut self, ui: &AppWindow, source: String, list: Vec<Value>) {
+    fn update(&mut self, ui: &AppWindow, source: String, route: &str, list: Vec<Value>) {
         let old = self.entries.get(self.selected).filter(|(s, _)| *s == source).map(|(_, v)| v["tag"].clone());
         if !source.is_empty() {
             self.entries.retain(|(s, _)| *s != source);
+            self.take_route(&source, route);
         }
         self.selected = self.entries.len() + list.iter().position(|v| Some(&v["tag"]) == old.as_ref()).unwrap_or(0);
         self.entries.extend(list.into_iter().map(|item| (source.clone(), item)));
@@ -249,6 +259,7 @@ fn android_main(app: AndroidApp) {
     ui.set_android_mhr_ca_install_ready(true);
     let saved = settings::load(&data);
     settings::show(&ui, &saved);
+    crate::tor::show(&ui, &saved["unblocker"]["tor"], &data);
     let rules = crate::routing_editor::bind(&ui, &data, &saved);
     let (lists, _server_events) = servers::bind(&ui, &data);
     let (proton, _proton_events) = proton::bind(&ui, &app, &data);
@@ -259,20 +270,24 @@ fn android_main(app: AndroidApp) {
     let library = Rc::new(RefCell::new(store));
     let (tx, rx) = mpsc::channel();
     // `edits`: the link of the subscription it takes the place of, and its name
-    let import = move |ui: &AppWindow, input: String, edits: Option<(String, String)>| {
+    let folder = data.clone();
+    let import = move |ui: &AppWindow, input: String, route: String, edits: Option<(String, String)>| {
         if ui.get_profile_busy() || ui.get_state() != "off" { return }
         if input.trim().is_empty() {
             import_message(ui, "Paste a subscription link, share links or a config.");
             return;
         }
+        let mut settings = settings::snapshot(ui);
+        let mode = settings::fetch_mode(&settings, &route);
+        if let Err(e) = tunnels::for_route(&mut settings, &mode, &folder) { return import_message(ui, &e) }
         ui.set_profile_busy(true);
-        import_message(ui, "Loading profiles…");
-        let tx = tx.clone();
+        import_message(ui, if route.is_empty() { "Loading profiles…" } else { "Loading profiles… (a tunnel's route takes a while to come up)" });
+        let (tx, folder) = (tx.clone(), folder.clone());
         std::thread::spawn(move || {
             let result = tokio::runtime::Builder::new_current_thread().enable_all().build()
                 .map_err(|_| "Cannot start download.".to_owned())
-                .and_then(|rt| rt.block_on(profiles::import(input)));
-            let _ = tx.send((edits, result));
+                .and_then(|rt| rt.block_on(profiles::import(input, &mode, settings, &folder)));
+            let _ = tx.send((edits, route, result));
         });
     };
     ui.on_select_profile({
@@ -338,6 +353,7 @@ fn android_main(app: AndroidApp) {
             ui.set_editing(store.selected as i32);
             ui.set_dialog_name(store.names.get(source).cloned().unwrap_or_default().into());
             ui.set_dialog_content(source.into());
+            ui.set_dialog_route(settings::route_index(store.routes.get(source).map_or("", |r| r)));
             ui.set_add_error("".into());
         }
     });
@@ -346,7 +362,7 @@ fn android_main(app: AndroidApp) {
         move || if let Some(ui) = weak.upgrade() {
             let store = library.borrow();
             if let Some((url, _)) = store.entries.get(store.selected).filter(|(url, _)| !url.is_empty()) {
-                import(&ui, url.clone(), None);
+                import(&ui, url.clone(), store.routes.get(url).cloned().unwrap_or_default(), None);
             }
         }
     });
@@ -356,13 +372,17 @@ fn android_main(app: AndroidApp) {
             let store = library.borrow();
             let edited = usize::try_from(ui.get_editing()).ok().and_then(|i| store.entries.get(i)).map(|e| e.0.clone()).filter(|s| !s.is_empty());
             drop(store);
+            let route = settings::route_key(ui.get_dialog_route());
             match edited {
-                // its name alone is another
+                // its name or its route alone is another
                 Some(old) if old == content.trim() => {
-                    library.borrow_mut().rename(&ui, &old, &old, &name);
+                    let mut store = library.borrow_mut();
+                    store.rename(&ui, &old, &old, &name);
+                    store.take_route(&old, route);
+                    store.save(&ui);
                     ui.set_adding(false);
                 }
-                old => import(&ui, content.into(), old.map(|old| (old, name.into()))),
+                old => import(&ui, content.into(), route.into(), old.map(|old| (old, name.into()))),
             }
         }
     });
@@ -399,6 +419,17 @@ fn android_main(app: AndroidApp) {
         move || { let _ = android(&app, "queue-back", ""); }
     });
     ui.on_trick_ok(|value, kind| settings::valid_range(&value, &kind));
+    ui.on_utls_select({
+        let weak = ui.as_weak();
+        move |value| if let Some(ui) = weak.upgrade() {
+            crate::utls::show(&ui, &value);
+            ui.invoke_settings_changed();
+        }
+    });
+    ui.on_utls_open_family({
+        let weak = ui.as_weak();
+        move |i| if let Some(ui) = weak.upgrade() { crate::utls::open_family(&ui, i.max(0) as usize); }
+    });
     ui.on_spoof_domain_ok(|domain| jiyu_net::spoof::is_domain(&domain));
     ui.on_ipv4_ok(|ip| ip.trim().is_empty() || ip.trim().parse::<std::net::Ipv4Addr>().is_ok());
     ui.on_ttl_ok(|ttl| ttl.trim().is_empty() || ttl.trim().parse::<u8>().is_ok_and(|t| (1..=64).contains(&t)));
@@ -438,6 +469,13 @@ fn android_main(app: AndroidApp) {
         move |url| { let _ = android(&app, "open-url", &url); }
     });
     bind_mhr(&ui, &app, &data);
+    crate::tor::bind(&ui, data.to_path_buf(), {
+        let weak = ui.as_weak();
+        move || weak.upgrade().map(|ui| settings::snapshot(&ui)).unwrap_or_default()
+    }, {
+        let weak = ui.as_weak();
+        move || if let Some(ui) = weak.upgrade() { ui.invoke_settings_changed() }
+    });
     resolvers::bind(&ui, &data);
     tunnels::bind(&ui, &data);
     ui.on_dnstt_pick_file({
@@ -476,6 +514,8 @@ fn android_main(app: AndroidApp) {
             let mut request = settings::snapshot(ui);
             request["route-rule"] = rules.snapshot();
             request["argo"]["preferred"] = serde_json::json!(lists.preferred());
+            // the service may have to get Argo's list itself
+            if request["argo"]["route"] == "dnstt" { let _ = tunnels::for_route(&mut request, "dnstt", &data); }
             let field = match request["chain-status"].as_str() {
                 Some("extra_security") => "extra-security",
                 Some("unblocker") => "unblocker",
@@ -547,7 +587,7 @@ fn android_main(app: AndroidApp) {
                 None => pings::over(&ui, run),
             }
         }
-        if let Ok((edits, result)) = rx.try_recv() {
+        if let Ok((edits, route, result)) = rx.try_recv() {
             ui.set_profile_busy(false);
             match result {
                 Ok((url, list)) => {
@@ -557,7 +597,7 @@ fn android_main(app: AndroidApp) {
                     if let Some((old, name)) = edits {
                         store.rename(&ui, &old, &url, &name);
                     }
-                    store.update(&ui, url, list);
+                    store.update(&ui, url, &route, list);
                 }
                 Err(e) => import_message(&ui, &e),
             }

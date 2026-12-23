@@ -35,6 +35,11 @@ pub(crate) fn between(from: u32, to: u32) -> u32 {
     from + u32::from_le_bytes(b) % (to - from).max(1)
 }
 
+/// In any order.
+pub(crate) fn shuffle<T>(all: &mut [T]) {
+    (1..all.len()).rev().for_each(|i| all.swap(i, between(0, i as u32 + 1) as usize));
+}
+
 /// Whether what is under a connection's layer is to be read, and written, with nothing more of the layer's:
 /// Vision, above it, says when the apps' own TLS is enough.
 #[derive(Clone, Debug, Default)]

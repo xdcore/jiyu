@@ -226,6 +226,8 @@ where
 enum Verify {
     Nothing,
     Roots,
+    /// of a site by this name, whatever the hello's
+    Named(String),
     Pinned(Vec<u8>),
     /// the certificate itself is one of these (SHA-256)
     Certificate(Vec<[u8; 32]>),
@@ -406,6 +408,16 @@ where
     Ok(tls)
 }
 
+/// One whose certificate is of `named`, whatever name the hello has.
+pub(crate) async fn connect_named<S>(stream: S, server_name: &str, named: &str, hello: &Hello, alpn: Option<&[u8]>) -> io::Result<TlsStream<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
+{
+    let mut tls = TlsStream::new(ssl(server_name, hello, Verify::Named(named.into()), None, false, None, alpn)?, stream).map_err(other)?;
+    Pin::new(&mut tls).connect().await.map_err(other)?;
+    Ok(tls)
+}
+
 /// A handshake's TLS as `hello`, its certificate for the caller to check (crate::reality).
 pub(crate) fn unverified_ssl(server_name: &str, hello: &Hello) -> io::Result<btls::ssl::Ssl> {
     ssl(server_name, hello, Verify::Nothing, None, false, None, None)
@@ -476,9 +488,13 @@ fn ssl(server_name: &str, h: &Hello, verify: Verify, identity: Option<&Identity>
     if let Some(limit) = h.record_size_limit.filter(|_| !quic) {
         b.set_record_size_limit(limit);
     }
-    let check_name = matches!(verify, Verify::Roots);
+    let named = match &verify {
+        Verify::Roots => Some(server_name.to_string()),
+        Verify::Named(name) => Some(name.clone()),
+        _ => None,
+    };
     match verify {
-        Verify::Roots => {
+        Verify::Roots | Verify::Named(_) => {
             b.set_verify_cert_store(roots()?).map_err(other)?;
             b.set_verify(SslVerifyMode::PEER);
         }
@@ -508,7 +524,13 @@ fn ssl(server_name: &str, h: &Hello, verify: Verify, identity: Option<&Identity>
         }
     }
     let mut config = b.build().configure().map_err(other)?;
-    config.set_verify_hostname(check_name);
+    // set below: the name to check may be another than the hello's
+    config.set_verify_hostname(false);
+    if let Some(name) = named {
+        let param = config.verify_param_mut();
+        param.set_hostflags(btls::x509::verify::X509CheckFlags::NO_PARTIAL_WILDCARDS);
+        match name.parse() { Ok(ip) => param.set_ip(ip), Err(_) => param.set_host(&name) }.map_err(other)?;
+    }
     if let Some(payload) = h.ech {
         config.set_enable_ech_grease(true);
         unsafe { btls_sys::SSL_set_ech_grease_payload_len(config.as_ptr(), payload) };

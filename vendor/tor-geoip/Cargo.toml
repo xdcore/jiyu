@@ -1,0 +1,13 @@
+[package]
+name = "tor-geoip"
+version = "0.49.0"
+edition = "2024"
+license = "GPL-3.0-or-later AND CC-BY-SA-4.0"
+description = "Jiyu: in the place of Arti's tor-geoip, whose tables take 9 MB of the program and more of memory"
+
+[features]
+default = []
+full = []
+
+[dependencies]
+flate2 = "1"

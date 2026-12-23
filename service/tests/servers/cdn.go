@@ -1,6 +1,6 @@
 // A CDN's edges: any site's Host on any address, over HTTP/1.1, 2 and 3; and the filter before them, which never answers a
 // ClientHello of a name it does not let through.
-// cdn ORIGIN FRONT NAMES EDGE...   env H2=0 for HTTP/1.1 alone, CUT=seconds a TCP connection lives, LAST=requests it takes; NAMES are let through, those with a ! refuse another's Host (403)
+// cdn ORIGIN FRONT NAMES EDGE...   env H2=0 for HTTP/1.1 alone, CUT=seconds a TCP connection lives, LAST=requests it takes, CERT and KEY its files; NAMES are let through, those with a ! refuse another's Host (403)
 package main
 
 import (
@@ -56,12 +56,18 @@ func main() {
 	template := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(1000 * time.Hour), DNSNames: []string{"a248.e.akamai.net"}}
 	der, _ := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
 	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+	if f := os.Getenv("CERT"); f != "" {
+		var err error
+		if cert, err = tls.LoadX509KeyPair(f, os.Getenv("KEY")); err != nil {
+			log.Fatal(err)
+		}
+	}
 	to, _ := url.Parse(origin)
 	proxy := httputil.NewSingleHostReverseProxy(to)
 	proxy.FlushInterval = -1
 	proxy.Transport = &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, MaxIdleConnsPerHost: 64, ForceAttemptHTTP2: false, TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{}}
 	director := proxy.Director
-	proxy.Director = func(r *http.Request) { host := r.Host; director(r); r.Host = host }
+	proxy.Director = func(r *http.Request) { host := r.Host; director(r); r.Host = host; r.Header.Set("X-Edge", "lab") }
 	var asked, hellos, dropped atomic.Int64
 	last, _ := strconv.Atoi(os.Getenv("LAST"))
 	cut, _ := strconv.ParseFloat(os.Getenv("CUT"), 64)

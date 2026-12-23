@@ -42,7 +42,7 @@ async fn open(config: &Value, settings: &Value) -> Result<Arc<Chain>, String> {
 }
 
 /// 3 MB each way at once on two connections side by side.
-async fn streams(exit: &Hop, to: SocketAddr, what: &str) {
+pub(crate) async fn streams(exit: &Hop, to: SocketAddr, what: &str) {
     let big: Vec<u8> = (0..3_000_000u32).map(|i| (i * 7 >> 3) as u8).collect();
     let carry = || async {
         let (app, ours) = tokio::io::duplex(1 << 16);
@@ -61,7 +61,7 @@ async fn streams(exit: &Hop, to: SocketAddr, what: &str) {
 }
 
 /// A site that speaks first, on a connection the app sends nothing on.
-async fn greeting(exit: &Hop, on: std::net::IpAddr, what: &str) {
+pub(crate) async fn greeting(exit: &Hop, on: std::net::IpAddr, what: &str) {
     let site = TcpListener::bind("0.0.0.0:0").await.unwrap();
     let to = SocketAddr::new(on, site.local_addr().unwrap().port());
     let (mut app, ours) = tokio::io::duplex(1 << 16);
@@ -484,6 +484,190 @@ async fn ssh() {
     let _ = child.wait();
 }
 
+/// A way to `port` that counts the connections it takes.
+async fn counted(port: u16) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+    let (door, count) = (TcpListener::bind("127.0.0.1:0").await.unwrap(), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+    let (at, seen) = (door.local_addr().unwrap().port(), count.clone());
+    tokio::spawn(async move {
+        while let Ok((mut near, _)) = door.accept().await {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::spawn(async move {
+                let Ok(mut far) = tokio::net::TcpStream::connect((LOCAL, port)).await else { return };
+                let _ = tokio::io::copy_bidirectional(&mut near, &mut far).await;
+            });
+        }
+    });
+    (at, count)
+}
+
+/// Many of the apps' connections at once, a word each way on every one; those still open are given back.
+async fn many(exit: &Hop, to: SocketAddr, count: usize, what: &str) -> Vec<tokio::io::DuplexStream> {
+    let one = |i: usize| async move {
+        let (mut app, ours) = tokio::io::duplex(1 << 16);
+        let exit = exit.clone();
+        tokio::spawn(async move { exit.tcp(ours, to).await });
+        let word = format!("hello {i:4}");
+        app.write_all(word.as_bytes()).await.unwrap();
+        let mut back = vec![0; word.len()];
+        tokio::time::timeout(TEN, app.read_exact(&mut back)).await.unwrap_or_else(|_| panic!("{what}: connection {i} stuck")).unwrap_or_else(|e| panic!("{what}: connection {i}: {e}"));
+        assert_eq!(back, word.as_bytes(), "{what}");
+        app
+    };
+    futures_util::future::join_all((0..count).map(one)).await
+}
+
+/// An app that reads nothing for a while: others are carried beside it, and it has every byte once it reads.
+async fn beside_a_slow_app(exit: &Hop, to: SocketAddr, what: &str) {
+    let all: Vec<u8> = (0..12_000_000u32).map(|i| (i * 13 >> 5) as u8).collect();
+    let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (at, data) = (site.local_addr().unwrap(), all.clone());
+    tokio::spawn(async move {
+        let (mut io, _) = site.accept().await.unwrap();
+        io.write_all(&data).await.unwrap();
+        io.shutdown().await.unwrap();
+        let _ = io.read(&mut [0]).await;
+    });
+    let (mut slow, ours) = tokio::io::duplex(1 << 12);
+    let carried = exit.clone();
+    tokio::spawn(async move { carried.tcp(ours, at).await });
+    slow.write_all(b"x").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let began = std::time::Instant::now();
+    many(exit, to, 12, what).await;
+    assert!(began.elapsed() < Duration::from_secs(2), "{what}: {:?} beside a slow app", began.elapsed());
+    let mut came = vec![];
+    tokio::time::timeout(TEN * 2, slow.read_to_end(&mut came)).await.unwrap_or_else(|_| panic!("{what}: the slow app's stopped")).unwrap();
+    assert!(came == all, "{what}: the slow app has {} of {} bytes", came.len(), all.len());
+}
+
+const ID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
+
+/// The protocols that have a Mux, each at a port of its own from `port` on.
+fn muxed(port: u16) -> [(&'static str, Value); 4] {
+    let tls = json!({"enabled": true, "server_name": "front.test", "insecure": true});
+    [
+        ("VMess", json!({"type": "vmess", "tag": "m", "server": LOCAL, "server_port": port, "uuid": ID})),
+        ("Trojan", json!({"type": "trojan", "tag": "m", "server": LOCAL, "server_port": port + 1, "password": "p", "tls": tls})),
+        ("Shadowsocks", json!({"type": "shadowsocks", "tag": "m", "server": LOCAL, "server_port": port + 2, "method": "aes-128-gcm", "password": "p"})),
+        ("VLESS", json!({"type": "vless", "tag": "m", "server": LOCAL, "server_port": port + 3, "uuid": ID})),
+    ]
+}
+
+fn free_from(base: u16) -> u16 {
+    (base..base + 40).find(|p| (0..5).all(|i| std::net::TcpListener::bind((LOCAL, p + i)).is_ok())).expect("free ports")
+}
+
+/// sing-box's multiplex, under the protocols the kept build has a server of; the Mux is the same under the others.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "target/servers"]
+async fn mux_of_sing_box() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let at = echo().await;
+    let (cert, key) = identity();
+    let only = std::env::var("ONLY").unwrap_or_default();
+    let port = free_from(21100);
+    let [vmess, trojan, shadowsocks, _] = muxed(port);
+    let mut in_tls = vmess.clone();
+    (in_tls.0, in_tls.1["server_port"], in_tls.1["tls"]) = ("VMess in TLS", trojan.1["server_port"].clone(), trojan.1["tls"].clone());
+    let kinds = [vmess, in_tls, shadowsocks];
+    let inbounds = kinds.iter().map(|(_, o)| {
+        let kind = o["type"].as_str().unwrap();
+        let mut i = json!({"type": kind, "tag": kind, "listen": LOCAL, "listen_port": o["server_port"], "multiplex": {"enabled": true, "brutal": {"enabled": true, "up_mbps": 1000, "down_mbps": 1000}}});
+        match kind {
+            "shadowsocks" => (i["method"], i["password"]) = (o["method"].clone(), o["password"].clone()),
+            _ => i["users"] = json!([{"uuid": ID}]),
+        }
+        if o["tls"].is_object() {
+            (i["tag"], i["tls"]) = ("tls".into(), json!({"enabled": true, "certificate": cert, "key": key}));
+        }
+        i
+    }).collect();
+    let _server = sing_box(inbounds, vec![]).await;
+    for (name, config) in kinds {
+        for (kind, more) in [("h2mux", json!({})), ("smux", json!({})), ("yamux", json!({})), ("h2mux", json!({"padding": true})), ("smux", json!({"padding": true})), ("yamux", json!({"padding": true})), ("smux", json!({"brutal": {"enabled": true, "up_mbps": 500, "down_mbps": 500}}))] {
+            let what = format!("{name}, {kind} {more}");
+            if !what.contains(&only) {
+                continue;
+            }
+            let (door, count) = counted(config["server_port"].as_u64().unwrap() as u16).await;
+            let mut config = config.clone();
+            config["server_port"] = door.into();
+            config["multiplex"] = json!({"enabled": true, "protocol": kind, "max_connections": 2, "min_streams": 4});
+            config["multiplex"].as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            carries(config.clone(), LOCAL, at, &[1, 100, 1400, 9000, 15000], &what).await;
+            let chain = open(&config, &json!({})).await.unwrap();
+            count.store(0, SeqCst);
+            let held = many(&chain.exit, at.0, 60, &what).await;
+            assert!(count.load(SeqCst) <= 2, "{what}: {} connections for {} streams", count.load(SeqCst), held.len());
+            drop(held);
+            beside_a_slow_app(&chain.exit, at.0, &what).await;
+        }
+    }
+}
+
+/// Xray's Mux, which every server of its own takes; with Vision it is for UDP alone.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "target/servers"]
+async fn mux_of_xray() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let at = echo().await;
+    let (cert, key) = identity();
+    let only = std::env::var("ONLY").unwrap_or_default();
+    let port = free_from(21200);
+    let stream = |tls: bool| if tls { json!({"network": "raw", "security": "tls", "tlsSettings": {"certificates": [{"certificate": cert.lines().collect::<Vec<_>>(), "key": key.lines().collect::<Vec<_>>()}]}}) } else { json!({"network": "raw"}) };
+    let inbound = |i: u16, protocol: &str, settings: Value, tls: bool| json!({"listen": LOCAL, "port": port + i, "protocol": protocol, "settings": settings, "streamSettings": stream(tls)});
+    let config = json!({"log": {"loglevel": "info"}, "outbounds": [{"protocol": "freedom", "settings": {"finalRules": [{"action": "allow"}]}}], "inbounds": [
+        inbound(0, "vmess", json!({"clients": [{"id": ID}]}), false),
+        inbound(1, "trojan", json!({"clients": [{"password": "p"}]}), true),
+        inbound(2, "shadowsocks", json!({"method": "aes-128-gcm", "password": "p", "network": "tcp,udp"}), false),
+        inbound(3, "vless", json!({"clients": [{"id": ID}], "decryption": "none"}), false),
+        inbound(4, "vless", json!({"clients": [{"id": ID, "flow": "xtls-rprx-vision"}], "decryption": "none"}), true)]});
+    let program = servers() + "/xray";
+    let xray = || Server::start(&program, &["run", "-c"], config.clone(), port);
+    let mut server = xray().await;
+    let mut vision = ("VLESS with Vision", muxed(port)[3].1.clone());
+    (vision.1["server_port"], vision.1["flow"], vision.1["tls"]) = ((port + 4).into(), "xtls-rprx-vision".into(), muxed(port)[1].1["tls"].clone());
+    for (name, config) in muxed(port).into_iter().chain([vision]) {
+        for more in [json!({"concurrency": 8}), json!({"concurrency": 4, "xudp_concurrency": 16}), json!({"concurrency": -1, "xudp_concurrency": 8}), json!({"concurrency": 8, "xudp_concurrency": -1})] {
+            let what = format!("{name}, Xray Mux {more}");
+            if !what.contains(&only) {
+                continue;
+            }
+            let (door, count) = counted(config["server_port"].as_u64().unwrap() as u16).await;
+            let mut config = config.clone();
+            // Shadowsocks' own UDP is no connection
+            if name != "Shadowsocks" || more["xudp_concurrency"] != -1 {
+                config["server_port"] = door.into();
+            }
+            config["multiplex"] = json!({"enabled": true, "protocol": "mux.cool"});
+            config["multiplex"].as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            carries(config.clone(), LOCAL, at, &[1, 100, 1400, 7000], &what).await;
+            let each = more["concurrency"].as_i64().unwrap();
+            if each > 0 && !name.contains("Vision") && config["server_port"] == door {
+                let chain = open(&config, &json!({})).await.unwrap();
+                count.store(0, SeqCst);
+                let held = many(&chain.exit, at.0, 40, &what).await;
+                assert_eq!(count.load(SeqCst), 40usize.div_ceil(each as usize), "{what}: connections for {} streams", held.len());
+                drop(held);
+                beside_a_slow_app(&chain.exit, at.0, &what).await;
+                // the server is gone, and back: what comes next has a connection of its own
+                if name == "VLESS" && each == 8 {
+                    drop(server);
+                    server = xray().await;
+                    many(&chain.exit, at.0, 3, "after the server's restart").await;
+                }
+            }
+        }
+    }
+    // QUIC is refused unless the config says otherwise
+    let mut quic = muxed(port)[3].1.clone();
+    quic["multiplex"] = json!({"enabled": true, "protocol": "mux.cool"});
+    let chain = open(&quic, &json!({})).await.unwrap();
+    let (flow, send, _receive) = UdpFlow::pair("10.0.0.9:4000".parse().unwrap(), SocketAddr::from(([127, 0, 0, 1], 443)));
+    send.send(vec![1]).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), chain.exit.udp(flow)).await.expect("QUIC left to TCP at once").unwrap();
+}
+
 /// v2ray-plugin's server is V2Ray itself: WebSocket, in TLS or not, to a door that leads to Shadowsocks; Mux's connections
 /// ask for its own name.
 #[tokio::test(flavor = "multi_thread")]
@@ -751,8 +935,8 @@ fn read(text: &str, what: &str) -> Value {
     all.remove(0)
 }
 
-/// Psiphon's own server at `ip` with these protocols, each with its port, and the entry a client knows it by.
-async fn psiphond(ip: &str, protocols: &[&str]) -> (Kill, String) {
+/// Psiphon's own server at `ip` with these protocols, each with its port, and its folder.
+async fn psiphond(ip: &str, protocols: &[&str]) -> (Kill, std::path::PathBuf) {
     let (dir, program) = (std::env::temp_dir().join(format!("jiyu-psiphond-{}", free())), servers() + "/psiphond");
     std::fs::create_dir_all(&dir).unwrap();
     // with the ticket it knows its clients by a passthrough, as the real ones do
@@ -761,11 +945,115 @@ async fn psiphond(ip: &str, protocols: &[&str]) -> (Kill, String) {
     assert!(made.expect("target/servers/psiphond").success());
     let file = dir.join("psiphond.config");
     let mut config: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    (config["AllowBogons"], config["RunPacketTunnel"]) = (true.into(), false.into());
+    (config["AllowBogons"], config["RunPacketTunnel"], config["UDPInterceptUdpgwServerAddress"]) = (true.into(), false.into(), "127.0.0.1:7300".into());
     std::fs::write(&file, config.to_string()).unwrap();
     let null = std::process::Stdio::null;
     let server = Kill(std::process::Command::new(&program).arg("run").arg(&dir).stdout(null()).stderr(null()).spawn().unwrap());
-    (server, std::fs::read_to_string(dir.join("entry")).unwrap().trim().into())
+    (server, dir)
+}
+
+/// The entry a client knows a server of Psiphon's by.
+fn entry(server: &Path) -> String {
+    std::fs::read_to_string(server.join("entry")).unwrap().trim().into()
+}
+
+/// A tunnel by this protocol to the one server there is; most of the range's addresses are no edge.
+async fn psiphon_chain(protocol: &str, entry: &str, tactics: Option<Value>, edges: &str) -> Arc<Chain> {
+    let dir = std::env::temp_dir().join(format!("jiyu-psiphon-{}", free()));
+    std::fs::create_dir_all(dir.join("psiphon")).unwrap();
+    std::fs::write(dir.join("psiphon/servers"), entry).unwrap();
+    if let Some(parameters) = tactics {
+        std::fs::write(dir.join("psiphon/tactics.json"), json!({"Tag": "lab", "Tactics": {"Parameters": parameters}}).to_string()).unwrap();
+    }
+    let ip = crate::psiphon::server_entries(entry)[0].ip.clone();
+    let settings = json!({"builtin-profile": "psiphon", "unblocker": {"psiphon": {"protocol": protocol, "server": ip, "edges": edges}}});
+    let began = std::time::Instant::now();
+    let log: crate::chain::Log = if std::env::var_os("TRACE").is_some() { Arc::new(move |_, m| println!("{:6.2} {m}", began.elapsed().as_secs_f32())) } else { crate::chain::quiet() };
+    Chain::open(&Plan::single(&settings, ""), crate::dns::Ways::plain(), &dir, log).await.unwrap_or_else(|e| panic!("{protocol}: {e}"))
+}
+
+/// Conduit: Psiphon's own server and broker, the latter behind the CDN, and volunteers' devices on Psiphon's own code, one of
+/// which goes away without a word while it carries us.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "target/servers"]
+async fn conduit() {
+    let (at, on) = (echo_on("0.0.0.0:0").await.0, std::net::IpAddr::from([10, 99, 0, 1]));
+    let to = SocketAddr::new(on, at.port());
+    let (_server, dir) = psiphond("10.99.0.12", &["FRONTED-MEEK-OSSH:443", "INPROXY-WEBRTC-OSSH:2007", "INPROXY-WEBRTC-SSH:2008"]).await;
+    let _cdn = Kill(std::process::Command::new(servers() + "/cdn").args(["https://10.99.0.12:443", "10.99.0.12", "store.steampowered.com", "10.99.0.36", "10.99.0.41"]).spawn().expect("target/servers/cdn"));
+    let about = dir.join("conduit.json");
+    let device = |log: &str| {
+        let log = std::fs::File::create(dir.join(log)).unwrap();
+        Kill(std::process::Command::new(servers() + "/conduit").env("CONDUIT", &about).envs([("BROKER", "10.99.0.12:443"), ("DEVICES", "1"), ("CLIENTS", "2")]).stdout(log.try_clone().unwrap()).stderr(log).spawn().expect("target/servers/conduit"))
+    };
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    println!("{}", dir.display());
+    let tactics: Value = serde_json::from_slice(&std::fs::read(&about).unwrap()).unwrap();
+    // every device's hello is another's: a browser's, or one that is like none
+    {
+        let _devices = [device("a.log"), device("b.log")];
+        for i in 0..12 {
+            let began = std::time::Instant::now();
+            greeting(&psiphon_chain("INPROXY-WEBRTC-OSSH", &entry(&dir), Some(tactics.clone()), "10.99.0.32/28").await.exit, on, "a device").await;
+            println!("device {i}: fine after {:?}", began.elapsed());
+        }
+    }
+    for protocol in ["INPROXY-WEBRTC-OSSH", "INPROXY-WEBRTC-SSH"] {
+        let first = device("first.log");
+        let began = std::time::Instant::now();
+        let chain = psiphon_chain(protocol, &entry(&dir), Some(tactics.clone()), "10.99.0.32/28").await;
+        println!("{protocol}: open after {:?}", began.elapsed());
+        greeting(&chain.exit, on, protocol).await;
+        streams(&chain.exit, to, protocol).await;
+        many(&chain.exit, to, 40, protocol).await;
+        beside_a_slow_app(&chain.exit, to, protocol).await;
+        drop(first);
+        let _second = device("second.log");
+        let began = std::time::Instant::now();
+        while tokio::time::timeout(Duration::from_secs(5), said(&chain.exit, to)).await != Ok(true) {
+            assert!(began.elapsed() < Duration::from_secs(90), "{protocol}: no other volunteer");
+        }
+        println!("{protocol}: another volunteer after {:?}", began.elapsed());
+        streams(&chain.exit, to, protocol).await;
+        println!("{protocol}: fine");
+    }
+}
+
+/// Conjure: a registrar and a station on the official library, before Psiphon's own server.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "target/servers"]
+async fn conjure() {
+    let (at, on) = (echo_on("0.0.0.0:0").await.0, std::net::IpAddr::from([10, 99, 0, 1]));
+    let (_server, dir) = psiphond("10.99.0.17", &["CONJURE-OSSH:2010"]).await;
+    // the generator says no port for it
+    let (head, json) = { let entry = entry(&dir); let text = String::from_utf8((0..entry.len()).step_by(2).map(|i| u8::from_str_radix(&entry[i..i + 2], 16).unwrap()).collect()).unwrap(); let at = text.find('{').unwrap(); (text[..at].to_string(), text[at..].to_string()) };
+    let mut json: Value = serde_json::from_str(&json).unwrap();
+    json["sshObfuscatedConjurePort"] = 2010.into();
+    let entry: String = (head + &json.to_string()).bytes().map(|b| format!("{b:02x}")).collect();
+    let _station = Kill(std::process::Command::new(servers() + "/station").args(["10.99.0.18:443", "10.99.0.19"]).spawn().expect("target/servers/station"));
+    // SAFETY: before anything else of this test reads it, and no other test does
+    unsafe { std::env::set_var("REGISTRAR", "10.99.0.18") };
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    for _ in 0..5 {
+        let chain = psiphon_chain("CONJURE-OSSH", &entry, None, "").await;
+        greeting(&chain.exit, on, "Conjure").await;
+        streams(&chain.exit, SocketAddr::new(on, at.port()), "Conjure").await;
+    }
+    println!("Conjure: fine");
+}
+
+/// Whether a connection carries a word there and back.
+async fn said(exit: &Hop, to: SocketAddr) -> bool {
+    let (mut app, ours) = tokio::io::duplex(1 << 16);
+    let exit = exit.clone();
+    let _carried = tokio::spawn(async move { exit.tcp(ours, to).await });
+    let mut back = [0; 5];
+    let answered = app.write_all(b"hello").await.is_ok() && app.read_exact(&mut back).await.is_ok() && back == *b"hello";
+    if !answered {
+        // refused at once
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    answered
 }
 
 /// Every protocol of Psiphon's against its own server: straight to it, and through a CDN before which a filter lets few names
@@ -773,12 +1061,13 @@ async fn psiphond(ip: &str, protocols: &[&str]) -> (Kill, String) {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "target/servers"]
 async fn psiphon() {
-    let at = echo_on("0.0.0.0:0").await.0;
+    let (at, udp) = echo_on("0.0.0.0:0").await;
     let direct = ["SSH:2001", "OSSH:2002", "TLS-OSSH:2003", "SHADOWSOCKS-OSSH:2004", "UNFRONTED-MEEK-OSSH:2005", "QUIC-OSSH:2006"];
     let (_direct, known) = psiphond("10.99.0.11", &direct).await;
     let (_https, https) = psiphond("10.99.0.13", &["UNFRONTED-MEEK-HTTPS-OSSH:443"]).await;
     let (_ticket, ticket) = psiphond("10.99.0.14", &["UNFRONTED-MEEK-SESSION-TICKET-OSSH:443"]).await;
     let (_fronted, fronted) = psiphond("10.99.0.15", &["FRONTED-MEEK-OSSH:443", "FRONTED-MEEK-HTTP-OSSH:80", "FRONTED-MEEK-QUIC-OSSH:8443"]).await;
+    let [known, https, ticket, fronted] = [known, https, ticket, fronted].map(|dir| entry(&dir));
     let text = |entry: &str| String::from_utf8((0..entry.len()).step_by(2).map(|i| u8::from_str_radix(&entry[i..i + 2], 16).unwrap()).collect()).unwrap();
     // the server is behind any edge, for QUIC too
     let mut entry = text(&fronted);
@@ -793,18 +1082,13 @@ async fn psiphon() {
     let straight = direct.map(|p| (p.split(':').next().unwrap(), &known));
     let others = [("UNFRONTED-MEEK-HTTPS-OSSH", &https), ("UNFRONTED-MEEK-SESSION-TICKET-OSSH", &ticket), ("FRONTED-MEEK-CDN-OSSH", &fronted), ("FRONTED-MEEK-CDN-HTTP-OSSH", &fronted), ("FRONTED-MEEK-CDN-QUIC-OSSH", &fronted)];
     for (protocol, entry) in straight.into_iter().chain(others) {
-        let dir = std::env::temp_dir().join(format!("jiyu-psiphon-{}", free()));
-        std::fs::create_dir_all(dir.join("psiphon")).unwrap();
-        std::fs::write(dir.join("psiphon/servers"), entry).unwrap();
-        let ip = crate::psiphon::server_entries(entry)[0].ip.clone();
-        // most of the range's addresses are no edge
-        let settings = json!({"builtin-profile": "psiphon", "unblocker": {"psiphon": {"protocol": protocol, "server": ip, "edges": "10.99.0.16/28"}}});
-        let chain = Chain::open(&Plan::single(&settings, ""), crate::dns::Ways::plain(), &dir, crate::chain::quiet()).await.unwrap_or_else(|e| panic!("{protocol}: {e}"));
+        let chain = psiphon_chain(protocol, entry, None, "10.99.0.16/28").await;
         let on: std::net::IpAddr = "10.99.0.1".parse().unwrap();
         greeting(&chain.exit, on, protocol).await;
         streams(&chain.exit, SocketAddr::new(on, at.port()), protocol).await;
         // a name goes to the server as it is
-        assert!(chain.exit.parts().is_some() && chain.exit.tcp_only());
+        assert!(chain.exit.parts().is_some() && chain.exit.tcp_only() && !chain.exit.takes_udp(443) && chain.exit.takes_udp(udp.port()));
+        datagrams(&chain.exit, SocketAddr::new(on, udp.port()), &[4, 1200, 8000], protocol).await;
         println!("{protocol}: fine");
     }
 }

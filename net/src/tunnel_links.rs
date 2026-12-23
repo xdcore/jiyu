@@ -8,13 +8,14 @@ use ring::{aead, pbkdf2};
 use serde_json::{Map, Value, json};
 
 /// A tunnel's `protocol`, and its name.
-pub const PROTOCOLS: [(&str, &str); 6] = [
+pub const PROTOCOLS: [(&str, &str); 7] = [
     ("dnstt", "DNSTT"),
     ("noizdns", "NoizDNS"),
     ("vaydns", "VayDNS"),
     ("masterdns", "MasterDNS"),
     ("slipstream", "Slipstream"),
     ("soar", "Soar"),
+    ("tor", "Tor"),
 ];
 /// The key of `slipnet-enc://` links this build was given: `slip-enc-key` in `../.env`, by the packaging scripts.
 const KEY: Option<&str> = option_env!("SLIPNET_KEY");
@@ -25,8 +26,8 @@ const ROUNDS: std::num::NonZeroU32 = std::num::NonZeroU32::new(600_000).unwrap()
 /// The fewest fields a link of each version has (SlipNet's own counts), from version 1
 const FEWEST: [usize; 18] = [11, 14, 17, 18, 20, 20, 21, 22, 23, 23, 26, 27, 28, 31, 33, 33, 36, 38];
 
-/// Every tunnel in `text`, and why any other link there was not read. SlipNet's SSH, Naive, SOCKS5 and VLESS are no DNS
-/// tunnels: each is `outbounds`, the first one reached first. `secret`: a bundle's password, or a key (64 hex
+/// Every tunnel in `text`, and why any other link there was not read. SlipNet's Tor is one of them, with the keys of a `tor`
+/// config; its SSH, Naive, SOCKS5 and VLESS are not: each is `outbounds`, the first one reached first. `secret`: a bundle's password, or a key (64 hex
 /// digits) of `slipnet-enc://` to try before this build's own.
 pub fn read(text: &str, secret: &str) -> Result<(Vec<Value>, Vec<String>), String> {
     let (mut tunnels, mut notes) = (Vec::new(), Vec::new());
@@ -81,6 +82,14 @@ pub fn any(text: &str) -> bool {
     SCHEMES.iter().any(|s| text.contains(s))
 }
 
+/// The `tor` config of a tunnel that is one.
+pub fn tor(t: &Value) -> Value {
+    let name = t["name"].as_str().filter(|n| !n.is_empty()).unwrap_or("Tor");
+    let mut tor = json!({"type": "tor", "tag": name});
+    ["bridge", "lines", "exit"].iter().filter(|k| !t[**k].is_null()).for_each(|k| tor[*k] = t[*k].clone());
+    tor
+}
+
 /// Whether a tunnel's config is whole; what it lacks.
 pub fn check(t: &Value) -> Result<(), String> {
     // no DNS tunnel: a config of the usual kind, `outbounds`
@@ -100,6 +109,9 @@ pub fn check(t: &Value) -> Result<(), String> {
         return Ok(());
     }
     let s = |k: &str| t[k].as_str().unwrap_or("").trim();
+    if s("protocol") == "tor" {
+        return crate::tor::check(&tor(t));
+    }
     let kind = PROTOCOLS.iter().find(|p| p.0 == s("protocol")).ok_or("Pick the tunnel's protocol")?.1;
     let domain = s("domain").trim_end_matches('.');
     if domain.is_empty() {
@@ -273,7 +285,20 @@ fn slipnet(text: &str) -> Result<Value, String> {
             return Ok(json!({"outbounds": all}));
         }
         "doh" => return Err("This SlipNet config is only a DNS server: write it in Settings > DNS".into()),
-        "snowflake" => return Err("SlipNet's Snowflake is Tor, which is not supported".into()),
+        "snowflake" => {
+            let said = base64(f(26, 12)).map_or(String::new(), |b| String::from_utf8_lossy(&b).into_owned());
+            let mut tunnel = match (said.trim(), SLIPNET_TOR.iter().find(|w| w.1 == said.trim())) {
+                (_, Some((bridge, _))) => json!({"bridge": bridge}),
+                ("SNOWFLAKE_AMP", _) => json!({"bridge": "custom", "lines": crate::tor::bridges::by_amp().to_string()}),
+                // a kind of bridge nobody knows is no reason to leave the others
+                (lines, _) => {
+                    let known: Vec<&str> = lines.lines().map(str::trim).filter(|l| l.parse::<crate::tor::bridges::Line>().is_ok()).collect();
+                    json!({"bridge": "custom", "lines": if known.is_empty() { lines.into() } else { known.join("\n") }})
+                }
+            };
+            (tunnel["protocol"], tunnel["name"]) = ("tor".into(), fields[2].trim().into());
+            return Ok(tunnel);
+        }
         _ => return Err(format!("Not a SlipNet tunnel: {}", fields[1])),
     };
     let mut t = Tunnel(Map::new());
@@ -361,6 +386,9 @@ fn slipnet(text: &str) -> Result<Value, String> {
     Ok(Value::Object(t.0))
 }
 
+/// How SlipNet calls the ways of Tor that need no line, by our names of them
+const SLIPNET_TOR: [(&str, &str); 3] = [("snowflake", ""), ("none", "DIRECT"), ("auto", "SMART")];
+
 /// `host:port:authoritative`, a comma between them, to ours: the port left out where it is DNS's.
 fn slipnet_resolvers(text: &str) -> String {
     let one = |r: &str| {
@@ -447,7 +475,7 @@ mod tests {
         (0..32u32).map(|i| format!("{:02x}", (i * 7 + 1) as u8)).collect()
     }
 
-    /// What SlipNet read of a server that is no DNS tunnel, as ours; None: Tor, or a DNS server.
+    /// What SlipNet read of a server that is no DNS tunnel, as ours; None: a DNS server.
     fn no_tunnel(p: &Value) -> Option<Value> {
         let s = |k: &str| p[k].as_str().unwrap_or("").trim();
         let or = |k: &str, other: &str| if s(k).is_empty() { other.to_string() } else { s(k).to_string() };
@@ -499,6 +527,18 @@ mod tests {
                     }
                 }
                 [before, vec![ssh]].concat()
+            }
+            "snowflake" => {
+                let known = |l: &&str| ["obfs4 ", "webtunnel ", "meek_lite ", "snowflake ", "192.0.2."].iter().any(|k| l.to_lowercase().trim_start_matches("bridge ").starts_with(k));
+                let mut tunnel = match p["torBridgeLines"].as_str().unwrap().trim() {
+                    "" => json!({"bridge": "snowflake"}),
+                    "DIRECT" => json!({"bridge": "none"}),
+                    "SMART" => json!({"bridge": "auto"}),
+                    "SNOWFLAKE_AMP" => json!({"bridge": "custom", "lines": crate::tor::bridges::by_amp().to_string()}),
+                    lines => json!({"bridge": "custom", "lines": lines.lines().map(str::trim).filter(known).collect::<Vec<_>>().join("\n")}),
+                };
+                (tunnel["protocol"], tunnel["name"]) = ("tor".into(), s("name").into());
+                return Some(tunnel);
             }
             _ => return None,
         };

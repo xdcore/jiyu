@@ -4,7 +4,7 @@ use crate::pool::Buffer;
 use crate::tun::UdpFlow;
 use crate::v2ray::{Outbound, Stream};
 use crate::vmess::{Body, Receiver, SEND, Sender};
-use crate::{http_proxy, socks, trojan, vless, vmess};
+use crate::{http_proxy, mux, socks, trojan, vless, vmess};
 use std::future::Future;
 use std::io::{self, IoSlice};
 use std::net::SocketAddr;
@@ -38,6 +38,14 @@ pub trait Protocol: Send + Sync {
     fn name(&self) -> &'static str;
     /// The longest datagram it carries; 0: TCP only.
     fn datagram(&self) -> usize;
+    /// Whether a UDP flow to `port` is carried, where any is.
+    fn takes(&self, _port: u16) -> bool {
+        true
+    }
+    /// Whether a tunnel's datagrams go through it, not only an app's.
+    fn tunnels(&self) -> bool {
+        self.datagram() > 0
+    }
     /// Whether the server can be told that no more is to come, the answer still open.
     fn half_closes(&self) -> bool {
         true
@@ -49,6 +57,8 @@ pub trait Protocol: Send + Sync {
 #[derive(Clone)]
 pub enum Client {
     Other(Arc<dyn Protocol>),
+    /// one of these whose connections share the server's
+    Muxed(Arc<mux::Client>),
     Vmess(vmess::Client),
     Trojan(trojan::Client),
     Vless(vless::Client),
@@ -65,22 +75,34 @@ impl Client {
             Client::Socks(_) => "SOCKS",
             Client::Http(_) => "HTTP",
             Client::Other(p) => p.name(),
+            Client::Muxed(m) => m.inner().name(),
         }
     }
 
-    /// Whether it carries no UDP at all.
+    /// Whether it carries no UDP, or none that a tunnel could go by.
     pub fn tcp_only(&self) -> bool {
         match self {
             Client::Socks(c) => c.tcp_only(),
             Client::Http(_) => true,
-            Client::Other(p) => p.datagram() == 0,
+            Client::Other(p) => !p.tunnels(),
             _ => false,
         }
     }
 
-    /// The longest datagram the servers take.
-    fn datagram(&self) -> usize {
+    /// Whether a UDP flow to `port` is carried.
+    pub(crate) fn takes(&self, port: u16) -> bool {
         match self {
+            Client::Vless(c) => c.takes(port),
+            Client::Muxed(m) => m.takes(port),
+            Client::Other(p) => p.datagram() > 0 && p.takes(port),
+            _ => !self.tcp_only(),
+        }
+    }
+
+    /// The longest datagram the servers take.
+    pub(crate) fn datagram(&self) -> usize {
+        match self {
+            Client::Muxed(m) => m.datagram(),
             Client::Vmess(_) => usize::MAX,
             Client::Trojan(_) => trojan::DATAGRAM,
             Client::Vless(c) => c.datagram(),
@@ -98,6 +120,7 @@ impl Client {
             Client::Vless(c) => c.open(outbound, target, udp).await,
             Client::Socks(c) => c.open(outbound, target, udp).await,
             Client::Http(c) => c.open(outbound, target, udp).await,
+            Client::Muxed(m) => m.open(outbound, target, udp).await,
             Client::Other(p) => {
                 let (io, request) = p.open(outbound, target, udp).await?;
                 let body = || if udp { Body::sized() } else { Body::raw() };
@@ -124,7 +147,11 @@ pub async fn relay<L>(client: &Client, outbound: &Outbound, target: &Target, loc
 where
     L: AsyncRead + AsyncWrite + Unpin,
 {
-    let half_closes = outbound.transport.half_closes() && !matches!(client, Client::Other(p) if !p.half_closes());
+    let half_closes = outbound.transport.half_closes() && match client {
+        Client::Other(p) => p.half_closes(),
+        Client::Muxed(m) => m.half_closes(),
+        _ => true,
+    };
     let half_closed = if half_closes { HALF_CLOSED } else { NOT_HALF_CLOSED };
     let (mut send, mut receive) = client.open(outbound, target, false).await?;
     let (mut local_read, mut local_write) = tokio::io::split(local);
@@ -141,7 +168,7 @@ where
                 None => buf.fill(&mut local_read, SEND).await?,
             };
             if n == 0 {
-                return send.end().await;
+                return if half_closes { send.end().await } else { Ok(()) };
             }
             send.send(buf.bytes()).await?;
             buf.take(n);
@@ -185,7 +212,11 @@ async fn either(work: impl Future<Output = io::Result<()>>, end: impl Future<Out
 /// A UDP flow carried both ways (its destination fixed) until either side ends it, or nothing comes or goes
 /// for `idle`.
 pub async fn relay_udp(client: &Client, outbound: &Outbound, mut flow: UdpFlow, idle: Duration) -> io::Result<()> {
-    if matches!(client, Client::Vless(c) if !c.takes(flow.dst.port())) {
+    if !client.takes(flow.dst.port()) {
+        // an app that hears so goes back to TCP at once
+        if let Some(first) = flow.datagrams.recv().await {
+            flow.reject(&first);
+        }
         return Ok(());
     }
     let (mut send, mut receive) = client.open(outbound, &Target::Ip(flow.dst), true).await?;

@@ -31,7 +31,7 @@ const ASKED: usize = 8;
 const ASK_AGAIN: usize = 80;
 
 /// Between two new addresses: a home router holds only so many that do not answer (crate::resolvers)
-const PACE: Duration = Duration::from_millis(25);
+pub(super) const PACE: Duration = Duration::from_millis(25);
 const CONNECT: Duration = Duration::from_secs(3);
 /// How many edges are talked to at once, and how many names one is tried with
 const AT_ONCE: usize = 8;
@@ -80,7 +80,7 @@ impl Names {
 }
 
 /// Text that a pattern of an entry's matches.
-fn drawn(pattern: &regex_syntax::hir::Hir) -> String {
+pub(super) fn drawn(pattern: &regex_syntax::hir::Hir) -> String {
     use regex_syntax::hir::{Class, HirKind};
     let one = |n: usize| between(0, n as u32) as usize;
     match pattern.kind() {
@@ -108,27 +108,43 @@ fn own(server: &Server) -> String {
 }
 
 /// Whether an address can be a CDN's: a filter's DNS answers with one of its own.
-fn public(ip: &IpAddr) -> bool {
+pub(crate) fn public(ip: &IpAddr) -> bool {
     matches!(ip, IpAddr::V4(ip) if !(ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || ip.is_documentation()))
 }
+
+/// What is made of a way.
+type Makes<'a, T> = dyn Fn(Way) -> std::pin::Pin<Box<dyn Future<Output = io::Result<T>> + Send + 'a>> + Send + Sync + 'a;
 
 impl Finder {
     /// The first tunnel through an edge to one of `servers`, by one of `protocols`, which take turns.
     pub(super) async fn fronted(self: &Arc<Self>, servers: &[Arc<Server>], protocols: &[&'static str]) -> Found {
+        self.through_edges(servers, protocols, self.kept(servers, protocols), &|way| Box::pin(async move {
+            let (mux, says) = self.connect(&way).await?;
+            Ok(Found { way, mux, says })
+        })).await
+    }
+
+    /// What `made` makes first of one of these ways, each with an edge: those that worked, then others as they are found.
+    pub(super) async fn through_edges<T>(self: &Arc<Self>, servers: &[Arc<Server>], protocols: &[&'static str], first: Vec<Way>, made: &Makes<'_, T>) -> T {
         let (choice, names) = (&self.options.choice, Names::default());
-        let mut there: VecDeque<Way> = self.kept(servers, protocols).into();
+        let mut there: VecDeque<Way> = first.into();
         there.iter().filter_map(|w| w.edge.as_ref()).for_each(|(_, name)| names.worked(name));
         let mut order = shuffled(choice.targets.total, random());
         // addresses that DNS gave, those a connection is on its way to, and those a tunnel is tried through
         let mut given = VecDeque::new();
         let (mut asking, mut looking, mut talking) = (FuturesUnordered::new(), FuturesUnordered::new(), FuturesUnordered::new());
-        let (mut turn, mut tick) = (0usize, tokio::time::interval(PACE));
+        let (mut turn, mut rest) = (0usize, tokio::time::Instant::now());
         loop {
             while talking.len() < AT_ONCE && let Some(way) = there.pop_front() {
-                talking.push(self.edge(way, &names));
+                talking.push(self.edge(way, &names, made));
             }
+            // one pace for all that look for edges
+            let paced = async {
+                tokio::time::sleep_until(rest).await;
+                self.pace.lock().await.tick().await
+            };
             tokio::select! {
-                _ = tick.tick(), if there.is_empty() => {
+                _ = paced, if there.is_empty() => {
                     if let Some(way) = given.pop_front() {
                         looking.push(self.edge_at(way));
                         continue;
@@ -139,14 +155,14 @@ impl Finder {
                     if !any || !choice.theirs && (turn < ASKED || turn % ASK_AGAIN == 0) {
                         asking.push(self.named(way));
                         if !any && turn >= ASKED {
-                            tick.reset_after(PACE * 40);
+                            rest = tokio::time::Instant::now() + PACE * 40;
                         }
                     } else if let Some(i) = order.next() {
                         looking.push(self.edge_at(Way { edge: Some((choice.targets.at(i).into(), String::new())), ..way }));
                     } else {
                         // all were tried; a filter that slept may let one through the next time
                         order = shuffled(choice.targets.total, random());
-                        tick.reset_after(AGAIN);
+                        rest = tokio::time::Instant::now() + AGAIN;
                     }
                     turn += 1;
                 }
@@ -182,16 +198,16 @@ impl Finder {
         Ok(ways)
     }
 
-    /// A tunnel through the edge of `way`, under the name it has or, one after another, those that did best.
-    async fn edge(self: &Arc<Self>, mut way: Way, names: &Names) -> io::Result<Found> {
+    /// What is made through the edge of `way`, under the name it has or, one after another, those that did best.
+    async fn edge<T>(&self, mut way: Way, names: &Names, made: &Makes<'_, T>) -> io::Result<T> {
         let ours: Vec<String>;
         let all = if self.options.choice.names.is_empty() { ours = NAMES.map(String::from).into(); &ours } else { &self.options.choice.names };
         let (ip, known) = way.edge.clone().ok_or_else(|| other("no edge"))?;
         for _ in 0..if known.is_empty() { TRIES.min(all.len()) } else { 1 } {
             let name = if known.is_empty() { names.pick(all) } else { known.clone() };
             way.edge = Some((ip, name.clone()));
-            match tokio::time::timeout(ONE, self.connect(&way)).await.unwrap_or_else(|e| Err(e.into())) {
-                Ok((mux, says)) => return Ok(Found { way, mux, says }),
+            match tokio::time::timeout(ONE, made(way.clone())).await.unwrap_or_else(|e| Err(e.into())) {
+                Ok(made) => return Ok(made),
                 Err(e) => {
                     self.count(&way, &e);
                     // an edge that does not serve them, under whatever name; of the user's own there may be no other

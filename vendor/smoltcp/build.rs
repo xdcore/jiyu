@@ -13,7 +13,7 @@ static CONFIGS: &[(&str, usize)] = &[
     ("IFACE_MAX_ROUTE_COUNT", 2),
     ("IFACE_MAX_PREFIX_COUNT", 1),
     ("FRAGMENTATION_BUFFER_SIZE", 1500),
-    ("ASSEMBLER_MAX_SEGMENT_COUNT", 4),
+    ("ASSEMBLER_MAX_SEGMENT_COUNT", 256), // Jiyu: 4, with an array of so many in every socket
     ("REASSEMBLY_BUFFER_SIZE", 1500),
     ("REASSEMBLY_BUFFER_COUNT", 1),
     ("IPV6_HBH_MAX_OPTIONS", 4),

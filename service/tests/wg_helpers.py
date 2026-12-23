@@ -71,6 +71,17 @@ def dns(address, entries):
             s.sendto(answer_to(query), peer)
 
 
+def stun(address, port):
+    """tells each who asks where it came from (RFC 5389)"""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind((address, int(port)))
+    while True:
+        ask, (ip, at) = s.recvfrom(1500)
+        if ask[:2] == b"\x00\x01" and len(ask) >= 20:
+            hidden = struct.pack(">HI", at ^ 0x2112, int.from_bytes(socket.inet_aton(ip), "big") ^ 0x2112A442)
+            s.sendto(b"\x01\x01\x00\x0c" + ask[4:20] + b"\x00\x20\x00\x08\x00\x01" + hidden, (ip, at))
+
+
 DATA = b"\x04\x00\x00\x00"
 
 
@@ -229,4 +240,4 @@ def held(address, port, count, pid):
 
 
 if __name__ == "__main__":
-    {"dns": lambda a: dns(a[0], a[1:]), "relay": lambda a: relay(*a), "sink": lambda a: sink(*a), "oneport": lambda a: one_port(*a), "hold": lambda a: hold(*a), "held": lambda a: held(*a)}[sys.argv[1]](sys.argv[2:])
+    {"dns": lambda a: dns(a[0], a[1:]), "stun": lambda a: stun(*a), "relay": lambda a: relay(*a), "sink": lambda a: sink(*a), "oneport": lambda a: one_port(*a), "hold": lambda a: hold(*a), "held": lambda a: held(*a)}[sys.argv[1]](sys.argv[2:])

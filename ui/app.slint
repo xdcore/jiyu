@@ -199,6 +199,8 @@ export global Icons {
     out property <string> warp: "M19.35 10.04C18.67 6.59 15.64 4 12 4 9.11 4 6.6 5.64 5.35 8.04 2.34 8.36 0 10.91 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96z";
     // Proton's mark (hiddify-app assets/images/proton.svg), on a 24 grid
     out property <string> proton: "M3.83 2 H13.47 A6.72 6.72 0 0 1 13.47 15.43 H7.92 Q5 15.72 3.83 18.94 V16.89 C3.83 13.97 5.58 11.78 9.09 11.78 H12.44 A3.07 3.07 0 0 0 12.44 5.65 H7.92 V8.72 H3.83 Z M7.92 15.43 Q5 15.72 3.83 18.94 V19.37 H7.92 Z M3.83 19.37 H7.92 V22 H3.83 Z";
+    // an onion, half of it cut: Tor's
+    out property <string> tor: "M12 2A10 10 0 1 1 12 22A10 10 0 1 1 12 2ZM12 3.6A8.4 8.4 0 1 0 12 20.4A8.4 8.4 0 1 0 12 3.6ZM12 5.6A6.4 6.4 0 0 1 12 18.4V16.8A4.8 4.8 0 0 0 12 7.2ZM12 9.2A2.8 2.8 0 0 1 12 14.8Z";
     // Psiphon's P (its Android app's status_icon_connected.xml), centred on a 341 grid
     out property <string> psiphon: "M278.79,10.43l-1.6,-0.7 -208.84,-0.05c-0.93,-0.1 -1.55,0.34 -2.3,0.77 -2.27,1.3 -9.69,10.15 -11.84,12.73 -3,3.59 -5.94,7.5 -8.63,11.33 -0.91,1.3 -8.9,13.06 -8.27,13.6h82.14l-33.06,269.72c14.52,7.24 30.56,10.8 46.48,13.58 3.72,-26.25 5.16,-53 8.12,-79.43l6.11,-6.17 105.53,-0.42c10.14,-7.95 18.85,-17.48 28.36,-26.15l1.13,-3.47 22.2,-172.48c-6.95,-12.14 -16.5,-22.32 -25.52,-32.86ZM251.49,72.26l-14.78,111.91c-0.53,3.52 -3.72,5.46 -5.96,7.86l-74.88,0.44c-4.01,-0.53 -6.52,-5.79 -5.71,-9.62l14.75,-112.69c0.75,-2.72 4.37,-5.49 6.51,-7.31l73.58,-0.2c3.68,0.49 7.29,5.87 6.49,9.61Z";
     // Argo's mark (hiddify-app assets/images/argo.svg), on a 72 grid from -4.5 (its own is -5, -4)
@@ -357,6 +359,10 @@ component HintTextEdit inherits Rectangle {
     in property <bool> read-only <=> edit.read-only;
     in property <TextWrap> wrap <=> edit.wrap;
     forward-focus: edit;
+    public function copy-all() {
+        edit.select-all();
+        edit.copy();
+    }
     VerticalLayout {
         edit := TextEdit {
             accessible-placeholder-text: root.hint-text;
@@ -787,7 +793,6 @@ component PowerButton inherits Rectangle {
     // off, connecting, on, stopping
     in property <string> state;
     in property <bool> enabled: true;
-    in property <bool> allow-cancel;
     callback clicked();
     property <bool> on: state == "on";
     property <bool> busy: state == "connecting" || state == "stopping";
@@ -815,7 +820,8 @@ component PowerButton inherits Rectangle {
         enabled: root.enabled;
         mouse-cursor: pointer;
         clicked => {
-            if !root.busy || (root.allow-cancel && root.state == "connecting") { root.clicked(); }
+            // while it connects: gives up
+            if root.state != "stopping" { root.clicked(); }
         }
     }
 }
@@ -1313,13 +1319,13 @@ export component AppWindow inherits Window {
     in-out property <int> page: 0;
     in-out property <bool> menu-open: false;
     in property <string> app-version;
-    // in settings: -1 the list of sections, 0 general, 1 DNS, 2 UDP noise, 3 routing, 5 MHR, 6 inbound, 7 fragment, 8 uTLS, 9 Argo, 10 WARP, 11 Psiphon, 12 Proton, 13 the spoof, 14 DNSTT; the menu always opens the list
+    // in settings: -1 the list of sections, 0 general, 1 DNS, 2 UDP noise, 3 routing, 5 MHR, 6 inbound, 7 fragment, 8 uTLS, 9 Argo, 10 WARP, 11 Psiphon, 12 Proton, 13 the spoof, 14 DNSTT, 15 Tor; the menu always opens the list
     in-out property <int> section: -1;
     // a built-in profile's page was opened from Home's Edit: its back goes there
     in-out property <bool> argo-back-home;
     property <bool> in-section: root.page == 1 && root.section >= 0;
     // 4 is a rule of the routing page, whose back goes to the routing page
-    property <[string]> section-titles: ["GENERAL", "DNS", "UDP NOISE", "ROUTING", "RULE", "MHR", "INBOUND", "FRAGMENT", "UTLS", "ARGO", "WARP", "PSIPHON", "PROTON", "SPOOF", "DNSTT"];
+    property <[string]> section-titles: ["GENERAL", "DNS", "UDP NOISE", "ROUTING", "RULE", "MHR", "INBOUND", "FRAGMENT", "UTLS", "ARGO", "WARP", "PSIPHON", "PROTON", "SPOOF", "DNSTT", "TOR"];
 
     // home
     in property <[string]> profiles;
@@ -1466,6 +1472,20 @@ export component AppWindow inherits Window {
     callback psiphon-clear();
     callback psiphon-pin(string);
     callback psiphon-filter();
+
+    // Tor (section 15): the kind of bridge, one of the labels (0 Auto, the last the user's own lines), what is wrong with these, the
+    // bridges its service gave
+    in property <[string]> tor-bridge-labels;
+    in property <[string]> tor-exit-labels;
+    in-out property <int> tor-exit;
+    in-out property <int> tor-bridge;
+    in-out property <string> tor-lines;
+    in property <string> tor-wrong;
+    in property <string> tor-fetched;
+    in property <bool> tor-busy;
+    in property <string> tor-error;
+    callback tor-changed();
+    callback tor-get();
 
     // Home's quick settings (src/store.rs Chain): one hop around the profile that connects, extra security
     // after it or the unblocker before it. Changes call settings-changed().
@@ -1842,6 +1862,10 @@ export component AppWindow inherits Window {
                             grid: 341;
                         }
                     }
+                    if root.profile-builtin && root.profile-builtin-key == "tor": VerticalLayout {
+                        alignment: center;
+                        IconTile { icon: Icons.tor; }
+                    }
                     if root.profile-builtin && root.profile-builtin-key == "proton": VerticalLayout {
                         alignment: center;
                         IconTile { icon: Icons.proton; }
@@ -1920,7 +1944,7 @@ export component AppWindow inherits Window {
                                         clicked => {
                                             // a built-in profile is locked: its settings are its page
                                             root.page = 1;
-                                            root.section = root.profile-builtin-key == "warp" ? 10 : root.profile-builtin-key == "psiphon" ? 11 : root.profile-builtin-key == "proton" ? 12 : root.profile-builtin-key == "mhr" ? 5 : root.profile-builtin-key == "fragment" ? 7 : root.profile-builtin-key == "dnstt" ? 14 : 9;
+                                            root.section = root.profile-builtin-key == "warp" ? 10 : root.profile-builtin-key == "psiphon" ? 11 : root.profile-builtin-key == "tor" ? 15 : root.profile-builtin-key == "proton" ? 12 : root.profile-builtin-key == "mhr" ? 5 : root.profile-builtin-key == "fragment" ? 7 : root.profile-builtin-key == "dnstt" ? 14 : 9;
                                             root.argo-back-home = true;
                                         }
                                     }
@@ -2070,7 +2094,6 @@ export component AppWindow inherits Window {
                 enabled: !root.android-ui || (!root.profile-busy && (
                     root.state != "off" || (root.android-builtin ? root.android-builtin-ready : root.profiles.length > 0)
                 ));
-                allow-cancel: root.android-ui;
                 clicked => { root.toggle-connection(); }
             }
         }
@@ -2459,6 +2482,12 @@ export component AppWindow inherits Window {
                     clicked => { root.section = 6; }
                 }
                 SectionRow {
+                    title: "uTLS";
+                    icon: Icons.utls;
+                    description: root.utls-current;
+                    clicked => { root.section = 8; }
+                }
+                SectionRow {
                     title: "Fragment";
                     icon: Icons.fragment;
                     description: "ClientHello and TCP segment fragment";
@@ -2469,12 +2498,6 @@ export component AppWindow inherits Window {
                     icon: Icons.bolt;
                     description: root.spoof-on ? "On, " + root.spoof-modes[root.spoof-mode] : "A fake server name before the real one, for Argo";
                     clicked => { root.section = 13; }
-                }
-                if !root.android-ui: SectionRow {
-                    title: "uTLS";
-                    icon: Icons.utls;
-                    description: root.utls-current;
-                    clicked => { root.section = 8; }
                 }
                 SectionRow {
                     title: "UDP noise";
@@ -2502,6 +2525,12 @@ export component AppWindow inherits Window {
                     icon-grid: 341;
                     description: root.android-ui ? "Region, protocol, domain fronting" : "Region, protocol, domain fronting, its servers";
                     clicked => { root.section = 11; }
+                }
+                SectionRow {
+                    title: "Tor";
+                    icon: Icons.tor;
+                    description: "The Tor network, and bridges of every kind to it";
+                    clicked => { root.section = 15; }
                 }
                 if !root.android-ui || root.android-proton-ready: SectionRow {
                     title: "Proton";
@@ -3816,7 +3845,7 @@ export component AppWindow inherits Window {
                 if root.section == 14 && root.dnstt-tab == 0 && root.tunnel-page == "": Card {
                     title: "FROM A LINK";
                     Note {
-                        text: "SlipNet's slipnet:// and slipnet-enc:// links, WhiteDNS's stormdns://, masterdns:// and soar://, or MasterDnsVPN's client_config.toml or JSON. Each lands on its own protocol; SlipNet's SSH, VLESS, SOCKS5 and Naive in Home's configs.";
+                        text: "SlipNet's slipnet:// and slipnet-enc:// links, WhiteDNS's stormdns://, masterdns:// and soar://, or MasterDnsVPN's client_config.toml or JSON. Each lands on its own protocol, SlipNet's Tor too, which runs on Jiyu's Tor; its SSH, VLESS, SOCKS5 and Naive in Home's configs.";
                     }
                     HintTextEdit {
                         height: 84px;
@@ -4298,7 +4327,98 @@ export component AppWindow inherits Window {
                     }
                 }
                 if root.section == 10: Note {
-                    text: "To use it, pick \"WARP\" under Built in on the home page." + (root.android-ui ? "" : " The subscription and server list routes named WARP use it too.");
+                    text: "To use it, pick \"WARP\" under Built in on the home page. The subscription and server list routes named WARP use it too.";
+                }
+                if root.section == 15: Card {
+                    Field {
+                        label: "Bridge";
+                        ComboBox {
+                            model: root.tor-bridge-labels;
+                            current-index <=> root.tor-bridge;
+                            selected => { root.tor-changed(); }
+                        }
+                        Note {
+                            text: root.tor-bridge == 1 ? "Straight to Tor's own relays, where nothing blocks them." :
+                                root.tor-bridge == 2 ? "Looks like a visit to an ordinary web site." :
+                                root.tor-bridge == 3 ? "Looks like nothing at all: random bytes." :
+                                root.tor-bridge == 4 ? "Through the browsers of volunteers, by WebRTC. It needs UDP." :
+                                root.tor-bridge == 5 ? "Through a CDN, under the name of another site. Hard to block, and slow." :
+                                root.tor-bridge == 6 ? "Through addresses at internet providers where nobody is." :
+                                root.tor-bridge == 7 ? "The bridges you have, and no others." :
+                                "Tries Tor's own relays and bridges of every kind side by side, and keeps the fastest kind that gets through.";
+                        }
+                    }
+                    if root.tor-bridge == root.tor-bridge-labels.length - 1: Field {
+                        label: "Your bridges, one on a line";
+                        ListEdit {
+                            initial: root.tor-lines;
+                            placeholder: "obfs4 192.0.2.1:443 0123… cert=… iat-mode=0";
+                            edited(text) => { root.tor-lines = text; root.tor-changed(); }
+                        }
+                        if root.tor-wrong != "": Note {
+                            danger: true;
+                            text: root.tor-wrong;
+                        }
+                        Note {
+                            text: "As bridges.torproject.org or Tor's Telegram bot gives them: obfs4, webtunnel, snowflake, meek_lite, conjure, or an address and a fingerprint.";
+                        }
+                    }
+                    Field {
+                        label: "Exit country";
+                        ComboBox {
+                            model: root.tor-exit-labels;
+                            current-index <=> root.tor-exit;
+                            selected => { root.tor-changed(); }
+                        }
+                        Note {
+                            text: "Where sites see you. Most of Tor's speed is in the Netherlands, Germany, the United States, Austria, Sweden and France; elsewhere there are few exits, and they are slower.";
+                        }
+                    }
+                }
+                if root.section == 15: Card {
+                    title: "BRIDGES OF THE TOR PROJECT";
+                    HorizontalLayout {
+                        spacing: 10px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            spacing: 2px;
+                            Text {
+                                text: root.tor-busy ? "Asking for new ones…" : "Got so far";
+                                color: Theme.text;
+                                font-size: 15px;
+                                font-weight: 600;
+                            }
+                            Note {
+                                text: root.tor-fetched;
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            IconTile {
+                                icon: Icons.refresh;
+                                dim: root.tor-busy;
+                                active: tor-refresh-ta.has-hover && !root.tor-busy;
+                                tor-refresh-ta := TouchArea {
+                                    mouse-cursor: root.tor-busy ? default : pointer;
+                                    clicked => { if !root.tor-busy { root.tor-get(); } }
+                                }
+                            }
+                        }
+                    }
+                    if root.tor-error != "": Note {
+                        danger: true;
+                        text: root.tor-error;
+                    }
+                    Note {
+                        text: "They come from its own service, straight or through a CDN where that is blocked, and Tor tries them beside those built in.";
+                    }
+                }
+                if root.section == 15: Note {
+                    text: "To use it, pick \"Tor\" under Built in on the home page, or as a hop of the chain; the subscription and server list routes named Tor use it too. A site sees the address of one of Tor's exits. The first connect takes longest: it gets the list of all relays.";
+                }
+                if root.section == 15: Note {
+                    text: "Tor carries TCP only, so calls and games that need UDP do not go. For those, pick WARP with MASQUE over HTTP/2, and Tor as the chain's Unblocker.";
                 }
                 if root.section == 11: Card {
                     Field {
@@ -4511,7 +4631,7 @@ export component AppWindow inherits Window {
                             font-weight: 600;
                         }
                         Note {
-                            text: "Picked for this system on every connection: its own TLS where it can, otherwise its browser's fingerprint: Firefox on Linux.";
+                            text: "This system's own browser, for every connection: " + (root.android-ui ? "Chrome on Android." : "Firefox on Linux.");
                         }
                     }
                 }
@@ -4908,27 +5028,29 @@ export component AppWindow inherits Window {
                 text <=> root.dialog-content;
                 hint-text: "Paste here";
             }
-            Text {
+            // beside a phone's keyboard the field comes first
+            if !root.android-ui || root.height > 440px: Text {
                 text: root.android-ui ? "Paste a subscription URL, share links one per line (vless, vmess, trojan, socks, wg…), or a sing-box, Clash, WireGuard or OpenVPN config." : "A subscription link (https://… or hiddify://…), share links one per line (vless, vmess, trojan, ss, hy2, tuic, wg, ssh…), or a sing-box, Clash, WireGuard or OpenVPN config.";
                 color: Theme.muted;
                 font-size: 12px;
                 wrap: word-wrap;
             }
-            if !root.android-ui: Text {
-                text: "For a subscription link: its user agent, and the way it is downloaded";
+            if !root.android-ui || root.height > 440px: Text {
+                text: root.android-ui ? "For a subscription link: the way it is downloaded" : "For a subscription link: its user agent, and the way it is downloaded";
                 color: Theme.muted;
                 font-size: 12px;
                 wrap: word-wrap;
             }
-            if !root.android-ui: HorizontalLayout {
+            HorizontalLayout {
                 spacing: 8px;
-                HintLineEdit {
+                if !root.android-ui: HintLineEdit {
                     horizontal-stretch: 1;
                     text <=> root.dialog-user-agent;
                     hint-text: "User agent (default: Jiyu's)";
                 }
                 ComboBox {
-                    width: 120px;
+                    width: root.android-ui ? parent.width : 120px;
+                    enabled: !root.profile-busy;
                     model: root.route-labels;
                     current-index <=> root.dialog-route;
                 }

@@ -2,7 +2,7 @@
 //! DNS questions and what their answers hold; the questions spread over several resolvers. One tunnel for every
 //! connection, made again when it is over. Its server only answers, so what comes in is as fast as questions are out.
 
-mod kcp;
+pub(crate) mod kcp;
 mod noise;
 #[cfg(test)]
 mod tests;
@@ -90,6 +90,10 @@ impl PartialEq for Config {
 pub fn config(tunnel: &Value, bank: &[Resolver]) -> Result<String, String> {
     crate::tunnel_links::check(tunnel)?;
     let s = |k: &str| tunnel[k].as_str().unwrap_or("");
+    // it goes through no resolver
+    if s("protocol") == "tor" {
+        return Ok(json!({"outbounds": [crate::tunnel_links::tor(tunnel)]}).to_string());
+    }
     let balance = tunnel["balance"].as_u64().unwrap_or(8) as usize;
     let mut resolvers: Vec<SocketAddr> = Vec::new();
     for r in addresses(s("resolvers")).into_iter().chain(addresses(s("candidates"))).chain(bank.iter().map(|r| SocketAddr::new(IpAddr::V4(r.ip), 53))) {

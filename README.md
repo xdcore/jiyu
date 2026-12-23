@@ -10,8 +10,9 @@ Clash, WireGuard and OpenVPN configs); the General, DNS, Routing (LAN and Iran d
 Chocolate4U's rule-sets downloaded by the app), UDP noise and MHR settings. A profile's configs are listed
 one by one, as in v2rayNG: one is picked, edited on its own page (a field for each of its protocol's options, the
 transport's, TLS's and AmneziaWG's), and only it runs when connected.
-Subscriptions show their traffic and days left, and download with their own user agent through
-Direct, Fragment, WARP or MHR.
+Subscriptions show their traffic and days left, and download with their own user agent (Linux) through
+Direct, Fragment, WARP, Tor, DNSTT or MHR. Argo's and Psiphon's server lists and Proton's API take the same routes: Tor's
+goes by the settings of its page, DNSTT's by the tunnel picked on its own.
 
 ## The engine
 
@@ -25,6 +26,8 @@ In `service/src/wg/` and the crate `net/`, which Android shares:
 - SOCKS (4, 4a, and 5 with UDP) and HTTP proxies (CONNECT, in TLS or not)
 - DNS over UDP, TCP, TLS, QUIC, HTTPS and HTTP/3
 - Shadowsocks (AEAD and 2022, with simple-obfs, v2ray-plugin or shadow-tls), ShadowTLS 1 to 3, AnyTLS, SSH, Naive
+- Mux under VLESS, VMess, Trojan and Shadowsocks: Xray's (Mux.Cool, its UDP as XUDP) and sing-box's (h2mux, smux, yamux)
+- Tor, by its own relays or by bridges: WebTunnel, obfs4, Snowflake, meek and Conjure
 - Hysteria 1 and 2 (salamander, gecko, port hopping), TUIC, mKCP, VMess with alterId
 - AmneziaWG 1 to 3 (without its I1 to I5 where a filter drops what they look like), WireGuard with several peers,
   `warp://` and `masque://` links, OpenVPN
@@ -47,10 +50,10 @@ before switching to a built-in profile. The gear opens the selected hop's settin
 Reconnect after changing the route. The Proton server test checks the server directly.
 
 The shared Rust chain engine (`net/src/chain.rs`) takes VPN traffic through the
-two legs in order. WARP, Proton, Argo and Config can be used in either position.
+two legs in order. WARP, Proton, Argo, Tor and Config can be used in either position.
 Fragment is available as an unblocker. MHR is a web relay and can only be the
-last leg. Psiphon carries TCP only. For WARP through Psiphon use
-MASQUE HTTP/2 or Auto. For Proton through Psiphon use TCP or Stealth. If Psiphon
+last leg. Psiphon and Tor take nothing that needs UDP through them: for WARP use
+MASQUE HTTP/2 or Auto, for Proton TCP or Stealth. WARP so behind Tor carries UDP over it. If Psiphon or Tor
 is the exit, choose TCP, TLS or HTTPS for DNS. Unsupported chains return an error.
 Imported multi-hop strings are separate from this menu.
 
@@ -71,11 +74,22 @@ destination before relaying. MHR keeps its own DNS mapping.
 Linux and Android normalize share links, base64 lists, sing-box and Xray
 JSON, Clash YAML, and WireGuard and OpenVPN files with the shared importer
 in `net/src/import`. Linux also follows subscription lists and Outline
-dynamic keys over the selected download route. SlipNet's SSH, VLESS, SOCKS5 and
-NaiveProxy links are read here; its DNS tunnels' links, and those of WhiteDNS and
-MasterDnsVPN, in **Settings > DNSTT > Protocol**. Tor, OpenConnect, Snell and
-Mieru are not supported, nor is Xray's finalmask: they are left out of a list, the
-rest of which is imported.
+dynamic keys over the selected download route. SlipNet's SSH, VLESS, SOCKS5,
+NaiveProxy and Tor links are read here, and Tor's bridge lines as they are given; its DNS
+tunnels' links, and those of WhiteDNS and MasterDnsVPN, in **Settings > DNSTT > Protocol**, which takes its Tor's too.
+OpenConnect, Snell and Mieru are not supported, nor is Xray's finalmask: they are left
+out of a list, the rest of which is imported.
+
+### Tor
+
+**Built in > Tor** connects through the Tor network. Its circuits, guards and directory are the Tor Project's own
+[Arti](https://gitlab.torproject.org/tpo/core/arti); every way to it is Jiyu's. **Settings > Tor > Bridge**: Auto tries
+Tor's relays and bridges of every kind side by side, a new one every 0.4 s, and keeps the fastest kind that gets
+through; or pick one kind, or give bridges of your own. New bridges come from Tor's own service by themselves when they are
+needed, through a CDN where that is blocked. The first connect takes longest: it gets the list of all relays. Tor
+carries TCP only, a site sees the address of one of its exits, and there are no .onion sites. **Exit country** picks where that
+exit is, out of those that have some; Arti's own tables for that were 9 MB, ours is 270 KB (`vendor/tor-geoip`). SlipNet's
+links of its Tor are read in **Settings > DNSTT > Protocol**, and under **Mine**, and run on this one.
 
 ### DNS tunnels
 
@@ -98,13 +112,38 @@ server profiles are unsupported.
 
 Psiphon (`net/src/psiphon.rs`) tries many servers and ways at once, 10 a second, and keeps the first that connects:
 SSH, OSSH, TLS-OSSH, Shadowsocks, QUIC and meek straight to a server, and meek through Akamai where the servers' own
-addresses are blocked. For that the edges come from DNS, by the names the servers' entries say, and the TLS says the name
-of another site there that the filter lets through; Settings > Psiphon takes an SNI and addresses of your own instead.
+addresses are blocked, through a volunteer's device (Conduit) or by an address where nothing is (Conjure). What its servers
+say of the network (tactics) decides which of them come first. For the CDN the edges come from DNS, by the names the servers' entries say, and the TLS says the name
+of another site there that the filter lets through; Settings > Psiphon takes an SNI and addresses of your own instead. UDP goes
+over a channel that its servers have for it (`net/src/psiphon/udp.rs`; seven of eight tried carried it), but for QUIC, which is
+refused so that apps take TCP at once.
 
 How it stays light: WireGuard's packets go in batches (the TUN's and UDP's segmentation offloads); one
 thread does the work and another comes only once it is full; the apps' TCP reaches a proxy over the
 loopback, past the TUN; a connection holds a buffer only while there is something in it (`net/src/pool.rs`),
 and what ended ones leave goes back to the system.
+
+### The TCP stack
+
+On Android the apps' TCP ends in Jiyu, as everywhere does the TCP inside a tunnel of IP packets (a chain through WARP, a page
+through WireGuard). That is `net/src/stack.rs` on [smoltcp](https://github.com/smoltcp-rs/smoltcp), much of which is our own now
+(`vendor/smoltcp`, "Jiyu:"): only what a packet or a timer is for is looked at, however many connections there are; a buffer
+is memory only while bytes are in it; packets of 16 KB on the TUN; and a sender that finds a line's speed (as BBR does) and
+what was lost from what came (RACK), so that loss alone does not slow it.
+
+The apps' side, on one of the i7-13650HX's fast cores, against 9.9.38's and gVisor's as sing-box has it (2026-12-23):
+
+| | now | 9.9.38 | gVisor |
+|---|---|---|---|
+| down, MB/s | 4056 | 844 | 1271 |
+| processor for 100 MB down, ms | 25 | 118 | 78 |
+| up, MB/s | 5128 | 1174 | |
+| down beside 500 quiet connections, MB/s | 4013 | 94 | |
+| memory of a quiet connection, KB | 1.9 | 128 | 17 to 23 |
+| a byte there and back beside 8 downloads, µs | 263 | 964 | 932 |
+
+Up through a tunnel on a line of 100 Mbit/s and 100 ms, in MB/s: 3.8 where nothing is lost (Linux's own TCP 3.5), 3.25 with
+0.5 % lost (0.25 to 0.6), 2.1 with 2 % (0.11), 0.8 to 1.1 with 5 % (0.05). `service/tests/stack.sh` measures all of this.
 
 ### Against the Go core it replaced
 
@@ -162,6 +201,12 @@ one of 100 ms, where the round trips count:
 Connecting takes 0.6 s against 1 s there, a request over meek 230 ms against 440 to 546. Through the CDN on a filtered line
 (FRONTED-MEEK-CDN-OSSH, 2026-12-23): connected in 1.1 to 1.8 s against 15 to 24.5 s, 0.68 MB/s down against 0.07.
 
+Tor beside its official client, on one line (2026-12-23): from nothing 21.7 s against 37.9 s, again 2.0 s against 3.8 s, the
+same speeds. Memory there (2026-12-24), of its own: 15 MB, the exits' countries included; the official one 14 to 20 by its
+build, and 49 with its tables of countries. With a round trip of 100 ms, on a Tor network of the
+tests' own: 3 to 4.3 MB/s with either, a TLS page in 440 ms against 618. Its processor takes about as much as the official one's
+at the speeds Tor has (104 ms against 90 for a MB, on slow cores), 1.6 to 1.9 times as much at 25 MB/s.
+
 Memory while connected over WireGuard: 13 MB against 183 MB. With VMess over WebSocket and 200 connections
 open and quiet, then closed, twice: 38 then 20 MB, 21 then 17 MB (0.9.7.1: 84, 84, 151, 151). To measure:
 `service/tests/vmess.sh` (`PROXY=trojan` or `vless`, `MEMORY=1`) and `service/tests/wg.sh`, with
@@ -170,8 +215,16 @@ open and quiet, then closed, twice: 38 then 20 MB, 21 then 17 MB (0.9.7.1: 84, 8
 
 ## Build and run
 
-Needs Rust (stable), `protoc`, and Psiphon's public server list, which is not in git:
-`curl -fL -o net/src/psiphon/server_list https://s3.amazonaws.com//psiphon/web/mjr4-p23r-puwl/server_list_compressed`. On Linux it connects through its own VPN service, JiyuAdminBG on port
+Needs Rust (stable), `protoc`, and three public files that are not in git:
+
+- `net/src/psiphon/server_list`, Psiphon's servers: `curl -fL -o net/src/psiphon/server_list https://s3.amazonaws.com//psiphon/web/mjr4-p23r-puwl/server_list_compressed`
+- `net/src/psiphon/tactics`, what they say of a network: `psiphon/tactics.json` in the data folder of a Jiyu that has connected, as zlib
+- `net/src/tor/built_in`, the bridges Tor Browser has, one on a line: `https://bridges.torproject.org/moat/circumvention/builtin`
+
+Which country a Tor exit is in, `vendor/tor-geoip/src/countries`, is from the [IPFire Location database](https://location.ipfire.org/),
+under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
+
+On Linux it connects through its own VPN service, JiyuAdminBG on port
 18030, beside Hiddify's. `packaging/build-deb.sh` builds the `.deb`, whose install sets the service up (apt asks for the
 password); without it, Jiyu asks for the password at the first connect.
 

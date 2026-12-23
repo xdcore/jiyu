@@ -150,7 +150,7 @@ impl Servers {
             let result = self.p.tests.get(&s.ip);
             PsiphonServerRow {
                 ip: s.ip.as_str().into(),
-                detail: format!("{} · {}", country(&s.region), s.protocols.join(", ")).into(),
+                detail: format!("{} · {}", country(&s.region), jiyu_net::psiphon::called(&s.protocols.join(", "))).into(),
                 state: self.p.state(&s.ip).into(),
                 result: match result { Some(Ok(ms)) => format!("{ms} ms").into(), Some(Err(_)) => "✗".into(), None => "".into() },
                 error: result.and_then(|r| r.as_ref().err()).map_or("".into(), |e| e.as_str().into()),
@@ -310,13 +310,13 @@ fn set_dns(settings: &mut Value, ui: &AppWindow) {
     settings["remote-dns-address"] = ui.get_android_dns().to_string().into();
 }
 
-async fn load_argo(settings: Value, data: &Path, refresh: bool) -> Result<Remote, String> {
+async fn load_argo(mut settings: Value, data: &Path, refresh: bool) -> Result<Remote, String> {
     let files = builtin::argo_files(data);
     let current = std::fs::read_to_string(&files.list).ok().and_then(|body| Remote::parse(&body).ok());
     if !refresh && let Some(current) = current { return Ok(current) }
-    let route = settings["argo"]["fetch"]["mode"].as_str().unwrap_or_default();
-    tokio::time::timeout(Duration::from_secs(70), argo::fetch(&settings, route, &files.warp, 1, &files.list))
-        .await.map_err(|_| "Argo: server list timed out.")?
+    let route = settings["argo"]["fetch"]["mode"].as_str().unwrap_or_default().to_owned();
+    crate::tunnels::for_route(&mut settings, &route, data)?;
+    argo::fetch(&settings, &route, &files.warp, 1, &files.list).await
 }
 
 async fn argo_test(settings: &Value, remote: Option<&Remote>, id: &str) -> Result<u64, String> {

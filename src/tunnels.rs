@@ -39,6 +39,7 @@ struct Field {
 
 const KCP: &[&str] = &["dnstt", "noizdns", "vaydns"];
 const ALL: &[&str] = &["dnstt", "noizdns", "vaydns", "masterdns", "slipstream", "soar"];
+const TOR: &[&str] = &["tor"];
 /// those whose streams all end at one proxy of the server's
 const PROXY: &[&str] = &["dnstt", "noizdns", "vaydns", "slipstream"];
 const SOAR: &[&str] = &["soar"];
@@ -51,8 +52,12 @@ const fn only(f: Field, key: &'static str, value: &'static str) -> Field {
     Field { with: Some((key, value)), ..f }
 }
 
-const FIELDS: [Field; 32] = [
+const FIELDS: [Field; 36] = [
     field("name", "Name", Kind::Text, "Any name", ALL),
+    field("name", "Name", Kind::Text, "Any name", TOR),
+    field("bridge", "Bridge", Kind::Pick(&jiyu_net::tor::CHOICES), "", TOR),
+    only(field("lines", "Bridges, one on a line", Kind::Long, "obfs4 192.0.2.1:443 0123… cert=… iat-mode=0", TOR), "bridge", "custom"),
+    field("exit", "Exit country", Kind::Pick(&jiyu_net::tor::EXITS), "", TOR),
     field("domain", "Domain", Kind::Text, "t.example.com", ALL),
     field("more_domains", "More domains of the server", Kind::Text, "None", MASTER),
     field("key", "Server's public key", Kind::Long, "64 hex digits", KCP),
@@ -120,12 +125,21 @@ pub fn picked(folder: &Path) -> Result<(String, String), String> {
     Ok((format!("{} · {}", name(protocol), title(tunnel)), content))
 }
 
+/// Makes `settings` ready for a download over the fetch route `mode`: with the picked tunnel's config, where that is DNSTT's.
+pub fn for_route(settings: &mut Value, mode: &str, folder: &Path) -> Result<(), String> {
+    if mode == "dnstt" {
+        settings[jiyu_net::fetch::TUNNEL] = picked(folder)?.1.into();
+    }
+    Ok(())
+}
+
 fn name(protocol: &str) -> &'static str {
     PROTOCOLS.iter().find(|p| p.0 == protocol).map_or("DNSTT", |p| p.1)
 }
 
 fn title(tunnel: &Value) -> &str {
-    ["name", "domain"].iter().filter_map(|k| tunnel[k].as_str()).find(|s| !s.is_empty()).unwrap_or("no name")
+    let bridge = jiyu_net::tor::CHOICES.iter().find(|c| tunnel["bridge"] == c.0).map(|c| c.1);
+    ["name", "domain"].iter().filter_map(|k| tunnel[k].as_str()).find(|s| !s.is_empty()).or(bridge).unwrap_or("no name")
 }
 
 /// A value as its field shows it.
@@ -356,6 +370,34 @@ mod tests {
         assert_eq!((&taken.configs[0]["server"], &taken.configs[1]["server"], &taken.configs[1]["detour"]), (&json!("p.example"), &json!("s.example"), &taken.configs[0]["tag"]));
         let config = jiyu_net::import::parse(&json!({"outbounds": taken.configs}).to_string()).unwrap();
         assert!(config["outbounds"][1]["detour"] == config["outbounds"][0]["tag"], "{config}");
+    }
+
+    #[test]
+    fn slipnets_tor_runs_on_ours() {
+        use base64::Engine as _;
+        let b64 = |text: &str| base64::engine::general_purpose::STANDARD.encode(text);
+        let link = |said: &str| format!("slipnet://{}", b64(&["12|snowflake|My Tor|||0|5000|bbr|1080|127.0.0.1|0||||0|||22|0|127.0.0.1|0||udp|password||", &b64(said)].join("|")));
+        let line = "obfs4 192.0.2.1:443 0123456789ABCDEF0123456789ABCDEF01234567 cert=AbC/+ iat-mode=0";
+        let mut state = json!({"picked": "dnstt", "tunnels": {}});
+        for (said, expected) in [(line, json!({"bridge": "custom", "lines": line})), ("SMART", json!({"bridge": "auto"})), ("", json!({"bridge": "snowflake"}))] {
+            let taken = take(&mut state, &link(said), "").unwrap();
+            assert_eq!((taken.protocol.as_deref(), taken.said.as_str(), taken.configs.len()), (Some("tor"), "Read: Tor", 0));
+            // no resolver is asked for
+            let mut runs: Value = serde_json::from_str(&config(&state["tunnels"]["tor"], &[]).unwrap()).unwrap();
+            jiyu_net::chain::supported(&runs.to_string(), &Value::Null).unwrap();
+            let mut tor = runs["outbounds"][0].take();
+            assert_eq!((tor["type"].take(), tor["tag"].take()), ("tor".into(), "My Tor".into()));
+            tor.as_object_mut().unwrap().retain(|_, v| !v.is_null());
+            assert_eq!(tor, expected);
+        }
+        let tunnel = &mut state["tunnels"]["tor"];
+        let shown = |t: &Value| fields("tor", t).iter().map(|f| f.key.to_string()).collect::<Vec<_>>();
+        assert_eq!(shown(tunnel), ["name", "bridge", "exit"]);
+        let place = |all: &[(&str, &str)], key: &str| all.iter().position(|c| c.0 == key).unwrap().to_string();
+        assert!(set("tor", tunnel, "bridge", &place(&jiyu_net::tor::CHOICES, "custom")));
+        set("tor", tunnel, "exit", &place(&jiyu_net::tor::EXITS, "de"));
+        assert_eq!((shown(tunnel).len(), &tunnel["exit"]), (4, &json!("de")));
+        assert!(config(tunnel, &[]).is_err(), "bridges of one's own, and none are there");
     }
 
     #[test]

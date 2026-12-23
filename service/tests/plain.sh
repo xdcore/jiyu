@@ -186,8 +186,8 @@ done
 echo "--- refused"
 SETTINGS="$(settings true)" CONFIG='{"outbounds":[{"type":"socks","server":"10.99.0.1","server_port":1001,"username":"me","password":"wrong"}]}'
 check "a wrong password is the test's reason" "$probe delay | grep -q 'refused the username or password'"
-CONFIG='{"outbounds":[{"type":"tor"}]}'
-check "a removed protocol is said by name" "$probe delay | grep -q 'tor is no longer supported'"
+CONFIG='{"outbounds":[{"type":"snell"}]}'
+check "a removed protocol is said by name" "$probe delay | grep -q 'snell is no longer supported'"
 
 kill $svc 2>/dev/null || true
 wait $svc 2>/dev/null || true

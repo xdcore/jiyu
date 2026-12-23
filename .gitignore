@@ -1,4 +1,6 @@
 /target/
 /dist/
-# Psiphon's public server list, built in: README.md says where it is from
+# Psiphon's public server list and tactics, built in: README.md says where they are from
 /net/src/psiphon/server_list
+/net/src/psiphon/tactics
+net/src/tor/built_in

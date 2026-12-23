@@ -40,8 +40,8 @@ Jiyu keeps its own profiles and does not migrate Flutter settings.
    network's DNS address at connection time. Direct rules use Domestic DNS.
    The URL in **Settings → General** applies to Argo and Psiphon server tests.
    Proton tests use a DNS request inside the WireGuard tunnel.
-6. Open **Built in** and choose **WARP**, **Psiphon**, **Proton**, **MHR**,
-   **Fragment** or **Argo**. Use **⋯ → Edit** for the profile's settings and the power
+6. Open **Built in** and choose **WARP**, **Psiphon**, **Tor**, **Proton**, **MHR**,
+   **Fragment**, **DNSTT** or **Argo**. Use **⋯ → Edit** for the profile's settings and the power
    button to connect. Switch back to **Mine** to use an imported profile.
 7. For MHR, enter your Apps Script deployment ID and its key. Use **Save CA**
    and Android's security settings to install the certificate for apps that
@@ -72,7 +72,7 @@ This build routes IPv4 TCP and UDP, including DNS (default 1.1.1.1), through one
 imported config, of the same protocols as on Linux and on the same code
 (`net/src/chain.rs`). IPv6 is blocked by the VPN. The app
 UID is excluded to avoid tunnelling proxy sockets back into the VPN. Proxy host
-lookups and subscription downloads use the underlying network. Unsupported subscription protocols are skipped.
+lookups and subscription downloads, over the fetch route each has, use the underlying network. Unsupported subscription protocols are skipped.
 
 Standalone Proton and WARP VPNs enable IPv6 only if Android has an IPv6 address
 and default route, the tunnel has an IPv6 address, the MTU is at least 1280,
@@ -82,9 +82,9 @@ stays IPv4-only until a new start, and the VPN DNS listener returns empty AAAA
 answers. A dual-stack link is checked again after an internal reconnect.
 Fragment forwards TCP directly with the selected TLS settings and
 forwards UDP directly. Argo uses the shared Rust proxy engine, and MHR serves
-HTTP and HTTPS with the per-install CA and its own DNS mapping. Psiphon carries
-TCP only. Its remote DNS supports TCP, TLS and HTTPS.
-It carries plain DNS over TCP and rejects QUIC and HTTP/3 for remote DNS.
+HTTP and HTTPS with the per-install CA and its own DNS mapping. Tor carries
+TCP only, Psiphon UDP too, but for QUIC. Their remote DNS supports TCP, TLS and HTTPS;
+plain DNS goes over TCP, and QUIC and HTTP/3 are rejected for remote DNS.
 Proton's account operations use the Rust client shared with Linux and Android
 device information from Java. The WireGuard UDP, TCP and Stealth links and
 chain orchestration run in Rust. Always-on startup remains unavailable.

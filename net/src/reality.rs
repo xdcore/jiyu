@@ -138,8 +138,8 @@ where
 {
     let mut state = Box::new(State { reality: reality.clone(), key: [0; 32], hello: Vec::new(), server_hello: Vec::new() });
     let ssl = crate::tls::unverified_ssl(server_name, hello)?;
-    // SAFETY: `state` is boxed and lives until the handshake is over, after which neither is called: the
-    // first is of the hello, and the second is taken off
+    // SAFETY: `state` is boxed and lives until the handshake is over, after which both are taken off; a handshake given up on
+    // drops `tls` before it
     let state_ptr = (&raw mut *state).cast::<c_void>();
     unsafe {
         sys::SSL_set_client_hello_cb(ssl.as_ptr(), Some(client_hello), state_ptr);
@@ -148,8 +148,13 @@ where
     }
     let mut tls = TlsStream::new(ssl, stream).map_err(io::Error::other)?;
     let done = Pin::new(&mut tls).connect().await;
-    // SAFETY: the same connection
-    unsafe { sys::SSL_set_msg_callback(tls.ssl().as_ptr(), None) };
+    // SAFETY: the same connection, which outlives `state`
+    unsafe {
+        let ssl = tls.ssl().as_ptr();
+        sys::SSL_set_client_hello_cb(ssl, None, std::ptr::null_mut());
+        sys::SSL_set_msg_callback(ssl, None);
+        sys::SSL_set_msg_callback_arg(ssl, std::ptr::null_mut());
+    }
     done.map_err(|e| io::Error::other(format!("REALITY: {e}")))?;
     // shortcut: Xray's client then browses the real site a while, so as not to be told apart (its spiderX);
     // add it if servers behind such a redirection turn out to be watched

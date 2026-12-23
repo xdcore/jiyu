@@ -1,6 +1,6 @@
 use jiyu_net::{chain, config, fetch};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 /// Where an entry that goes through others keeps the config it is of.
 const CONFIG: &str = "$config";
@@ -55,13 +55,15 @@ pub fn parse(body: &str) -> Result<Vec<Value>, String> {
     Ok(list)
 }
 
-pub async fn import(input: String) -> Result<(String, Vec<Value>), String> {
+/// `mode`: the fetch route a subscription is downloaded by, with these settings, ready for it, and the app's folder.
+pub async fn import(input: String, mode: &str, settings: Value, data: &Path) -> Result<(String, Vec<Value>), String> {
     let input = input.trim();
     if !input.contains('\n') && (input.starts_with("https://") || input.starts_with("http://")) {
         let headers = [("user-agent", fetch::SUBSCRIPTION_AGENT.to_owned()), ("accept", "*/*".into())];
-        let (status, _, body) = fetch::Route::Direct(Default::default())
-            .get(input, &headers, Duration::from_secs(30)).await
-            .map_err(|_| "Subscription download failed.")?;
+        let name = fetch::ROUTES.iter().rev().find(|r| mode.starts_with(r.0)).map_or("Direct", |r| r.1);
+        let route = fetch::Route::open(&settings, mode, &data.join("warp.json")).await.map_err(|e| format!("{name}: {e}"))?;
+        let (status, _, body) = route.get(input, &headers, Duration::from_secs(30)).await
+            .map_err(|_| if name == "Direct" { "Subscription download failed.".into() } else { format!("Subscription download through {name} failed.") })?;
         if !(200..300).contains(&status) {
             return Err(format!("Subscription returned HTTP {status}."));
         }
@@ -124,7 +126,7 @@ mod tests {
     #[ignore]
     async fn panel_response() {
         let input = std::fs::read_to_string(std::env::var("LINKS").unwrap()).unwrap();
-        let (_, list) = import(input).await.unwrap();
+        let (_, list) = import(input, "", Value::Null, Path::new("")).await.unwrap();
         let mut xhttp = 0;
         for o in &list {
             if o["transport"]["type"] == "xhttp" {

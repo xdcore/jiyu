@@ -387,7 +387,7 @@ impl Ranges {
 
 /// Numbers that got no answer, the greatest first, as many as there is room for; those said.
 fn lost(all: &BTreeSet<u64>, room: usize) -> (Vec<u8>, Vec<u64>) {
-    let (mut body, mut said) = (Vec::new(), Vec::new());
+    let (mut body, mut said) = (Vec::new(), Vec::<u64>::new());
     for &n in all.iter().rev().take(32) {
         let mut one = Vec::new();
         put(&mut one, said.last().map_or(n, |before| before - n - 1));

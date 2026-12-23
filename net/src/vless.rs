@@ -96,6 +96,7 @@ impl Client {
             request.push(0);
         }
         match (udp, self.vision()) {
+            (false, _) if crate::mux::is_cool(target) => request.push(3),
             (false, _) | (true, false) => {
                 request.push(if udp { 2 } else { 1 });
                 vmess::address(&mut request, target)?;

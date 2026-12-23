@@ -121,10 +121,20 @@ fn read_text(input: &str) -> Result<Profile, String> {
     if wireguard::is_openvpn(input) {
         return single(wireguard::openvpn(input, "", "", "")?);
     }
+    if let Some(tor) = bridges(input) {
+        return single(tor);
+    }
     if let Some(value) = structured::document(input)? {
         return structured::parse(value);
     }
     link::parse(input)
+}
+
+/// Lines of Tor's bridges, as its bot or its site gives them: Tor by these.
+fn bridges(input: &str) -> Option<Value> {
+    let lines: Vec<&str> = input.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let bridge = |l: &&str| l.parse::<crate::tor::bridges::Line>().is_ok_and(|b| !b.ids.is_empty() || !b.args.is_empty());
+    (!lines.is_empty() && lines.iter().all(bridge)).then(|| json!({"type": "tor", "tag": "Tor", "bridge": "custom", "lines": lines.join("\n")}))
 }
 
 fn single(mut endpoint: Value) -> Result<Profile, String> {
@@ -243,15 +253,32 @@ mod tests {
 
     #[test]
     fn removed_protocols_are_left_out() {
-        for link in ["dnst://a.test/dnstt/socks?pubkey=k", "dnstt://a.test?pubkey=k", "masterdns://a.test?key=k", "soar://a.test?pk=k", "tor://", "snell://k@a.test:1", "mierus://u:p@a.test?port=1&protocol=TCP"] {
+        for link in ["dnst://a.test/dnstt/socks?pubkey=k", "dnstt://a.test?pubkey=k", "masterdns://a.test?key=k", "soar://a.test?pk=k", "snell://k@a.test:1", "mierus://u:p@a.test?port=1&protocol=TCP"] {
             assert!(parse(link).is_err(), "{link}");
         }
-        let mixed = r#"{"endpoints":[{"type":"openconnect","tag":"oc"}],"outbounds":[{"type":"tor","tag":"t"},{"type":"dnstt","tag":"d"},{"type":"socks","tag":"s","server":"a.test","server_port":1}]}"#;
+        let mixed = r#"{"endpoints":[{"type":"openconnect","tag":"oc"}],"outbounds":[{"type":"snell","tag":"t"},{"type":"dnstt","tag":"d"},{"type":"socks","tag":"s","server":"a.test","server_port":1}]}"#;
         let parsed = parse(mixed).unwrap();
         assert_eq!((parsed["outbounds"].as_array().unwrap().len(), parsed.get("endpoints")), (1, None));
         // Xray's way to write Hysteria 2's obfs, which is no mask of its own here
         let hy2 = parse(r#"hy2://p@h.test:443?fm={"udp":[{"type":"salamander","settings":{"password":"o"}}]}"#).unwrap();
         assert_eq!((&hy2["outbounds"][0]["obfs"], hy2["outbounds"][0].get("finalmask")), (&json!({"type": "salamander", "password": "o"}), None));
+    }
+
+    #[test]
+    fn bridges_of_tors_as_they_are_given() {
+        let fp = "0123456789ABCDEF0123456789ABCDEF01234567";
+        let (one, two) = (format!("obfs4 192.0.2.1:443 {fp} cert=AbC/+ iat-mode=0"), format!("192.0.2.2:9001 {fp}"));
+        let read = |text: &str| parse(text).map(|p| p["outbounds"].clone());
+        let made = read(&format!("\n  {one}\r\n\n{two}\n")).unwrap();
+        assert_eq!((&made[0]["type"], &made[0]["bridge"], &made[0]["lines"], made.as_array().unwrap().len()), (&json!("tor"), &json!("custom"), &json!(format!("{one}\n{two}")), 1));
+        crate::chain::supported(&json!({"outbounds": made}).to_string(), &json!({})).unwrap();
+        assert_eq!(read(&format!("Bridge {one}")).unwrap()[0]["lines"], format!("Bridge {one}"));
+        // an address alone is none, nor is text around one
+        for text in ["192.0.2.2:9001", &format!("Here are your bridges:\n{one}")] {
+            assert!(read(text).is_err(), "{text}");
+        }
+        // sing-box's Tor, whose program is not ours
+        assert_eq!(read(r#"{"outbounds":[{"type":"tor","tag":"t"}]}"#).unwrap()[0]["type"], "tor");
     }
 
     /// Every kind of link and Clash proxy makes what the engine runs.

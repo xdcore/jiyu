@@ -288,7 +288,7 @@ pub async fn probe(
     socket.connect(peer).await.map_err(|e| e.to_string())?;
     let mut index = [0u8; 4];
     let _ = getrandom::fill(&mut index);
-    let mut tunn = Tunn::new(StaticSecret::from(*private), PublicKey::from(*peer_key), None, None, u32::from_le_bytes(index) >> 8, None).map_err(|e| e.to_string())?;
+    let mut tunn = Tunn::new(StaticSecret::from(*private), PublicKey::from(*peer_key), None, None, u32::from_le_bytes(index) >> 8, None);
     let attempt = async {
         if let Some(noise) = noise {
             for (packet, delay) in noise.build() {
@@ -386,7 +386,7 @@ mod tests {
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let address = socket.local_addr().unwrap();
         tokio::spawn(async move {
-            let mut tunn = Tunn::new(StaticSecret::from(server), PublicKey::from(&StaticSecret::from(client)), None, None, 9, None).unwrap();
+            let mut tunn = Tunn::new(StaticSecret::from(server), PublicKey::from(&StaticSecret::from(client)), None, None, 9, None);
             let (mut buf, mut out) = (vec![0u8; 2048], vec![0u8; 2048]);
             loop {
                 let (n, from) = socket.recv_from(&mut buf).await.unwrap();
