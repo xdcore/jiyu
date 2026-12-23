@@ -292,7 +292,11 @@ impl Proton {
                     self.picked_port_from(ui, &state), &ui.get_proton_server_name());
                 match next {
                     Next::Connect(mut settings) => {
-                        let proton = options(servers(&state.servers), text(&state.account, "picked"), text(&state.account, "physical"));
+                        let picked = text(&state.account, "picked");
+                        let mut proton = options(servers(&state.servers), picked, text(&state.account, "physical"));
+                        // for the notification, and for a connect without the app while the certificate lasts
+                        proton["name"] = servers(&state.servers).iter().find(|s| text(s, "id") == picked).map_or(Value::Null, |s| s["name"].clone());
+                        proton["until"] = reply["expiration_time"].clone();
                         drop(state);
                         self.save(ui);
                         settings["proton"] = proton;

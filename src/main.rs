@@ -3,6 +3,7 @@ mod captcha;
 mod configs;
 mod core;
 mod fetch;
+mod form;
 mod logs;
 mod mhr_ca;
 mod pings;
@@ -27,7 +28,9 @@ use crate::core::hcommon::Empty;
 use crate::core::hcore::{ConnectionInfo, CoreStates, LogRequest};
 use crate::core::{Core, ServiceClient};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use tokio::task::JoinHandle;
 
@@ -543,36 +546,36 @@ fn main() -> Result<(), slint::PlatformError> {
             show_profiles(&weak.unwrap(), &p);
         }
     });
-    // the config the page shows, by its place among the selected profile's configs
-    let editing_config: Arc<Mutex<usize>> = Arc::default();
+    // the config the page shows: its profile, and its place there
+    let editing_config: Rc<Cell<(usize, usize)>> = Rc::default();
     ui.on_edit_config({
         let (weak, profiles, editing_config) = (ui.as_weak(), profiles.clone(), editing_config.clone());
         move |i| {
-            *editing_config.lock().unwrap() = i.max(0) as usize;
-            show_config(&weak.unwrap(), &profiles.lock().unwrap(), i.max(0) as usize);
+            let p = profiles.lock().unwrap();
+            let (at, i) = (p.selected, i.max(0) as usize);
+            let Some(item) = p.items.get(at) else { return };
+            let Some(&e) = configs::entries(&item.parsed).get(i) else { return };
+            editing_config.set((at, i));
+            form::open(&weak.unwrap(), configs::get(&item.parsed, e));
         }
     });
-    ui.on_config_field_edited({
-        let (weak, profiles, editing_config) = (ui.as_weak(), profiles.clone(), editing_config.clone());
-        move |field, text| {
-            let ui = weak.unwrap();
+    form::bind(&ui, {
+        let profiles = profiles.clone();
+        move |ui, was, config| {
             let mut p = profiles.lock().unwrap();
-            let s = p.selected;
-            let Some(item) = p.items.get_mut(s) else { return };
-            let Some(&e) = configs::entries(&item.parsed).get(*editing_config.lock().unwrap()) else { return };
-            let config = &mut item.parsed[e.list][e.index];
-            let Some(f) = configs::fields(config).get(field.max(0) as usize).cloned() else { return };
-            // a number that does not read as one waits, shown, until it does
-            match configs::set(config, &f, &text) {
-                Ok(()) => {
-                    ui.set_config_error("".into());
-                    if let Err(e) = store::save_profiles(&p) {
-                        ui.set_config_error(format!("Could not save: {e}").into());
-                    }
-                    show_configs(&ui, p.items.get(s));
-                }
-                Err(e) => ui.set_config_error(e.into()),
+            let (at, i) = editing_config.get();
+            let item = p.items.get_mut(at).ok_or("The profile is gone.")?;
+            let e = *configs::entries(&item.parsed).get(i).filter(|e| configs::get(&item.parsed, **e) == was).ok_or(form::GONE)?;
+            let mut parsed = item.parsed.clone();
+            configs::replace(&mut parsed, e, config);
+            jiyu_net::chain::supported(&configs::single(&parsed, e).to_string(), &serde_json::Value::Null)?;
+            item.parsed = parsed;
+            store::save_profiles(&p).map_err(|e| format!("Could not save: {e}"))?;
+            show_configs(ui, p.items.get(at));
+            if ui.get_state() == "on" {
+                ui.set_message("Saved. Connect again to use it.".into());
             }
+            Ok(())
         }
     });
     ui.on_mhr_new_key({
@@ -1077,21 +1080,6 @@ fn picked_content(p: &store::Profile) -> String {
     }
 }
 
-/// Fills the config page with config i of the selected profile.
-fn show_config(ui: &AppWindow, p: &store::Profiles, i: usize) {
-    let Some(item) = p.items.get(p.selected) else { return };
-    let Some(&e) = configs::entries(&item.parsed).get(i) else { return };
-    let c = configs::get(&item.parsed, e);
-    ui.set_config_title(configs::name(c).into());
-    ui.set_config_summary(configs::summary(c).into());
-    ui.set_config_error("".into());
-    let fields: Vec<ConfigFieldItem> = configs::fields(c)
-        .into_iter()
-        .map(|f| ConfigFieldItem { path: f.path.into(), text: f.text.into(), kind: f.kind.into() })
-        .collect();
-    ui.set_config_fields(ModelRc::new(VecModel::from(fields)));
-}
-
 /// The rule-set files the routing page lists, with the one being downloaded and its part done.
 fn show_rule_sets(ui: &AppWindow, urls: &[String], active: Option<(&str, Option<f32>)>, failures: &HashMap<String, String>) {
     let rows: Vec<RuleSetRow> = urls
@@ -1458,10 +1446,7 @@ fn show_warp_psiphon(ui: &AppWindow, s: &store::Settings) {
     ui.set_psiphon_region(psiphon::REGIONS.iter().position(|r| r.0 == p.region).unwrap_or(0) as i32);
     ui.set_psiphon_protocol_labels(strings(std::iter::once("Auto").chain(psiphon::PROTOCOLS).map(String::from).collect()));
     ui.set_psiphon_protocol(psiphon::PROTOCOLS.iter().position(|&x| x == p.protocol).map_or(0, |i| i as i32 + 1));
-    ui.set_psiphon_conduit(p.conduit_pairing_id.as_str().into());
     ui.set_psiphon_route(profile::ROUTES.iter().position(|r| r.0 == p.fetch_route).unwrap_or(0) as i32);
-    let cdns: Vec<PsiphonCdn> = psiphon::CDNS.iter().map(|c| PsiphonCdn { name: c.1.into(), on: p.cdns.iter().any(|x| x == c.0) }).collect();
-    ui.set_psiphon_cdns(ModelRc::new(VecModel::from(cdns)));
     ui.set_psiphon_edges(p.edges.as_str().into());
     ui.set_psiphon_names(p.server_names.as_str().into());
 }
@@ -1497,10 +1482,7 @@ fn read_warp_psiphon(ui: &AppWindow, s: &mut store::Settings) {
     let p = &mut s.psiphon;
     p.region = psiphon::REGIONS.get(ui.get_psiphon_region() as usize).map_or("AUTO", |r| r.0).into();
     p.protocol = usize::try_from(ui.get_psiphon_protocol() - 1).ok().and_then(|i| psiphon::PROTOCOLS.get(i)).map_or("", |x| x).into();
-    p.conduit_pairing_id = ui.get_psiphon_conduit().trim().to_string();
     p.fetch_route = profile::ROUTES.get(ui.get_psiphon_route() as usize).map_or("", |r| r.0).into();
-    let cdns = ui.get_psiphon_cdns();
-    p.cdns = psiphon::CDNS.iter().enumerate().filter(|(i, _)| cdns.row_data(*i).is_some_and(|c| c.on)).map(|(_, c)| c.0.to_string()).collect();
     p.edges = ui.get_psiphon_edges().trim().to_string();
     p.server_names = ui.get_psiphon_names().trim().to_string();
 }
@@ -1580,18 +1562,6 @@ fn psiphon_callbacks(ui: &AppWindow, settings: &Arc<Mutex<store::Settings>>, sta
         let (weak, settings, state) = all();
         move || refresh_psiphon(&weak.unwrap(), &state, &settings)
     });
-    ui.on_psiphon_cdn_toggled({
-        let weak = ui.as_weak();
-        move |i, on| {
-            let ui = weak.unwrap();
-            let cdns = ui.get_psiphon_cdns();
-            if let Some(mut c) = cdns.row_data(i as usize) {
-                c.on = on;
-                cdns.set_row_data(i as usize, c);
-            }
-            ui.invoke_settings_changed();
-        }
-    });
 }
 
 /// Reads the list file the app got, off the UI thread.
@@ -1636,9 +1606,9 @@ fn psiphon_test(weak: &Weak<AppWindow>, settings: &Arc<Mutex<store::Settings>>, 
     let (weak, settings, state) = (weak.clone(), settings.clone(), state.clone());
     tokio::spawn(async move {
         let tested: Arc<serde_json::Value> = Arc::new(serde_json::from_str(&psiphon::with_list(now.clone()).core_json(false)).unwrap_or_default());
-        let tunnel = move |ip: String, slot: usize| {
+        let tunnel = move |ip: String| {
             let settings = tested.clone();
-            async move { psiphon::delay(&settings, &ip, slot).await }
+            async move { psiphon::delay(&settings, &ip).await }
         };
         let done = {
             let (weak, state, settings) = (weak.clone(), state.clone(), settings.clone());

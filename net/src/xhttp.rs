@@ -563,7 +563,7 @@ impl Outbound {
             Conn::H2 { sender, .. } => {
                 let mut sender = sender.clone().ready().await.map_err(other)?;
                 let (answer, send) = sender.send_request(request.h2(config)?, !streams).map_err(other)?;
-                (Box::new(H2Down { answer: Some(answer), receive: None, data: Bytes::new() }), Box::new(H2Up(send)))
+                (Box::new(H2Down::new(answer)), Box::new(H2Up(send)))
             }
             Conn::H3 { conn, .. } => {
                 let (mut send, receive) = conn.open_bi().await.map_err(other)?;
@@ -571,7 +571,7 @@ impl Outbound {
                 if !streams {
                     let _ = send.finish();
                 }
-                (Box::new(H3Down { io: receive, read: Buffer::default(), left: 0, answered: false }), Box::new(H3Up { io: send, out: Buffer::default() }))
+                (Box::new(H3Down::new(receive)), Box::new(H3Up { io: send, out: Buffer::default() }))
             }
         };
         Ok(Opened { down, up: streams.then_some(up), running: Some(running) })
@@ -834,17 +834,29 @@ enum Left {
 }
 
 /// An HTTP/1.1 answer's body.
-struct Answer<R> {
+pub(crate) struct Answer<R> {
     io: R,
     read: Buffer,
     left: Left,
     /// the server keeps the connection
     keeps: bool,
+    /// what its head sets, "name=value"
+    pub cookie: Option<String>,
 }
 
 impl<R> Answer<R> {
-    fn new(io: R) -> Answer<R> {
-        Answer { io, read: Buffer::default(), left: Left::Head, keeps: true }
+    pub fn new(io: R) -> Answer<R> {
+        Answer { io, read: Buffer::default(), left: Left::Head, keeps: true, cookie: None }
+    }
+
+    /// Whether its head came.
+    pub fn answered(&self) -> bool {
+        self.left != Left::Head
+    }
+
+    /// Goes on to the answer after it.
+    pub fn next(&mut self) {
+        self.left = Left::Head;
     }
 
     /// Whether the connection, its answer read, is good for another request.
@@ -865,10 +877,12 @@ impl<R> Answer<R> {
             if status.starts_with('1') {
                 return Ok(true);
             }
-            if status != "200" {
+            if status != "200" && status != "206" {
                 return Err(refused(&status));
             }
-            let of = |name: &str| head.lines().skip(1).filter_map(|l| l.split_once(':')).find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_lowercase());
+            let field = |name: &str| head.lines().skip(1).filter_map(|l| l.split_once(':')).find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim());
+            let of = |name: &str| field(name).map(str::to_lowercase);
+            self.cookie = field("set-cookie").map(cookie);
             self.keeps = of("connection").is_none_or(|c| c != "close");
             self.left = if of("transfer-encoding").is_some_and(|t| t.contains("chunked")) {
                 Left::Chunk
@@ -894,6 +908,11 @@ impl<R> Answer<R> {
         }
         Ok(true)
     }
+}
+
+/// What a Set-Cookie sets.
+fn cookie(field: &str) -> String {
+    field.split(';').next().unwrap_or_default().trim().to_string()
 }
 
 fn refused(status: &str) -> io::Error {
@@ -963,11 +982,16 @@ pub(crate) struct H2Down {
     answer: Option<h2::client::ResponseFuture>,
     receive: Option<h2::RecvStream>,
     data: Bytes,
+    pub cookie: Option<String>,
 }
 
 impl H2Down {
     pub fn new(answer: h2::client::ResponseFuture) -> H2Down {
-        H2Down { answer: Some(answer), receive: None, data: Bytes::new() }
+        H2Down { answer: Some(answer), receive: None, data: Bytes::new(), cookie: None }
+    }
+
+    pub fn answered(&self) -> bool {
+        self.answer.is_none()
     }
 }
 
@@ -977,9 +1001,10 @@ impl AsyncRead for H2Down {
         if let Some(answer) = &mut s.answer {
             let response = ready!(Pin::new(answer).poll(cx)).map_err(broken)?;
             s.answer = None;
-            if response.status() != 200 {
+            if response.status() != 200 && response.status() != 206 {
                 return Poll::Ready(Err(refused(response.status().as_str())));
             }
+            s.cookie = response.headers().get("set-cookie").and_then(|c| c.to_str().ok()).map(cookie);
             s.receive = Some(response.into_body());
         }
         while s.data.is_empty() {
@@ -1068,12 +1093,13 @@ pub(crate) struct H3Down {
     read: Buffer,
     /// what is left of the DATA frame
     left: u64,
-    answered: bool,
+    pub answered: bool,
+    pub cookie: Option<String>,
 }
 
 impl H3Down {
     pub fn new(io: quinn::RecvStream) -> H3Down {
-        H3Down { io, read: Buffer::default(), left: 0, answered: false }
+        H3Down { io, read: Buffer::default(), left: 0, answered: false, cookie: None }
     }
 }
 
@@ -1102,8 +1128,12 @@ impl AsyncRead for H3Down {
                 let length = usize::try_from(length).ok().filter(|n| *n <= HEAD).ok_or_else(|| other("an HTTP/3 frame too long"))?;
                 if there.len() >= a + b + length {
                     if kind == h3::HEADERS && !s.answered {
-                        match h3::status(&there[a + b..a + b + length]) {
-                            Some(200) => s.answered = true,
+                        let head = &there[a + b..a + b + length];
+                        match h3::status(head) {
+                            Some(200 | 206) => {
+                                s.answered = true;
+                                s.cookie = h3::fields(head).and_then(|f| f.into_iter().find(|(name, _)| name == "set-cookie")).map(|(_, value)| cookie(&value));
+                            }
                             Some(100..=199) => {}
                             status => return Poll::Ready(Err(refused(&status.map_or("with no status".into(), |s| s.to_string())))),
                         }

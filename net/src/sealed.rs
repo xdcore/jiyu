@@ -104,7 +104,7 @@ impl Key {
 }
 
 /// A new X25519 pair: public, private.
-fn x25519() -> ([u8; 32], [u8; 32]) {
+pub(crate) fn x25519() -> ([u8; 32], [u8; 32]) {
     let (mut public, mut private) = ([0u8; 32], [0u8; 32]);
     // SAFETY: two arrays of 32 bytes
     unsafe { sys::X25519_keypair(public.as_mut_ptr(), private.as_mut_ptr()) };

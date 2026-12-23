@@ -29,9 +29,9 @@ pub fn chain_modes(status: &str) -> &'static [(&'static str, &'static str)] {
 }
 use crate::{
     argo, dns, fragment::Tricks, masque::Ech, mhr::Dial, openvpn, packet,
-    proxy::{self, Fixed},
+    proxy::{self, Fixed}, psiphon,
     relay::{self, Target},
-    stack::Stack, tun::UdpFlow, v2ray::Outbound, warp_link::{self, Packets},
+    stack::Stack, tun::UdpFlow, v2ray::{Outbound, Transport}, warp_link::{self, Packets},
 };
 use serde_json::Value;
 use std::{
@@ -253,22 +253,18 @@ impl IpLink {
     }
 }
 
-/// Psiphon's opener: the proxy it goes through, and the region a profile's own entry asks for.
-pub type External = Arc<
-    dyn Fn(
-        Option<String>,
-        Option<String>,
-    ) -> std::pin::Pin<
-            Box<dyn Future<Output = Result<Dial, String>> + Send>,
-        > + Send + Sync,
->;
+/// Who is told what happens in it, with the level it has (0 trace to 4 error).
+pub type Log = Arc<dyn Fn(i32, String) + Send + Sync>;
+/// Nobody.
+pub fn quiet() -> Log {
+    Arc::new(|_, _| {})
+}
 enum Leg {
     Direct(dns::Ways),
     Fragment(Hop, Tricks),
     Fixed(relay::Client, Outbound),
     Argo(Arc<argo::Session>),
     Ip(IpLink),
-    Psiphon(Dial),
 }
 #[derive(Clone)]
 pub struct Hop(Arc<Leg>);
@@ -277,7 +273,19 @@ fn other(e: impl ToString) -> io::Error {
 }
 impl Hop {
     pub(crate) fn plain() -> Self {
-        Self(Arc::new(Leg::Direct(dns::Ways::plain())))
+        Self::direct(dns::Ways::plain())
+    }
+    /// No hop at all: sockets of `ways`.
+    pub fn direct(ways: dns::Ways) -> Self {
+        Self(Arc::new(Leg::Direct(ways)))
+    }
+    /// The sockets of this device, when it is none.
+    pub(crate) fn here(&self) -> Option<&dns::Udp> {
+        match &*self.0 {
+            Leg::Direct(ways) => Some(&ways.udp),
+            Leg::Fragment(parent, _) => parent.here(),
+            _ => None,
+        }
     }
     /// The proxy it is, when it is one.
     pub(crate) fn parts(&self) -> Option<(&relay::Client, &Outbound)> {
@@ -289,7 +297,6 @@ impl Hop {
     }
     pub fn tcp_only(&self) -> bool {
         match &*self.0 {
-            Leg::Psiphon(_) => true,
             Leg::Fixed(client, _) => client.tcp_only(),
             Leg::Fragment(parent, _) => parent.tcp_only(),
             _ => false,
@@ -316,10 +323,6 @@ impl Hop {
                 let mut out = (w.tcp)(to).await?;
                 tokio::io::copy_bidirectional(&mut stream, &mut out).await?;
             }
-            Leg::Psiphon(d) => {
-                let mut out = d(to).await?;
-                tokio::io::copy_bidirectional(&mut stream, &mut out).await?;
-            }
             _ => unreachable!(),
         }
         Ok(())
@@ -327,9 +330,6 @@ impl Hop {
     pub fn dial(&self) -> Dial {
         if let Leg::Direct(w) = &*self.0 {
             return w.tcp.clone();
-        }
-        if let Leg::Psiphon(d) = &*self.0 {
-            return d.clone();
         }
         let hop = self.clone();
         Arc::new(move |to| {
@@ -508,24 +508,24 @@ pub async fn tcp_pair() -> io::Result<(TcpStream, TcpStream)> {
 pub struct Chain {
     pub exit: Hop,
     first: Hop,
-    _bridges: Vec<Bridge>,
 }
 impl Chain {
     pub fn fragment(ways: dns::Ways, tricks: Tricks) -> Arc<Self> {
         let first = Hop(Arc::new(Leg::Direct(ways)));
         let exit = Hop(Arc::new(Leg::Fragment(first.clone(), tricks)));
-        Arc::new(Self { first, exit, _bridges: vec![] })
+        Arc::new(Self { first, exit })
     }
     pub async fn open(
         plan: &Plan,
         ways: dns::Ways,
         data: &Path,
-        psiphon: Option<External>,
+        log: Log,
     ) -> Result<Arc<Self>, String> {
         let [direct, remote] = dns::Client::both(&plan.settings, &ways)?;
         let servers = [remote, direct];
+        // a test without the app's folder keeps nothing
+        let folder = (!data.as_os_str().is_empty()).then(|| data.join("psiphon"));
         let raw = Hop(Arc::new(Leg::Direct(ways)));
-        let mut bridges = Vec::new();
         let mut first = raw.clone();
         let mut last = raw;
         for (i, key) in [&plan.first, &plan.last].into_iter().filter(|key| !key.is_empty()).enumerate() {
@@ -544,6 +544,8 @@ impl Chain {
                 "profile" => {
                     let entries = crate::config::hops(&plan.config)?;
                     let mut leg = None;
+                    // one WARP through another is a device of its own: its server knows each by its key
+                    let mut warps = nested && plan.first.starts_with("warp");
                     for entry in entries.iter().rev() {
                         let inner = nested || leg.is_some();
                         if let Some(leg) = leg.take() {
@@ -557,16 +559,14 @@ impl Chain {
                                 Leg::Ip(IpLink::new(link, mtu))
                             }
                             Kind::Ip => {
-                                let place = warp_link::Place { hop: first.clone(), settings: Arc::new(s.clone()), servers: servers.clone(), store: data.join("warp.json"), nested: inner };
+                                let store = data.join(if warps { "warp-inner.json" } else { "warp.json" });
+                                warps |= entry["type"] != "wireguard";
+                                let place = warp_link::Place { hop: first.clone(), settings: Arc::new(s.clone()), servers: servers.clone(), store, nested: inner, log: log.clone() };
                                 Leg::Ip(IpLink::new(warp_link::endpoint(entry, place).await?, warp_link::endpoint_mtu(entry, &s)?))
                             }
                             Kind::Psiphon => {
-                                let open = psiphon.as_ref().ok_or("Psiphon is unavailable")?;
-                                if inner {
-                                    bridges.push(Bridge::start(first.clone(), servers.clone()).await.map_err(other_string)?);
-                                }
-                                let region = entry["egress_region"].as_str().unwrap_or("").to_string();
-                                Leg::Psiphon(open(bridges.last().filter(|_| inner).map(|b| b.url.clone()), Some(region)).await?)
+                                let place = psiphon::Place { hop: first.clone(), servers: servers.clone(), data: folder.clone(), nested: inner, log: log.clone() };
+                                psiphon(&s, entry["egress_region"].as_str(), place).await?
                             }
                             Kind::Proxy => {
                                 let fixed = proxy::outbound(entry, &s)?;
@@ -636,11 +636,8 @@ impl Chain {
                     }).await?
                 }
                 "psiphon" => {
-                    let open = psiphon.as_ref().ok_or("Psiphon is unavailable")?;
-                    if nested {
-                        bridges.push(Bridge::start(first.clone(), servers.clone()).await.map_err(other_string)?);
-                    }
-                    Leg::Psiphon(open(bridges.last().filter(|_| nested).map(|b| b.url.clone()), None).await?)
+                    let inner = nested && plan.first != "fragment";
+                    psiphon(&s, None, psiphon::Place { hop: first.clone(), servers: servers.clone(), data: folder.clone(), nested: inner, log: log.clone() }).await?
                 }
                 "mhr" if nested => continue,
                 _ => return Err(format!("Unsupported chain profile: {key}")),
@@ -654,7 +651,6 @@ impl Chain {
             Arc::new(Self {
                 first,
                 exit: last,
-                _bridges: bridges,
             }),
         )
     }
@@ -697,86 +693,11 @@ async fn outbound(
     way.udp_noise = crate::noise::from_settings(s)?.map(Arc::new);
     Ok(way)
 }
-fn other_string(e: io::Error) -> String {
-    e.to_string()
-}
-/// Only Psiphon needs a SOCKS adapter. A random password protects the loopback listener.
-struct Bridge {
-    url: String,
-    task: tokio::task::JoinHandle<()>,
-}
-impl Drop for Bridge {
-    fn drop(&mut self) {
-        self.task.abort()
-    }
-}
-impl Bridge {
-    async fn start(hop: Hop, servers: [Arc<dns::Client>; 2]) -> io::Result<Self> {
-        let l = TcpListener::bind("127.0.0.1:0").await?;
-        let mut random = [0; 24];
-        getrandom::fill(&mut random).map_err(other)?;
-        let key: String = random.iter().map(|x| format!("{x:02x}")).collect();
-        let url = format!("socks5://jiyu:{key}@{}", l.local_addr() ?);
-        let task = tokio::spawn(async move {
-            let mut peers = tokio::task::JoinSet::new();
-            loop {
-                tokio::select! {
-                    accepted = l.accept(), if peers.len() < 256 => {
-                        let Ok((mut sock, _)) = accepted else { break };
-                        let (key, hop, servers) = (key.clone(), hop.clone(), servers.clone());
-                        peers.spawn(async move {
-                            let Ok(Ok(to)) = tokio::time::timeout(Duration::from_secs(15), socks_target(&mut sock, &key, &servers)).await else { return };
-                            if sock.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.is_ok() {
-                                let _ = hop.tcp(sock, to).await;
-                            }
-                        });
-                    }
-                    _ = peers.join_next(), if !peers.is_empty() => {}
-                }
-            }
-        });
-        Ok(Self { url, task })
-    }
-}
-async fn sized(s: &mut TcpStream) -> io::Result<Vec<u8>> {
-    let mut b = vec![0; s.read_u8().await? as usize];
-    s.read_exact(&mut b).await?;
-    Ok(b)
-}
-async fn socks_target(
-    s: &mut TcpStream,
-    key: &str,
-    servers: &[Arc<dns::Client>; 2],
-) -> io::Result<SocketAddr> {
-    if s.read_u8().await? != 5 || !sized(s).await?.contains(&2) {
-        return Err(other("SOCKS authentication required"));
-    }
-    s.write_all(&[5, 2]).await?;
-    if s.read_u8().await? != 1 || sized(s).await? != b"jiyu"
-        || sized(s).await? != key.as_bytes()
-    {
-        return Err(other("Invalid SOCKS credentials"));
-    }
-    s.write_all(&[1, 0]).await?;
-    let mut h = [0; 4];
-    s.read_exact(&mut h).await?;
-    if h[..3] != [5, 1, 0] {
-        return Err(other("Expected CONNECT"));
-    }
-    let ip = match h[3] {
-        1 => IpAddr::V4(s.read_u32().await?.into()),
-        4 => IpAddr::V6(s.read_u128().await?.into()),
-        3 => {
-            let name = String::from_utf8(sized(s).await?).map_err(other)?;
-            *dns::lookup(servers, &name)
-                .await
-                .map_err(other)?
-                .first()
-                .ok_or_else(|| other("No address"))?
-        }
-        _ => return Err(other("Invalid address")),
-    };
-    Ok(SocketAddr::new(ip, s.read_u16().await?))
+/// Psiphon's leg: it dials by itself.
+async fn psiphon(s: &Value, region: Option<&str>, place: psiphon::Place) -> Result<Leg, String> {
+    let nowhere = Outbound::new(vec![], None, Transport::Tcp, place.hop.dial());
+    let tunnel = psiphon::Tunnel::open(s, region, place).await.map_err(|e| format!("Psiphon: {e}"))?;
+    Ok(Leg::Fixed(relay::Client::Other(Arc::new(tunnel)), nowhere))
 }
 #[cfg(test)]
 mod tests {
@@ -926,8 +847,8 @@ mod tests {
                         let c = Chain::open(
                                 &plan,
                                 dns::Ways::plain(),
-                                Path::new("."),
-                                None,
+                                Path::new(""),
+                                quiet(),
                             )
                             .await
                             .unwrap();
@@ -955,44 +876,5 @@ mod tests {
                 .await
                 .unwrap()
         }
-    }
-}
-
-#[cfg(test)]
-mod bridge_tests {
-    use super::*;
-    use serde_json::json;
-
-    #[tokio::test]
-    async fn psiphon_adapter_authenticates_and_relays_tcp() {
-        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = target.local_addr().unwrap();
-        let bridge = Bridge::start(Hop::plain(), dns::Client::both(&json!({}), &dns::Ways::plain()).unwrap()).await.unwrap();
-        let (prefix, listen) = bridge.url.split_once('@').unwrap();
-        let listen: SocketAddr = listen.parse().unwrap();
-        let secret = prefix.strip_prefix("socks5://jiyu:").unwrap();
-        let mut bad = TcpStream::connect(listen).await.unwrap();
-        bad.write_all(&[5, 1, 0]).await.unwrap();
-        assert_eq!(bad.read(&mut [0; 2]).await.unwrap(), 0);
-        let mut stream = TcpStream::connect(listen).await.unwrap();
-        stream.write_all(&[5, 1, 2]).await.unwrap();
-        assert_eq!(stream.read_u16().await.unwrap(), 0x502);
-        stream.write_all(b"\x01\x04jiyu").await.unwrap();
-        stream.write_u8(secret.len() as u8).await.unwrap();
-        stream.write_all(secret.as_bytes()).await.unwrap();
-        assert_eq!(stream.read_u16().await.unwrap(), 0x100);
-        stream.write_all(&[5, 1, 0, 1, 127, 0, 0, 1]).await.unwrap();
-        stream.write_u16(addr.port()).await.unwrap();
-        let mut response = [0; 10];
-        stream.read_exact(&mut response).await.unwrap();
-        assert_eq!(response[..2], [5, 0]);
-        let (mut remote, _) = target.accept().await.unwrap();
-        stream.write_all(b"ok").await.unwrap();
-        assert_eq!(remote.read_u16().await.unwrap(), u16::from_be_bytes(*b"ok"));
-        remote.write_all(b"hi").await.unwrap();
-        assert_eq!(stream.read_u16().await.unwrap(), u16::from_be_bytes(*b"hi"));
-        drop(bridge);
-        tokio::task::yield_now().await;
-        assert!(TcpStream::connect(listen).await.is_err());
     }
 }

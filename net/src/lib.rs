@@ -12,8 +12,6 @@ pub mod dns_message;
 pub mod ech;
 pub mod fetch;
 pub mod fragment;
-#[cfg(target_os = "linux")]
-pub mod go;
 pub mod h3;
 pub mod http_proxy;
 pub mod https;
@@ -28,7 +26,7 @@ pub mod openvpn;
 pub mod packet;
 pub mod pool;
 pub mod proton;
-pub mod psiphon_options;
+pub mod psiphon;
 pub mod proxy;
 pub mod quic;
 pub mod relay;

@@ -3,7 +3,7 @@
 
 use crate::pings::{self, Outcome};
 use crate::{AppWindow, ArgoState, ProtonState, Target, configs, core, ready, store, target};
-use jiyu_net::{go, url_test};
+use jiyu_net::url_test;
 use serde_json::Value;
 use slint::ComponentHandle;
 use std::sync::{Arc, Mutex};
@@ -19,10 +19,7 @@ async fn delay(mut target: Target, proton: ProtonState) -> Outcome {
     if url_test::is_argo(&settings) && jiyu_net::argo::Options::from_settings(&settings)?.wants_root() {
         return core::service_delay(&settings, &config, "").await;
     }
-    let data = store::data_dir();
-    let module = go::Module { program: core::psiphon_path(), data: data.join("working"), past: None };
-    std::fs::create_dir_all(&module.data).map_err(|e| format!("{}: {e}", module.data.display()))?;
-    url_test::delay(&settings, &config, &data, Some(module.psiphon(&settings))).await.map(ms)
+    url_test::delay(&settings, &config, &store::data_dir()).await.map(ms)
 }
 
 fn ms(delay: std::time::Duration) -> u64 {

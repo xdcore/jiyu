@@ -170,7 +170,7 @@ async fn chain(tunnel: &Value) -> Arc<Chain> {
     let (settings, content) = (json!({}), config(tunnel, &[]).unwrap());
     crate::chain::supported(&content, &settings).unwrap();
     let dir = std::env::temp_dir();
-    Chain::open(&Plan::single(&settings, &content), dns::Ways::plain(), &dir, None).await.unwrap()
+    Chain::open(&Plan::single(&settings, &content), dns::Ways::plain(), &dir, crate::chain::quiet()).await.unwrap()
 }
 
 async fn connection(chain: &Chain, to: SocketAddr) -> DuplexStream {
@@ -286,7 +286,7 @@ async fn beside_their_clients() {
         let _client = Process(command.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap());
         tokio::time::sleep(Duration::from_secs(2)).await;
         let theirs = json!({"outbounds": [{"type": "socks", "tag": "p", "server": "127.0.0.1", "server_port": local.rsplit(':').next().unwrap().parse::<u16>().unwrap(), "username": "user", "password": "pass"}]}).to_string();
-        let chain = Chain::open(&Plan::single(&json!({}), &theirs), dns::Ways::plain(), &std::env::temp_dir(), None).await.unwrap();
+        let chain = Chain::open(&Plan::single(&json!({}), &theirs), dns::Ways::plain(), &std::env::temp_dir(), crate::chain::quiet()).await.unwrap();
         let theirs = download(&mut connection(&chain, site).await).await;
         let (ours, _) = speed(protocol, at, site, &[kind], 1).await;
         println!("{protocol}, {}% lost: ours {:.0} KB/s, its own client {:.0}", kind.lost * 2, ours / 1e3, theirs / 1e3);
@@ -559,7 +559,7 @@ async fn masterdns_beside_its_client() {
                 println!("its client is up after {:?}", start.elapsed());
                 (Some(process), json!({"outbounds": [{"type": "socks", "tag": "p", "server": "127.0.0.1", "server_port": port}]}).to_string())
             };
-            let chain = Chain::open(&Plan::single(&json!({}), &config), dns::Ways::plain(), &std::env::temp_dir(), None).await.unwrap();
+            let chain = Chain::open(&Plan::single(&json!({}), &config), dns::Ways::plain(), &std::env::temp_dir(), crate::chain::quiet()).await.unwrap();
             let start = Instant::now();
             let mut io = connection(&chain, site).await;
             speeds.push(tokio::time::timeout(Duration::from_secs(25), download(&mut io)).await.unwrap_or(0.0));
@@ -598,7 +598,7 @@ async fn what_goes_wrong_with_masterdns() {
     let content: Value = serde_json::from_str(&config(&masters(&[way], &key, 5, 1), &[]).unwrap()).unwrap();
     let fails = |content: Value, to: SocketAddr| async move {
         let (settings, start) = (json!({}), Instant::now());
-        let chain = Chain::open(&Plan::single(&settings, &content.to_string()), dns::Ways::plain(), &std::env::temp_dir(), None).await.unwrap();
+        let chain = Chain::open(&Plan::single(&settings, &content.to_string()), dns::Ways::plain(), &std::env::temp_dir(), crate::chain::quiet()).await.unwrap();
         let (mut app, ours) = tokio::io::duplex(64);
         app.write_all(b"hi").await.unwrap();
         let why = tokio::time::timeout(Duration::from_secs(40), chain.exit.tcp(ours, to)).await.expect("no end").unwrap_err().to_string();

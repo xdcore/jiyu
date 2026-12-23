@@ -384,6 +384,8 @@ impl Drop for Threads {
 pub struct Running {
     pub stats: Arc<Stats>,
     pub log: broadcast::Sender<Line>,
+    /// what was said since the start, for the first who listens
+    pub early: Mutex<Option<broadcast::Receiver<Line>>>,
     pub name: String,
     pub system_proxy: Option<SocketAddr>,
     tun: bool,
@@ -1404,9 +1406,20 @@ impl Running {
             }
             None => None,
         };
+        let (log, early) = broadcast::channel(256);
         // a proxy's server, Argo's signed in to: no TUN until it answers
         let proxy = match &plan.proxy {
-            Some(p) => Some(Carrier::start(p, ways, &plan.remote_dns, &plan.dns_tls, &direct_dns, &remote_dns).await?),
+            Some(p) => {
+                let log = log.clone();
+                let say = Arc::new(move |level, text| {
+                    // each way tried is no line of the system's journal
+                    if level > 0 {
+                        eprintln!("{}: {text}", crate::SERVICE);
+                    }
+                    let _ = log.send(Line { level, text });
+                });
+                Some(Carrier::start(p, ways, &plan.remote_dns, &plan.dns_tls, &direct_dns, &remote_dns, say).await?)
+            }
             None => None,
         };
         // MHR's relay and CA, and a front that answers: no TUN until one does
@@ -1420,7 +1433,6 @@ impl Running {
             }
             None => None,
         };
-        let (log, _) = broadcast::channel(256);
         let mut bound = Vec::new();
         for listener in &plan.listeners {
             let socket = listener.bind().await.map_err(|e| format!("Proxy {}: {e}", listener.address))?;
@@ -1440,7 +1452,7 @@ impl Running {
             let (stop, _) = watch::channel(false);
             let (ended_tx, ended) = watch::channel(false);
             return Ok(Running {
-                stats: Arc::default(), log, name: plan.name, system_proxy: plan.system_proxy,
+                stats: Arc::default(), log, early: Mutex::new(Some(early)), name: plan.name, system_proxy: plan.system_proxy,
                 tun: false, stop, tasks: Mutex::new(tasks), proxy, ended, ended_tx: Arc::new(ended_tx),
                 runtime: Mutex::new(None), lanes: Lanes::new(clock, 1),
             });
@@ -1779,7 +1791,7 @@ impl Running {
         if let Some(message) = first {
             shared.send_wg(message).await;
         }
-        Ok(Running { stats, log, name: plan.name, system_proxy: plan.system_proxy, tun: true, stop, tasks: Mutex::new(tasks), proxy, ended, ended_tx, runtime: Mutex::new(None), lanes })
+        Ok(Running { stats, log, early: Mutex::new(Some(early)), name: plan.name, system_proxy: plan.system_proxy, tun: true, stop, tasks: Mutex::new(tasks), proxy, ended, ended_tx, runtime: Mutex::new(None), lanes })
     }
 
     /// Stops the engine and undoes its routing.

@@ -3,8 +3,7 @@
 The ARM64 app runs on Android 8.0 and up. Build from the Jiyu directory with
 `./android/build.sh`. The output is `dist/android/Jiyu-arm64-v8a.apk`.
 
-The script uses the Rust target `aarch64-linux-android`, the repository's Go
-toolchain for Psiphon, JDK 17, zip, Android SDK
+The script uses the Rust target `aarch64-linux-android`, JDK 17, zip, Android SDK
 platform 34, Build Tools 36.0.0 and NDK 30.0.16248370 on Linux x86-64.
 `ANDROID_HOME`, `ANDROID_NDK_HOME` and `BUILD_TOOLS` override the defaults.
 Signing uses the existing Android debug keystore. To sign with another existing
@@ -23,9 +22,10 @@ Jiyu keeps its own profiles and does not migrate Flutter settings.
 2. Tap the power button and grant Android's VPN permission. The service runs while
    the activity is in the background. **Connected** means the VPN interface and
    packet engine are ready. Each app connection opens its own proxy stream.
-3. Enable **Settings → General → VPN notification** to keep a **Connect** action
-   available when disconnected. The action opens Jiyu and connects the selected
-   profile. The foreground VPN notification provides **Disconnect**.
+3. While connected, a notification names the profile and shows its speeds and totals, with
+   **Disconnect**; it goes with the connection. The **Jiyu** tile of the quick settings connects
+   the selected profile without opening the app, and disconnects it. It opens the app only
+   when Android asks for the VPN permission, or Proton's certificate has run out.
 4. Use **Settings → Routing** to add, order and switch Direct, Proxy and Block
    rules. Download source or binary rule-sets from the rule's details. Reconnect
    to apply edited rules and downloaded files. Domain-only rules can select the
@@ -82,13 +82,12 @@ stays IPv4-only until a new start, and the VPN DNS listener returns empty AAAA
 answers. A dual-stack link is checked again after an internal reconnect.
 Fragment forwards TCP directly with the selected TLS settings and
 forwards UDP directly. Argo uses the shared Rust proxy engine, and MHR serves
-HTTP and HTTPS with the per-install CA and its own DNS mapping. Psiphon uses
-the existing TCP-only Go outbound. Its remote DNS supports TCP, TLS and HTTPS.
+HTTP and HTTPS with the per-install CA and its own DNS mapping. Psiphon carries
+TCP only. Its remote DNS supports TCP, TLS and HTTPS.
 It carries plain DNS over TCP and rejects QUIC and HTTP/3 for remote DNS.
 Proton's account operations use the Rust client shared with Linux and Android
 device information from Java. The WireGuard UDP, TCP and Stealth links and
-chain orchestration run in Rust. Only Psiphon uses the Go bridge. Always-on
-startup remains unavailable.
+chain orchestration run in Rust. Always-on startup remains unavailable.
 
 Run `cargo test -p jiyu-android` on Linux. The packet test uses a datagram socket
 pair and a local Trojan peer. For a real import check, point `LINKS` at a private

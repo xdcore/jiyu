@@ -23,13 +23,6 @@ export BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android="--sysroot=$bin/../sysroot
 target="${CARGO_TARGET_DIR:-$PWD/target}"
 mkdir -p "$target" dist/android
 target="$(cd "$target" && pwd)"
-export JIYU_ANDROID_GO_LIB_DIR="$target/android-psiphon"
-mkdir -p "$JIYU_ANDROID_GO_LIB_DIR"
-GOOS=android GOARCH=arm64 CGO_ENABLED=1 CC="$CC_aarch64_linux_android" CXX="$CXX_aarch64_linux_android" \
-    go -C ../hiddify-app-main/hiddify-core/hiddify-sing-box build -p "${CARGO_BUILD_JOBS:-4}" -trimpath \
-    -tags with_utls -buildmode=c-shared -gcflags=all=-l \
-    -ldflags='-w -s -checklinkname=0 -extldflags=-Wl,--pack-dyn-relocs=android' \
-    -o "$JIYU_ANDROID_GO_LIB_DIR/libjiyu_psiphon.so" ./cmd/jiyu-psiphon
 work=$(mktemp -d "$target/apk.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 libs="$work/lib/arm64-v8a"
@@ -48,7 +41,6 @@ jar cf "$work/classes.jar" -C "$work/classes" .
 cargo build --locked --release --target aarch64-linux-android -p jiyu-android
 lib=libjiyu_android.so
 cp "$target/aarch64-linux-android/release/$lib" "$libs/"
-cp "$JIYU_ANDROID_GO_LIB_DIR/libjiyu_psiphon.so" "$libs/"
 "$bin/llvm-nm" -D --defined-only "$libs/$lib" > "$work/exports"
 grep -q ' ANativeActivity_onCreate$' "$work/exports"
 grep -q ' Java_com_hiddify_hiddify_JiyuVpn_runTunnel$' "$work/exports"

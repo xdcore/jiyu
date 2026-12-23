@@ -326,6 +326,12 @@ impl Codec for Chunks {
     }
 }
 
+/// `io` with the 2017 edition's ChaCha20 over it, and no address before the bytes: Psiphon's servers are where they go.
+pub(crate) fn bare<S>(io: S, password: &str) -> Result<Framed<S, impl Codec + use<S>>, String> {
+    let method = Method::new("chacha20-ietf-poly1305", password)?;
+    Ok(Framed::new(io, Chunks { method, kind: Kind::Chacha, ask: Some(vec![]), salt: vec![0; 32], write: None, read: None, data: None }))
+}
+
 /// UDP: a packet a datagram.
 struct Datagrams {
     socket: UdpSocket,

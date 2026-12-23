@@ -46,15 +46,6 @@ pub fn run_dir() -> PathBuf {
     std::env::var_os("JIYU_SERVICE_RUN").map(PathBuf::from).unwrap_or_else(|| "/run/jiyu-service".into())
 }
 
-/// Psiphon's program, the one part in Go, beside this binary (/opt/jiyu).
-pub fn psiphon_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("JIYU_PSIPHON") {
-        return path.into();
-    }
-    let exe = std::env::current_exe().unwrap_or_else(|_| "/opt/jiyu/jiyu-service".into());
-    exe.with_file_name("jiyu-psiphon")
-}
-
 pub fn secret_path() -> PathBuf {
     data_dir().join("control.secret")
 }

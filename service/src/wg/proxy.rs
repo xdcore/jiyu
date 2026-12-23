@@ -65,16 +65,11 @@ fn files() -> Files {
     Files { list: crate::data_dir().join("argo_server_list"), warp: crate::data_dir().join("warp.json") }
 }
 
-/// Psiphon's program, its sockets past the tunnel.
-fn module() -> jiyu_net::go::Module {
-    jiyu_net::go::Module { program: crate::psiphon_path(), data: crate::data_dir(), past: Some((super::net::MARK, super::tunnel::past())) }
-}
-
 /// The delay of what a connect with these settings would run, or of Argo's public server `server`.
 pub async fn delay(settings: &str, config: &str, server: &str) -> Result<std::time::Duration, String> {
     let s: serde_json::Value = serde_json::from_str(settings).map_err(|e| e.to_string())?;
     if server.is_empty() {
-        return jiyu_net::url_test::delay(&s, config, &crate::data_dir(), Some(module().psiphon(&s))).await;
+        return jiyu_net::url_test::delay(&s, config, &crate::data_dir()).await;
     }
     let (reach, remote) = (Reach::over(&s, super::tunnel::past()), argo::Remote::parse(s["argo"]["config"].as_str().unwrap_or(""))?);
     argo::delay(&argo::Options::from_settings(&s)?, &reach, &remote, server, s["connection-test-url"].as_str().unwrap_or("")).await
@@ -84,7 +79,7 @@ impl Carrier {
     /// Argo signed in to, or a config's server looked up: with no TUN yet, nothing to undo when it fails.
     /// `ways`: past the tunnel, for what is looked up before it: of the remote DNS, as the core (the
     /// network's own may answer with a filter's), then of the direct one.
-    pub async fn start(proxy: &Proxy, ways: Ways, remote: &Server, (hello, tricks): &(&'static jiyu_net::tls::Hello, jiyu_net::fragment::Tricks), direct_dns: &Arc<Client>, remote_dns: &Arc<Client>) -> Result<Arc<Carrier>, String> {
+    pub async fn start(proxy: &Proxy, ways: Ways, remote: &Server, (hello, tricks): &(&'static jiyu_net::tls::Hello, jiyu_net::fragment::Tricks), direct_dns: &Arc<Client>, remote_dns: &Arc<Client>, log: jiyu_net::chain::Log) -> Result<Arc<Carrier>, String> {
         let (dial, udp) = (ways.tcp.clone(), ways.udp.clone());
         let servers = [Client::new(remote.clone(), ways.clone(), hello, tricks.clone(), Some(direct_dns.clone())), direct_dns.clone()];
         let past = servers.clone();
@@ -96,8 +91,7 @@ impl Carrier {
         let (way, argo) = match proxy {
             Proxy::Fragment(tricks) => (Way::Chain(jiyu_net::chain::Chain::fragment(ways, tricks.clone())), None),
             Proxy::Chain(plan) => {
-                let factory = module().psiphon(&plan.settings);
-                let chain = jiyu_net::chain::Chain::open(plan, ways, &crate::data_dir(), Some(factory)).await?;
+                let chain = jiyu_net::chain::Chain::open(plan, ways, &crate::data_dir(), log).await?;
                 if chain.exit.tcp_only() && matches!(remote.kind, Kind::Quic | Kind::Http3(_)) {
                     return Err("This exit carries TCP only: choose TCP, TLS or HTTPS for Remote DNS".into());
                 }
@@ -419,7 +413,7 @@ mod tests {
                 let start = AdminBgStartRequest { settings_json: settings.to_string(), config_content: serde_json::json!({"outbounds": [o]}).to_string(), ..Default::default() };
                 let plan = super::super::plan::plan(&start)?;
                 let dns = Client::new(Server::parse("udp://1.1.1.1")?, ways.clone(), plan.dns_tls.0, Default::default(), None);
-                let carrier = Carrier::start(plan.proxy.as_ref().unwrap(), ways, &plan.remote_dns, &plan.dns_tls, &dns, &dns).await?;
+                let carrier = Carrier::start(plan.proxy.as_ref().unwrap(), ways, &plan.remote_dns, &plan.dns_tls, &dns, &dns, jiyu_net::chain::quiet()).await?;
                 let way = carrier.way();
                 let (client, outbound) = way.parts();
                 let get = async |host: &str, path: &str, most: usize| -> Result<(usize, u128, u128), String> {

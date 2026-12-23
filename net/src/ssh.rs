@@ -6,7 +6,10 @@ use crate::pool::{self, Buffer};
 use crate::relay::{Opening, Protocol, Target};
 use crate::ssh_keys::{Fields, HOST_KEYS, UserKey, number, other, string, verify};
 use crate::v2ray::{Outbound, Stream};
+use btls::bn::{BigNum, BigNumContext, MsbOption};
+use btls::pkey::{PKey, Private};
 use btls::symm::{Cipher, Crypter, Mode};
+use foreign_types::ForeignType;
 use ring::aead::chacha20_poly1305_openssh::{OpeningKey, SealingKey};
 use ring::aead::{AES_128_GCM, AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use ring::{agreement, digest, hmac};
@@ -14,6 +17,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::ops::Range;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker, ready};
 use std::time::Duration;
@@ -30,6 +34,7 @@ const AUTH: u8 = 50;
 const AUTH_FAILED: u8 = 51;
 const AUTH_DONE: u8 = 52;
 const GLOBAL: u8 = 80;
+const GLOBAL_DONE: u8 = 81;
 const GLOBAL_FAILED: u8 = 82;
 const OPEN: u8 = 90;
 const OPENED: u8 = 91;
@@ -45,22 +50,95 @@ const REQUEST_FAILED: u8 = 100;
 /// What a channel takes before the app has, and its longest message (OpenSSH's own)
 const ROOM: u32 = 2 << 20;
 const MESSAGE: u32 = 32 << 10;
+/// The most a channel's room grows to, on a way that is long and fast, and what a new one has of that at once
+const MOST_ROOM: u32 = 8 << 20;
+const FIRST_ROOM: u32 = 512 << 10;
 /// What waits to be written before the apps' writes do
 const WAITING: usize = 128 << 10;
 const HANDSHAKE: Duration = Duration::from_secs(20);
 /// How long a connection no app is on is kept
 const IDLE: Duration = Duration::from_secs(60);
 
-const KEX: [&str; 4] = ["curve25519-sha256", "curve25519-sha256@libssh.org", "ecdh-sha2-nistp256", "ecdh-sha2-nistp384"];
+const KEX: [&str; 8] = [
+    "curve25519-sha256", "curve25519-sha256@libssh.org", "ecdh-sha2-nistp256", "ecdh-sha2-nistp384", "ecdh-sha2-nistp521",
+    "diffie-hellman-group14-sha256", "diffie-hellman-group16-sha512", "diffie-hellman-group14-sha1",
+];
 const CIPHERS: [&str; 6] = ["aes128-gcm@openssh.com", "chacha20-poly1305@openssh.com", "aes256-gcm@openssh.com", "aes128-ctr", "aes192-ctr", "aes256-ctr"];
-const MACS: [&str; 3] = ["hmac-sha2-256", "hmac-sha2-512", "hmac-sha1"];
+const MACS: [&str; 5] = ["hmac-sha2-256", "hmac-sha2-512", "hmac-sha1", "hmac-sha2-256-etm@openssh.com", "hmac-sha2-512-etm@openssh.com"];
+
+/// This side's half of a key exchange.
+enum Half {
+    Ring(agreement::EphemeralPrivateKey),
+    /// on P-521, which ring has not
+    P521(PKey<Private>),
+    /// modulo a prime (its number, then the prime)
+    Group(BigNum, BigNum),
+}
+
+impl Half {
+    /// It and what the server is told of it.
+    fn new(kex: &str) -> io::Result<(Half, Vec<u8>)> {
+        let algorithm = match kex {
+            "ecdh-sha2-nistp256" => &agreement::ECDH_P256,
+            "ecdh-sha2-nistp384" => &agreement::ECDH_P384,
+            "ecdh-sha2-nistp521" => {
+                let key = btls::ec::EcKey::generate(&*btls::ec::EcGroup::from_curve_name(btls::nid::Nid::SECP521R1)?)?;
+                let public = key.public_key().to_bytes(key.group(), btls::ec::PointConversionForm::UNCOMPRESSED, &mut *BigNumContext::new()?)?;
+                return Ok((Half::P521(PKey::from_ec_key(key)?), public));
+            }
+            _ if kex.starts_with("diffie-hellman") => {
+                // SAFETY: a new number of BoringSSL's, which becomes this one's own
+                let prime = unsafe { BigNum::from_ptr(if kex.contains("group16") { btls_sys::BN_get_rfc3526_prime_4096(std::ptr::null_mut()) } else { btls_sys::BN_get_rfc3526_prime_2048(std::ptr::null_mut()) }) };
+                let (mut ours, mut public) = (BigNum::new()?, BigNum::new()?);
+                ours.rand(512, MsbOption::ONE, false)?;
+                public.mod_exp(&*BigNum::from_u32(2)?, &ours, &prime, &mut *BigNumContext::new()?)?;
+                return Ok((Half::Group(ours, prime), number(&public.to_vec())[4..].to_vec()));
+            }
+            _ => &agreement::X25519,
+        };
+        let private = agreement::EphemeralPrivateKey::generate(algorithm, &ring::rand::SystemRandom::new()).map_err(|_| other("a key"))?;
+        let public = private.compute_public_key().map_err(|_| other("a key"))?.as_ref().to_vec();
+        Ok((Half::Ring(private), public))
+    }
+
+    /// The secret both have, as it is hashed, from the server's half.
+    fn agree(self, theirs: &[u8]) -> io::Result<Vec<u8>> {
+        let wrong = || other("the server's half of the key");
+        match self {
+            Half::Ring(private) => {
+                let peer = agreement::UnparsedPublicKey::new(private.algorithm(), theirs);
+                agreement::agree_ephemeral(private, &peer, number).map_err(|_| wrong())
+            }
+            Half::P521(private) => {
+                let group = btls::ec::EcGroup::from_curve_name(btls::nid::Nid::SECP521R1)?;
+                let point = btls::ec::EcPoint::from_bytes(&group, theirs, &mut *BigNumContext::new()?).map_err(|_| wrong())?;
+                let peer = PKey::from_ec_key(btls::ec::EcKey::from_public_key(&group, &point)?)?;
+                let mut derived = btls::derive::Deriver::new(&private)?;
+                derived.set_peer(&peer)?;
+                Ok(number(&derived.derive_to_vec()?))
+            }
+            Half::Group(ours, prime) => {
+                let (theirs, mut most, mut secret) = (BigNum::from_slice(theirs)?, BigNum::from_slice(&prime.to_vec())?, BigNum::new()?);
+                most.sub_word(1)?;
+                if theirs.num_bits() < 2 || theirs >= most {
+                    return Err(wrong());
+                }
+                secret.mod_exp(&theirs, &ours, &prime, &mut *BigNumContext::new()?)?;
+                Ok(number(&secret.to_vec()))
+            }
+        }
+    }
+}
 
 /// What seals one direction.
 enum Keys {
     None,
+    /// RC4 over the packets that would go in the clear: obfuscated SSH
+    Hidden(Crypter),
     Gcm(LessSafeKey, [u8; 12]),
     Chacha(Box<(SealingKey, OpeningKey)>),
-    Ctr(Crypter, hmac::Key),
+    /// with its MAC, of what is sealed when the last says so
+    Ctr(Crypter, hmac::Key, bool),
 }
 
 impl Keys {
@@ -80,32 +158,34 @@ impl Keys {
             "aes192-ctr" => (Cipher::aes_192_ctr(), 24),
             _ => (Cipher::aes_256_ctr(), 32),
         };
-        let (algorithm, length) = match mac {
+        let (algorithm, length) = match mac.trim_end_matches("-etm@openssh.com") {
             "hmac-sha2-256" => (hmac::HMAC_SHA256, 32),
             "hmac-sha2-512" => (hmac::HMAC_SHA512, 64),
             _ => (hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, 20),
         };
-        Ok(Keys::Ctr(Crypter::new(ctr, mode, &derive(1, size), Some(&derive(0, 16)))?, hmac::Key::new(algorithm, &derive(2, length))))
+        Ok(Keys::Ctr(Crypter::new(ctr, mode, &derive(1, size), Some(&derive(0, 16)))?, hmac::Key::new(algorithm, &derive(2, length)), mac.contains("-etm")))
     }
 
     fn tag(&self) -> usize {
         match self {
-            Keys::None => 0,
-            Keys::Ctr(_, mac) => mac.algorithm().digest_algorithm().output_len(),
+            Keys::None | Keys::Hidden(_) => 0,
+            Keys::Ctr(_, mac, _) => mac.algorithm().digest_algorithm().output_len(),
             _ => 16,
         }
     }
 
-    /// The zeros a packet of `length` is filled with: to the cipher's block, 4 at least.
+    /// The bytes a packet of `length` is filled with: to the cipher's block, 4 at least.
     fn padding(&self, length: usize) -> usize {
         let (block, counted) = match self {
-            Keys::None => (8, 5 + length),
-            Keys::Ctr(..) => (16, 5 + length),
-            Keys::Gcm(..) => (16, 1 + length),
+            Keys::None | Keys::Hidden(_) => (8, 5 + length),
+            Keys::Ctr(.., false) => (16, 5 + length),
+            Keys::Gcm(..) | Keys::Ctr(.., true) => (16, 1 + length),
             Keys::Chacha(_) => (8, 1 + length),
         };
         let pad = block - counted % block;
-        if pad < 4 { pad + block } else { pad }
+        let pad = if pad < 4 { pad + block } else { pad };
+        // the lengths of the key exchange's packets would tell what it is
+        if let Keys::Hidden(_) = self { crate::sealed::between(pad as u32, 256) as usize } else { pad }
     }
 
     fn nonce(count: &mut [u8; 12]) -> Nonce {
@@ -133,9 +213,16 @@ impl Keys {
                 tag.copy_from_slice(made.as_ref());
             }
             Keys::Chacha(keys) => keys.0.seal_in_place(seq, packet, tag.try_into().expect("16")),
-            Keys::Ctr(cipher, mac) => {
+            Keys::Hidden(cipher) => {
+                cipher.update(&packet.to_vec(), packet)?;
+            }
+            Keys::Ctr(cipher, mac, false) => {
                 tag.copy_from_slice(Self::mac(mac, seq, packet).as_ref());
                 cipher.update(&packet.to_vec(), packet)?;
+            }
+            Keys::Ctr(cipher, mac, true) => {
+                cipher.update(&packet[4..].to_vec(), &mut packet[4..])?;
+                tag.copy_from_slice(Self::mac(mac, seq, packet).as_ref());
             }
         }
         Ok(())
@@ -146,7 +233,7 @@ impl Keys {
         let first: [u8; 4] = (&*head).try_into().expect("4");
         let length = match self {
             Keys::Chacha(keys) => keys.1.decrypt_packet_length(seq, first),
-            Keys::Ctr(cipher, _) => {
+            Keys::Hidden(cipher) | Keys::Ctr(cipher, _, false) => {
                 cipher.update(&first, head)?;
                 (&*head).try_into().expect("4")
             }
@@ -165,10 +252,18 @@ impl Keys {
                 key.open_in_place_separate_tag(Self::nonce(count), Aad::from(&*length), tag, body, 0..).is_ok()
             }
             Keys::Chacha(keys) => keys.1.open_in_place(seq, packet, (&*tag).try_into().expect("16")).is_ok(),
-            Keys::Ctr(cipher, mac) => {
-                let body = &mut packet[4..];
-                cipher.update(&body.to_vec(), body)?;
+            Keys::Hidden(cipher) => {
+                cipher.update(&packet[4..].to_vec(), &mut packet[4..])?;
+                true
+            }
+            Keys::Ctr(cipher, mac, false) => {
+                cipher.update(&packet[4..].to_vec(), &mut packet[4..])?;
                 btls::memcmp::eq(Self::mac(mac, seq, packet).as_ref(), tag)
+            }
+            Keys::Ctr(cipher, mac, true) => {
+                let right = btls::memcmp::eq(Self::mac(mac, seq, packet).as_ref(), tag);
+                cipher.update(&packet[4..].to_vec(), &mut packet[4..])?;
+                right
             }
         };
         if right { Ok(()) } else { Err(other("a packet that was changed on its way")) }
@@ -253,6 +348,28 @@ pub(crate) struct Options {
     pub macs: Vec<String>,
     pub kex: Vec<String>,
     pub udp: bool,
+    /// obfuscated SSH's key: nothing until the keys are agreed on looks like SSH
+    pub hidden: Option<String>,
+}
+
+/// Obfuscated SSH's first message, with less than `most` bytes of padding, and what hides either way until there are keys
+/// (https://github.com/brl/obfuscated-openssh/blob/master/README.obfuscation).
+pub(crate) fn hide(keyword: &str, most: u32) -> io::Result<(Vec<u8>, Crypter, Crypter)> {
+    let seed = random_bytes(16);
+    let cipher = |way: &str, mode: Mode| -> io::Result<Crypter> {
+        let mut key = digest::digest(&digest::SHA1_FOR_LEGACY_USE_ONLY, &[&seed, keyword.as_bytes(), way.as_bytes()].concat());
+        for _ in 0..6000 {
+            key = digest::digest(&digest::SHA1_FOR_LEGACY_USE_ONLY, key.as_ref());
+        }
+        Ok(Crypter::new(Cipher::rc4(), mode, &key.as_ref()[..16], None)?)
+    };
+    let (mut up, down) = (cipher("client_to_server", Mode::Encrypt)?, cipher("server_to_client", Mode::Decrypt)?);
+    // the server draws its own padding from the first 32 bytes
+    let padding = random_bytes(crate::sealed::between(32, most) as usize);
+    let rest = [&0x0BF5_CA7Eu32.to_be_bytes()[..], &(padding.len() as u32).to_be_bytes(), &padding].concat();
+    let mut message = [&seed[..], &rest].concat();
+    up.update(&rest, &mut message[16..])?;
+    Ok((message, up, down))
 }
 
 /// `all` as far as `asked` names them, in its order.
@@ -271,8 +388,9 @@ struct Offer {
 /// A key exchange, the first or one the server asks for later.
 enum Step {
     Idle,
-    Offered(Vec<u8>),
-    Asked { offers: Vec<u8>, private: agreement::EphemeralPrivateKey, public: Vec<u8>, chosen: [String; 6], skip: bool },
+    /// with this side's half when it went along, for the key exchange first in our list
+    Offered(Vec<u8>, Option<(Half, Vec<u8>)>),
+    Asked { offers: Vec<u8>, private: Half, public: Vec<u8>, chosen: [String; 6], skip: bool },
     Answered(Keys),
 }
 
@@ -289,27 +407,34 @@ struct Kex {
 impl Kex {
     /// Whether only its own messages may go.
     fn busy(&self) -> bool {
-        matches!(self.step, Step::Offered(_) | Step::Asked { .. })
+        matches!(self.step, Step::Offered(..) | Step::Asked { .. })
     }
 
-    fn start(&mut self, out: &mut Out) -> io::Result<()> {
+    /// Offers what we have; with `guess`, as if the server had it in the same order: a way there and back less when it does.
+    fn start(&mut self, out: &mut Out, guess: bool) -> io::Result<()> {
         let list = |names: &[&str]| string(names.join(","));
         let first = if self.session.is_empty() { &["kex-strict-c-v00@openssh.com"][..] } else { &[] };
         let (ciphers, macs, none) = (list(&self.offer.ciphers), list(&self.offer.macs), list(&["none"]));
-        let ours = [vec![KEXINIT], random_bytes(16), list(&[&self.offer.kex, first].concat()), list(&self.offer.keys), ciphers.clone(), ciphers, macs.clone(), macs, none.clone(), none, vec![0; 4 + 4 + 1 + 4]].concat();
+        let ours = [vec![KEXINIT], random_bytes(16), list(&[&self.offer.kex, first].concat()), list(&self.offer.keys), ciphers.clone(), ciphers, macs.clone(), macs, none.clone(), none, vec![0; 4 + 4], vec![guess.into(); 1], vec![0; 4]].concat();
         out.put(&[&ours])?;
-        self.step = Step::Offered(ours);
+        let mut half = None;
+        if guess {
+            let (private, public) = Half::new(self.offer.kex[0])?;
+            out.put(&[&[KEX_ASK], &string(&public)])?;
+            half = Some((private, public));
+        }
+        self.step = Step::Offered(ours, half);
         Ok(())
     }
 
     fn message(&mut self, message: &[u8], out: &mut Out, read: &mut (&mut Keys, &mut u32)) -> io::Result<()> {
         match (message[0], std::mem::replace(&mut self.step, Step::Idle)) {
-            (KEXINIT, step @ (Step::Idle | Step::Offered(_))) => {
+            (KEXINIT, step @ (Step::Idle | Step::Offered(..))) => {
                 self.step = step;
                 if matches!(self.step, Step::Idle) {
-                    self.start(out)?;
+                    self.start(out, false)?;
                 }
-                let Step::Offered(ours) = std::mem::replace(&mut self.step, Step::Idle) else { unreachable!() };
+                let Step::Offered(ours, half) = std::mem::replace(&mut self.step, Step::Idle) else { unreachable!() };
                 let mut theirs = Fields(&message[17.min(message.len())..]);
                 let mut lists = vec![];
                 for _ in 0..10 {
@@ -331,23 +456,28 @@ impl Kex {
                 let chosen = [choose(&o.kex, &lists[0], "key exchange")?, choose(&o.keys, &lists[1], "host key")?, sealed(&up, &lists[4])?, sealed(&down, &lists[5])?, up, down];
                 // a guess of theirs that is not what was chosen is not answered
                 let skip = follows && (lists[0].first() != Some(&chosen[0]) || lists[1].first() != Some(&chosen[1]));
-                let algorithm = match chosen[0].as_str() {
-                    "ecdh-sha2-nistp256" => &agreement::ECDH_P256,
-                    "ecdh-sha2-nistp384" => &agreement::ECDH_P384,
-                    _ => &agreement::X25519,
+                let right = lists[0].first().is_some_and(|n| n == o.kex[0]) && lists[1].first().is_some_and(|n| n == o.keys[0]);
+                let (private, public) = match half.filter(|_| right) {
+                    Some(half) => half,
+                    None => {
+                        let (private, public) = Half::new(&chosen[0])?;
+                        out.put(&[&[KEX_ASK], &string(&public)])?;
+                        (private, public)
+                    }
                 };
-                let private = agreement::EphemeralPrivateKey::generate(algorithm, &ring::rand::SystemRandom::new()).map_err(|_| other("a key"))?;
-                let public = private.compute_public_key().map_err(|_| other("a key"))?.as_ref().to_vec();
-                out.put(&[&[KEX_ASK], &string(&public)])?;
                 self.step = Step::Asked { offers: [string(ours), string(message)].concat(), private, public, chosen, skip };
             }
             (_, Step::Asked { offers, private, public, chosen, skip: true }) => self.step = Step::Asked { offers, private, public, chosen, skip: false },
             (KEX_ANSWER, Step::Asked { offers, private, public, chosen: [kex, key_kind, mac_up, mac_down, up, down], .. }) => {
                 let mut answer = Fields(&message[1..]);
                 let (key, theirs, signature) = (answer.string()?, answer.string()?, answer.string()?);
-                let peer = agreement::UnparsedPublicKey::new(private.algorithm(), theirs);
-                let secret = agreement::agree_ephemeral(private, &peer, number).map_err(|_| other("the server's half of the key"))?;
-                let hash = if kex.ends_with("384") { &digest::SHA384 } else { &digest::SHA256 };
+                let secret = private.agree(theirs)?;
+                let hash = match kex.as_str() {
+                    k if k.ends_with("384") => &digest::SHA384,
+                    k if k.ends_with("521") || k.ends_with("512") => &digest::SHA512,
+                    k if k.ends_with("sha1") => &digest::SHA1_FOR_LEGACY_USE_ONLY,
+                    _ => &digest::SHA256,
+                };
                 let all = [&self.versions[..], &offers, &string(key), &string(public), &string(theirs), &secret].concat();
                 let hashed = digest::digest(hash, &all);
                 verify(&key_kind, key, signature, hashed.as_ref())?;
@@ -392,6 +522,8 @@ struct Link {
     out: Out,
     read: In,
     kex: Kex,
+    /// how long the way there and back took
+    trip: Duration,
 }
 
 impl Link {
@@ -426,22 +558,52 @@ impl Link {
         }
     }
 
-    async fn new(io: Stream, options: &Options, offer: Offer) -> io::Result<Link> {
+    /// With `first`, a message for the connection that goes along with the password.
+    async fn new(io: Stream, options: &Options, offer: Offer, first: Option<Vec<u8>>) -> io::Result<Link> {
         let out = Out { data: Buffer::default(), keys: Keys::None, seq: 0 };
         let read = In { data: Buffer::default(), keys: Keys::None, seq: 0, length: None };
         let kex = Kex { offer, host_keys: options.host_keys.clone(), versions: vec![], session: vec![], strict: false, step: Step::Idle };
-        let mut link = Link { io, out, read, kex };
-        link.out.data.put(format!("{}{}\r\n", options.payload, options.version).as_bytes());
+        let mut link = Link { io, out, read, kex, trip: Duration::ZERO };
+        let mut greeting = format!("{}{}\r\n", options.payload, options.version).into_bytes();
+        if let Some(keyword) = &options.hidden {
+            // what fits a packet costs no round trip on a slow way
+            let (message, mut up, down) = hide(keyword, 1000)?;
+            up.update(&greeting.clone(), &mut greeting)?;
+            link.out.data.put(&message);
+            (link.out.keys, link.read.keys) = (Keys::Hidden(up), Keys::Hidden(down));
+        }
+        link.out.data.put(&greeting);
+        // nobody sees that no other client does so
+        let hidden = options.hidden.is_some();
+        if hidden {
+            link.kex.start(&mut link.out, true)?;
+        }
         link.flush().await?;
-        // lines of a greeting may come first
+        // lines of a greeting may come first; `shown`: what of the next one is no longer hidden
+        let mut shown = 0;
         let version = loop {
-            if let Some(end) = link.read.data.bytes().iter().position(|b| *b == b'\n') {
-                let line = link.read.data.take(end + 1);
+            let there = &mut link.read.data.bytes_mut()[shown..];
+            let mut end = None;
+            for (i, byte) in there.iter_mut().enumerate() {
+                if let Keys::Hidden(down) = &mut link.read.keys {
+                    down.update(&[*byte], std::slice::from_mut(byte))?;
+                }
+                if *byte == b'\n' {
+                    end = Some(shown + i + 1);
+                    break;
+                }
+            }
+            if let Some(end) = end {
+                shown = 0;
+                let line = link.read.data.take(end);
                 let line = link.read.data.at(line).trim_ascii_end().to_vec();
                 if line.starts_with(b"SSH-") {
                     break line;
                 }
-            } else if link.read.data.len() > 8192 || link.read.data.fill(&mut link.io, 8192).await? == 0 {
+                continue;
+            }
+            shown = link.read.data.len();
+            if shown > 8192 || link.read.data.fill(&mut link.io, pool::SIZE).await? == 0 {
                 return Err(other("not an SSH server"));
             }
         };
@@ -449,16 +611,16 @@ impl Link {
             return Err(other("a server of SSH 1"));
         }
         link.kex.versions = [string(&options.version), string(version)].concat();
-        link.kex.start(&mut link.out)?;
-        link.flush().await?;
+        if !hidden {
+            link.kex.start(&mut link.out, false)?;
+            link.flush().await?;
+        }
         link.receive().await?;
-        link.sign_in(options).await?;
+        link.sign_in(options, first).await?;
         Ok(link)
     }
 
-    async fn sign_in(&mut self, options: &Options) -> io::Result<()> {
-        self.send(&[&[SERVICE], &string("ssh-userauth")]).await?;
-        self.receive().await?;
+    async fn sign_in(&mut self, options: &Options, first: Option<Vec<u8>>) -> io::Result<()> {
         let request = |method: &str, more: &[u8]| [&[AUTH][..], &string(&options.user), &string("ssh-connection"), &string(method), more].concat();
         let mut ways = vec![];
         if let Some(password) = &options.password {
@@ -472,9 +634,21 @@ impl Link {
         if ways.is_empty() {
             ways.push(request("none", &[]));
         }
+        let asked = Instant::now();
+        self.out.put(&[&[SERVICE], &string("ssh-userauth")])?;
+        let mut sent = first.is_some();
+        if let Some(first) = first {
+            self.out.put(&[&ways[0]])?;
+            self.out.put(&[&first])?;
+        }
+        self.flush().await?;
+        self.receive().await?;
+        self.trip = asked.elapsed();
         let mut wanted = String::new();
         for way in ways {
-            self.send(&[&way]).await?;
+            if !std::mem::take(&mut sent) {
+                self.send(&[&way]).await?;
+            }
             loop {
                 let answer = self.receive().await?;
                 match answer[0] {
@@ -511,6 +685,9 @@ struct Channel {
     at: usize,
     taken: u32,
     room: u32,
+    /// what the server may have on its way or waiting here, and what the app took of it since when
+    size: u32,
+    pace: Option<(Instant, u32)>,
     reader: Option<Waker>,
     /// the server's end, and that it closed it
     ended: bool,
@@ -519,13 +696,63 @@ struct Channel {
     end_sent: bool,
     close_sent: bool,
     dropped: bool,
+    /// something was said on it that the server has not answered
+    waits: bool,
     refused: Option<String>,
 }
 
+/// How long a connection is kept, and what its channels begin with.
+#[derive(Clone)]
+pub(crate) struct Keep {
+    /// with no app on it; None: for as long as it works
+    idle: Option<Duration>,
+    /// silence the server is asked after, and how long it may take to say that it is there
+    quiet: Duration,
+    answer: Duration,
+    room: u32,
+    /// what goes over requests and their answers is told how the channels do. A close goes with what is sent next there, as
+    /// it would keep that waiting for a way there and back
+    turns: Option<Arc<Turns>>,
+    /// whether the server goes on with the answer to one that has no more to say
+    half_closes: bool,
+}
+
+/// How a connection's channels do, for what carries it.
+#[derive(Default)]
+pub(crate) struct Turns {
+    /// how many wait for the server to say something
+    pub waiting: AtomicUsize,
+    /// one has more to send than the server takes yet
+    pub starved: AtomicBool,
+}
+
+impl Default for Keep {
+    fn default() -> Keep {
+        Keep { idle: Some(IDLE), quiet: Duration::from_secs(15), answer: Duration::from_secs(8), room: ROOM, turns: None, half_closes: true }
+    }
+}
+
+impl Keep {
+    /// Psiphon's: its servers let a new channel have 128 KB, whatever is asked, and more only once it is there; and they
+    /// close one whose client has no more to say, its answer still on the way.
+    pub fn psiphon(answer: Duration, turns: Option<Arc<Turns>>) -> Keep {
+        Keep { idle: None, quiet: Duration::from_secs(crate::sealed::between(50, 80).into()), answer, room: 128 << 10, turns, half_closes: false }
+    }
+}
+
+type Answered = Option<tokio::sync::oneshot::Sender<Option<Vec<u8>>>>;
+
 struct State {
     out: Out,
-    /// messages that wait for a key exchange's end
+    keep: Keep,
+    /// who waits for the answers to our requests, in their order, and since when
+    answers: VecDeque<(Instant, Answered)>,
+    /// the shortest way there and back seen, and the room its channels came to need
+    trip: Duration,
+    size: u32,
+    /// messages that wait for a key exchange's end, and those that wait for the next
     held: Vec<Vec<u8>>,
+    later: Vec<Vec<u8>>,
     busy: bool,
     channels: HashMap<u32, Channel>,
     next: u32,
@@ -547,16 +774,68 @@ impl State {
         if let Some(driver) = self.driver.take() {
             driver.wake();
         }
+        self.put_later()?;
         self.out.put(message)
+    }
+
+    /// What was to go with the next message.
+    fn put_later(&mut self) -> io::Result<()> {
+        self.later.drain(..).try_for_each(|message| self.out.put(&[&message]))
+    }
+
+    fn waits(&mut self, id: u32, on: bool) {
+        if let (Some(turns), Some(c)) = (&self.keep.turns, self.channels.get_mut(&id))
+            && std::mem::replace(&mut c.waits, on) != on
+        {
+            if on { turns.waiting.fetch_add(1, Ordering::Relaxed) } else { turns.waiting.fetch_sub(1, Ordering::Relaxed) };
+        }
     }
 
     /// Asks whether the server is still there.
     fn ask(&mut self) -> io::Result<()> {
         if self.asked.is_none() {
             self.asked = Some(Instant::now());
-            self.put(&[&[GLOBAL], &string("keepalive@openssh.com"), &[1]])?;
+            self.request("keepalive@openssh.com", &[], None)?;
         }
         Ok(())
+    }
+
+    fn request(&mut self, name: &str, payload: &[u8], answered: Answered) -> io::Result<()> {
+        self.answers.push_back((Instant::now(), answered));
+        self.put(&[&[GLOBAL], &string(name), &[1], payload])
+    }
+
+    /// The app took `n` bytes of `id`'s: tells the server of the room, once it is worth a message. There is twice as much
+    /// as the way holds: less would leave it idle, and more only queues before the other channels'. In turns the word of it
+    /// goes with a request, and what comes for it with the answer to the next: the way is as good as twice as long, and that
+    /// word costs nothing.
+    fn took(&mut self, id: u32, n: u32) -> io::Result<()> {
+        let (trip, least) = (self.trip, self.keep.room);
+        let (ways, worth) = if self.keep.turns.is_some() { (4, 8) } else { (2, 2) };
+        let Some(c) = self.channels.get_mut(&id) else { return Ok(()) };
+        c.taken += n;
+        let (since, taken) = c.pace.get_or_insert_with(|| (Instant::now(), 0));
+        *taken += n;
+        let (passed, mut size) = (since.elapsed(), c.size);
+        if passed >= trip {
+            // an app that paused says nothing of the way
+            if passed < trip * 4 + Duration::from_millis(20) {
+                // whole ways: what comes in one burst for each has come in the last of them
+                let held = u64::from(*taken) * ways / (passed.as_micros() / trip.as_micros().max(1)).max(1) as u64;
+                size = (held.min(u64::from(MOST_ROOM)) as u32).clamp(least.max(c.size - c.size / 8), MOST_ROOM.max(least));
+                self.size = size;
+            }
+            c.pace = Some((Instant::now(), 0));
+        }
+        if size < c.size {
+            let less = (c.size - size).min(c.taken);
+            (c.size, c.taken) = (c.size - less, c.taken - less);
+        }
+        let more = (c.taken + size).saturating_sub(c.size);
+        let Some(theirs) = c.theirs.filter(|_| !c.closed && more >= c.size / worth) else { return Ok(()) };
+        c.size = c.size - std::mem::take(&mut c.taken) + more;
+        c.room += more;
+        self.put(&[&[WINDOW], &theirs.to_be_bytes(), &more.to_be_bytes()])
     }
 
     fn wake_writers(&mut self) {
@@ -567,8 +846,10 @@ impl State {
         let Some(c) = self.channels.get_mut(&id) else { return Ok(()) };
         if let (Some(theirs), false) = (c.theirs, c.close_sent) {
             c.close_sent = true;
-            self.put(&[&[CLOSE], &theirs.to_be_bytes()])?;
+            let message = [&[CLOSE], &theirs.to_be_bytes()[..]];
+            if self.keep.turns.is_some() { self.later.push(message.concat()) } else { self.put(&message)? }
         }
+        self.waits(id, false);
         if self.channels.get(&id).is_some_and(|c| c.dropped && (c.closed || c.refused.is_some())) {
             self.channels.remove(&id);
             self.used = Instant::now();
@@ -593,11 +874,23 @@ impl State {
                 let theirs = m.u32()?;
                 return self.put(&[&[OPEN_FAILED], &theirs.to_be_bytes(), &1u32.to_be_bytes(), &string("no"), &string("")]);
             }
+            GLOBAL_DONE | GLOBAL_FAILED => {
+                if let Some((since, answered)) = self.answers.pop_front() {
+                    self.trip = self.trip.min(since.elapsed());
+                    if let Some(answered) = answered {
+                        let _ = answered.send((message[0] == GLOBAL_DONE).then(|| m.0.to_vec()));
+                    }
+                }
+                return Ok(());
+            }
             OPENED..=REQUEST => {}
             // answers to what was asked, and what nobody has to know
             _ => return Ok(()),
         }
         let id = m.u32()?;
+        if message[0] != WINDOW {
+            self.waits(id, false);
+        }
         // one that was dropped, its end on its way to the server
         let Some(c) = self.channels.get_mut(&id) else { return Ok(()) };
         if let Some(reader) = c.reader.take() {
@@ -605,9 +898,14 @@ impl State {
         }
         match message[0] {
             OPENED => {
-                (c.theirs, c.window, c.most) = (Some(m.u32()?), m.u32()?, m.u32()?.min(MESSAGE));
+                let theirs = m.u32()?;
+                (c.theirs, c.window, c.most) = (Some(theirs), m.u32()?, m.u32()?.min(MESSAGE));
+                let more = self.size.min(FIRST_ROOM).saturating_sub(c.size);
                 if c.dropped {
                     self.close(id)?;
+                } else if more > 0 {
+                    (c.size, c.room) = (c.size + more, c.room + more);
+                    self.put(&[&[WINDOW], &theirs.to_be_bytes(), &more.to_be_bytes()])?;
                 }
             }
             OPEN_FAILED => {
@@ -617,6 +915,9 @@ impl State {
             }
             WINDOW => {
                 c.window = c.window.saturating_add(m.u32()?);
+                if let Some(turns) = &self.keep.turns {
+                    turns.starved.store(false, Ordering::Relaxed);
+                }
                 self.wake_writers();
             }
             DATA | MORE_DATA => {
@@ -648,7 +949,7 @@ impl State {
 }
 
 /// A connection with its channels, until it is over.
-struct Mux(Mutex<State>);
+pub(crate) struct Mux(Mutex<State>, tokio::sync::Notify);
 
 /// Reads and writes it.
 struct Driver {
@@ -681,16 +982,19 @@ impl Driver {
             }
             if self.tick.poll_tick(cx).is_ready() {
                 let mut s = self.mux.0.lock().unwrap();
-                if s.asked.is_some_and(|at| at.elapsed() > Duration::from_secs(8)) {
+                if s.asked.is_some_and(|at| at.elapsed() > s.keep.answer) {
                     return Poll::Ready(Err(other("the server does not answer")));
                 }
                 // no app on it for long, or none to come
-                if s.channels.is_empty() && (s.used.elapsed() > IDLE || Arc::strong_count(&self.mux) == 1) {
+                if s.channels.is_empty() && (s.keep.idle.is_some_and(|most| s.used.elapsed() > most) || Arc::strong_count(&self.mux) == 1) {
                     s.over = Some("closed".into());
                     return Poll::Ready(Ok(()));
                 }
-                if s.heard.elapsed() > Duration::from_secs(15) {
+                if s.heard.elapsed() > s.keep.quiet {
                     s.ask()?;
+                }
+                if !s.busy {
+                    s.put_later()?;
                 }
                 continue;
             }
@@ -723,18 +1027,44 @@ impl Driver {
 }
 
 impl Mux {
-    fn start(link: Link) -> Arc<Mux> {
-        let now = Instant::now();
-        let state = State { out: link.out, held: vec![], busy: false, channels: HashMap::new(), next: 0, driver: None, writers: vec![], over: None, heard: now, asked: None, used: now };
-        let mux = Arc::new(Mux(Mutex::new(state)));
+    /// A connection over `io`, signed in to with a password, and the server's answer to a request of `name`, None when it
+    /// refuses: that and the password go with the keys' change.
+    pub async fn connect(io: Stream, options: &Options, keep: Keep, name: &str, payload: &[u8]) -> io::Result<(Arc<Mux>, Option<Vec<u8>>)> {
+        let first = [&[GLOBAL][..], &string(name), &[1], payload].concat();
+        let link = Link::new(io, options, Client::offer(options).map_err(other)?, Some(first)).await?;
+        let (answered, answer) = tokio::sync::oneshot::channel();
+        // asked when the password was, a way there and back ago
+        let asked = Instant::now().checked_sub(link.trip).unwrap_or_else(Instant::now);
+        let mux = Self::start(link, keep, [(asked, Some(answered))].into());
+        let answer = answer.await.map_err(|_| other(mux.over().unwrap_or_default()))?;
+        Ok((mux, answer))
+    }
+
+    fn start(link: Link, keep: Keep, answers: VecDeque<(Instant, Answered)>) -> Arc<Mux> {
+        let (now, idle, answer) = (Instant::now(), keep.idle, keep.answer);
+        let size = if keep.turns.is_some() { keep.room * 2 } else { keep.room };
+        let state = State { out: link.out, keep, answers, trip: link.trip, size, held: vec![], later: vec![], busy: false, channels: HashMap::new(), next: 0, driver: None, writers: vec![], over: None, heard: now, asked: None, used: now };
+        let mux = Arc::new(Mux(Mutex::new(state), tokio::sync::Notify::new()));
         let mut driver = Driver { mux: mux.clone(), io: link.io, read: link.read, kex: link.kex, sending: Buffer::default(), flushed: true, tick: tokio::time::interval(Duration::from_secs(4)) };
         tokio::spawn(async move {
-            let ended = tokio::select! {
-                r = std::future::poll_fn(|cx| driver.poll(cx)) => r,
-                _ = crate::quic_way::woke(IDLE) => Err(other("the device slept")),
+            let ended = loop {
+                tokio::select! {
+                    r = std::future::poll_fn(|cx| driver.poll(cx)) => break r,
+                    _ = crate::quic_way::woke(IDLE) => {
+                        if idle.is_some() {
+                            break Err(other("the device slept"));
+                        }
+                        // it may be there still; one that is not is known soon
+                        let mut s = driver.mux.0.lock().unwrap();
+                        let _ = s.ask();
+                        s.asked = Instant::now().checked_sub(answer - Duration::from_secs(3));
+                    }
+                }
             };
             let mut s = driver.mux.0.lock().unwrap();
             s.over = Some(ended.err().map_or("closed".into(), |e| e.to_string()));
+            s.answers.clear();
+            driver.mux.1.notify_waiters();
             s.wake_writers();
             for channel in s.channels.values_mut() {
                 if let Some(reader) = channel.reader.take() {
@@ -745,8 +1075,26 @@ impl Mux {
         mux
     }
 
+    /// Why it is over, once it is.
+    pub fn over(&self) -> Option<String> {
+        self.0.lock().unwrap().over.clone()
+    }
+
+    /// Waits until it is over: why.
+    pub async fn ended(&self) -> String {
+        loop {
+            let told = self.1.notified();
+            let mut told = std::pin::pin!(told);
+            told.as_mut().enable();
+            if let Some(why) = self.over() {
+                return why;
+            }
+            told.await;
+        }
+    }
+
     /// A channel to `target`; None: the connection is over.
-    async fn open(self: &Arc<Mux>, target: &Target) -> io::Result<Option<Connection>> {
+    pub async fn open(self: &Arc<Mux>, target: &Target) -> io::Result<Option<Connection>> {
         let (host, port) = match target {
             Target::Ip(a) => (a.ip().to_string(), a.port()),
             Target::Name(name, port) => (name.clone(), *port),
@@ -758,8 +1106,10 @@ impl Mux {
             }
             let id = s.next;
             s.next = s.next.wrapping_add(1);
-            s.channels.insert(id, Channel { room: ROOM, ..Default::default() });
-            s.put(&[&[OPEN], &string("direct-tcpip"), &id.to_be_bytes(), &ROOM.to_be_bytes(), &MESSAGE.to_be_bytes(), &string(host), &u32::from(port).to_be_bytes(), &string("0.0.0.0"), &0u32.to_be_bytes()])?;
+            let room = s.keep.room;
+            s.channels.insert(id, Channel { room, size: room, ..Default::default() });
+            s.waits(id, true);
+            s.put(&[&[OPEN], &string("direct-tcpip"), &id.to_be_bytes(), &room.to_be_bytes(), &MESSAGE.to_be_bytes(), &string(host), &u32::from(port).to_be_bytes(), &string("0.0.0.0"), &0u32.to_be_bytes()])?;
             if s.heard.elapsed() > Duration::from_secs(5) {
                 s.ask()?;
             }
@@ -784,7 +1134,7 @@ impl Mux {
 }
 
 /// A channel as the app's connection.
-struct Connection {
+pub(crate) struct Connection {
     mux: Arc<Mux>,
     id: u32,
 }
@@ -822,12 +1172,7 @@ impl AsyncRead for Connection {
             c.read.pop_front();
             c.at = 0;
         }
-        c.taken += n as u32;
-        if c.taken >= ROOM / 2 && !c.closed && let Some(theirs) = c.theirs {
-            let more = std::mem::take(&mut c.taken);
-            c.room += more;
-            s.put(&[&[WINDOW], &theirs.to_be_bytes(), &more.to_be_bytes()])?;
-        }
+        s.took(self.id, n as u32)?;
         Poll::Ready(Ok(()))
     }
 }
@@ -848,12 +1193,16 @@ impl AsyncWrite for Connection {
             return Poll::Ready(Ok(0));
         }
         if full || n == 0 {
+            if let Some(turns) = s.keep.turns.as_ref().filter(|_| n == 0) {
+                turns.starved.store(true, Ordering::Relaxed);
+            }
             if !s.writers.iter().any(|w| w.will_wake(cx.waker())) {
                 s.writers.push(cx.waker().clone());
             }
             return Poll::Pending;
         }
         c.window -= n as u32;
+        s.waits(self.id, true);
         s.put(&[&[DATA], &theirs.to_be_bytes(), &(n as u32).to_be_bytes(), &data[..n]])?;
         Poll::Ready(Ok(n))
     }
@@ -864,8 +1213,9 @@ impl AsyncWrite for Connection {
 
     fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
         let mut s = self.mux.0.lock().unwrap();
+        let half_closes = s.keep.half_closes;
         let c = s.channels.get_mut(&self.id).expect("ours");
-        if let (Some(theirs), false) = (c.theirs, c.end_sent || c.close_sent) {
+        if let (Some(theirs), false) = (c.theirs, c.end_sent || c.close_sent || !half_closes) {
             c.end_sent = true;
             s.put(&[&[END], &theirs.to_be_bytes()])?;
         }
@@ -906,9 +1256,9 @@ impl Client {
                 match kept.as_ref().filter(|m| m.0.lock().unwrap().over.is_none()) {
                     Some(mux) => mux.clone(),
                     None => {
-                        let made = async { Link::new(outbound.open().await?, &self.options, Self::offer(&self.options).map_err(other)?).await };
+                        let made = async { Link::new(outbound.open().await?, &self.options, Self::offer(&self.options).map_err(other)?, None).await };
                         let link = tokio::time::timeout(HANDSHAKE, made).await.map_err(|_| other("the server did not answer"))??;
-                        kept.insert(Mux::start(link)).clone()
+                        kept.insert(Mux::start(link, Keep::default(), VecDeque::new())).clone()
                     }
                 }
             };

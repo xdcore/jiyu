@@ -35,6 +35,8 @@ public final class MainActivity extends NativeActivity {
     private static final int NOTIFICATIONS = 73;
     private static final int IMPORT = 74;
     static final AtomicBoolean notificationConnect = new AtomicBoolean();
+    static boolean focused;
+    private final AtomicBoolean left = new AtomicBoolean();
     private final AtomicLong lastBack = new AtomicLong();
     private long handledBack;
     private OnBackInvokedCallback backCallback;
@@ -67,9 +69,11 @@ public final class MainActivity extends NativeActivity {
         }
     }
 
-    @Override protected void onResume() {
-        super.onResume();
-        JiyuVpn.refreshIdleNotification(this);
+    // the notification bar is over it, or another app: the tile may be tapped next
+    @Override public void onWindowFocusChanged(boolean focus) {
+        super.onWindowFocusChanged(focus);
+        focused = focus;
+        if (!focus) left.set(true);
     }
 
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
@@ -97,24 +101,6 @@ public final class MainActivity extends NativeActivity {
         super.onDestroy();
     }
 
-    private void setVpnNotification(boolean enabled) {
-        prefs().edit().putBoolean(JiyuVpn.NOTIFICATION_PREF, enabled).apply();
-        if (enabled && Build.VERSION.SDK_INT >= 33
-                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(new String[] { Manifest.permission.POST_NOTIFICATIONS }, NOTIFICATIONS);
-        } else {
-            JiyuVpn.refreshIdleNotification(this);
-        }
-    }
-
-    @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
-        super.onRequestPermissionsResult(request, permissions, results);
-        if (request != NOTIFICATIONS) return;
-        boolean granted = results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED;
-        prefs().edit().putBoolean(JiyuVpn.NOTIFICATION_PREF, granted).apply();
-        JiyuVpn.refreshIdleNotification(this);
-    }
-
     // Slint runs on the NativeActivity thread. Only touch Android views on the main looper.
     public String invoke(String command, String data) {
         switch (command) {
@@ -133,8 +119,15 @@ public final class MainActivity extends NativeActivity {
                 return imported.getAndSet("");
             case "take-notification-connect":
                 return notificationConnect.getAndSet(false) ? "yes" : "";
-            case "get-vpn-notification":
-                return prefs().getBoolean(JiyuVpn.NOTIFICATION_PREF, false) ? "on" : "off";
+            case "take-left":
+                return left.getAndSet(false) ? "yes" : "";
+            case "last-key":
+                return prefs().getString(JiyuVpn.LAST_KEY, "");
+            case "remember": {
+                int key = data.indexOf('\n');
+                JiyuVpn.remember(this, data.substring(0, key), data.substring(key + 1));
+                return "";
+            }
             case "get-dns":
                 return prefs().getString("dns", JiyuVpn.DEFAULT_DNS);
             case "network-dns":
@@ -201,9 +194,6 @@ public final class MainActivity extends NativeActivity {
                     break;
                 case "move-to-background":
                     moveTaskToBack(true);
-                    break;
-                case "set-vpn-notification":
-                    setVpnNotification("on".equals(data));
                     break;
                 case "set-theme":
                     boolean dark = "dark".equals(data);
@@ -274,15 +264,12 @@ public final class MainActivity extends NativeActivity {
     }
 
     private void connect() {
-        JiyuVpn.setState(this, "Connecting");
-        try {
-            startForegroundService(new Intent(this, JiyuVpn.class).putExtra("config", pending));
-        } catch (RuntimeException e) {
-            JiyuVpn.setState(this, "Disconnected");
-            JiyuVpn.refreshIdleNotification(this);
-            JiyuVpn.error.set("Android could not start the VPN.");
-        } finally {
-            pending = null;
+        if (!JiyuVpn.start(this, pending)) JiyuVpn.error.set("Android could not start the VPN.");
+        pending = null;
+        // without it the connection has no notification; Android asks twice at most
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[] { Manifest.permission.POST_NOTIFICATIONS }, NOTIFICATIONS);
         }
     }
 }

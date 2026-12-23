@@ -207,7 +207,7 @@ impl Core for Api {
     async fn log_listener(&self, request: Request<LogRequest>) -> Result<Response<BoxStream<LogMessage>>, Status> {
         let level = request.into_inner().level;
         let (tx, rx) = tokio::sync::mpsc::channel(64);
-        let mut log = self.0.log.subscribe();
+        let mut log = self.0.early.lock().unwrap().take().unwrap_or_else(|| self.0.log.subscribe());
         let mut ended = self.0.ended.clone();
         tokio::spawn(async move {
             loop {

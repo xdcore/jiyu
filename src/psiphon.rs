@@ -1,7 +1,5 @@
-//! Psiphon's lists and its server list (the current app's psiphon_server_list.dart and
-//! psiphon_servers_page.dart): got by the app, as Psiphon's own download of it is blocked on many
-//! networks; the core checks its signature and adds it to the list built into it. Its servers are
-//! tested and one can be pinned (Settings > Psiphon).
+//! Psiphon's server list: got by the app over a fetch route, as its address is blocked on many networks; a tunnel starts
+//! from it and the one built in (jiyu_net::psiphon). Its servers are tested and one can be pinned (Settings > Psiphon).
 
 use crate::argo;
 use crate::store::{self, Settings};
@@ -11,9 +9,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-pub use jiyu_net::psiphon_options::{CDNS, LIST_URL, PROTOCOLS, REGIONS, Server, country, read_servers};
-#[cfg(test)]
-use jiyu_net::psiphon_options::server_runs;
+pub use jiyu_net::psiphon::{LIST_URL, PROTOCOLS, REGIONS, Server, country, read_servers};
 
 pub fn list_file() -> PathBuf {
     store::data_dir().join("psiphon_server_list")
@@ -118,15 +114,9 @@ impl State {
     }
 }
 
-/// One server's delay in ms through a Psiphon pinned to it, in the folder of its slot, whose files no other uses
-/// meanwhile; -1 when it did not work, and why.
-pub async fn delay(settings: &serde_json::Value, ip: &str, slot: usize) -> (i32, String) {
-    let data = store::data_dir().join("working").join(format!("psiphon-test-{slot}"));
-    if let Err(e) = std::fs::create_dir_all(&data) {
-        return (-1, format!("{}: {e}", data.display()));
-    }
-    let module = jiyu_net::go::Module { program: crate::core::psiphon_path(), data, past: None };
-    match jiyu_net::url_test::psiphon_server(settings, ip, &module).await {
+/// One server's delay in ms through a Psiphon pinned to it; -1 when it did not work, and why.
+pub async fn delay(settings: &serde_json::Value, ip: &str) -> (i32, String) {
+    match jiyu_net::url_test::psiphon_server(settings, ip).await {
         Ok(delay) => ((delay.as_millis() as i32).max(1), String::new()),
         Err(e) => (-1, e),
     }
@@ -144,20 +134,19 @@ async fn tcp_delay(ip: &str, port: u16) -> i32 {
 /// Runs a test of the servers as the current app does: a TCP connection to each first, which only
 /// orders them (a middlebox can answer it), the fastest first; then a real Psiphon tunnel to each,
 /// whose result counts. A server whose own port for the protocol refused twice is not
-/// tunneled: Psiphon would dial that port alone. tunnel is the test of one IP, in the slot of its
-/// worker (delay); done is told after each result.
+/// tunneled: Psiphon would dial that port alone. tunnel is the test of one IP (delay); done is told
+/// after each result.
 pub async fn test<F>(
     state: Arc<Mutex<State>>,
     run: u64,
     servers: Vec<Server>,
     protocol: String,
-    tunnel: impl Fn(String, usize) -> F + Clone + Send + 'static,
+    tunnel: impl Fn(String) -> F + Clone + Send + 'static,
     done: impl Fn() + Clone + Send + 'static,
 ) where
     F: std::future::Future<Output = (i32, String)> + Send,
 {
     const PROBES: usize = 32;
-    // each tunnel is a Psiphon of its own
     const TUNNELS: usize = 8;
     let still = move |state: &Arc<Mutex<State>>| state.lock().unwrap().list.run == run;
 
@@ -198,7 +187,7 @@ pub async fn test<F>(
     ordered.sort_by_key(order);
     let queue = Arc::new(Mutex::new(VecDeque::from(ordered)));
     let workers: Vec<_> = (0..TUNNELS)
-        .map(|slot| {
+        .map(|_| {
             let (queue, state, probed, protocol, tunnel, done) = (queue.clone(), state.clone(), probed.clone(), protocol.clone(), tunnel.clone(), done.clone());
             tokio::spawn(async move {
                 while still(&state) {
@@ -206,7 +195,7 @@ pub async fn test<F>(
                     let own_port = server.tcp_ports.iter().find(|p| p.0 == protocol);
                     let (ms, error) = match own_port {
                         Some((_, port)) if probed.get(&server.ip) == Some(&-1) => (-1, format!("no TCP connection to its {protocol} port {port}")),
-                        _ => tunnel(server.ip.clone(), slot).await,
+                        _ => tunnel(server.ip.clone()).await,
                     };
                     state.lock().unwrap().result(run, &server.ip, ms, error);
                     done();
@@ -222,46 +211,14 @@ pub async fn test<F>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
-
-    fn hex(s: &str) -> String {
-        s.bytes().map(|b| format!("{b:02x}")).collect()
-    }
-
-    fn list(data: &str) -> Vec<u8> {
-        let package = serde_json::json!({ "data": data, "signature": "x" }).to_string();
-        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-        z.write_all(package.as_bytes()).unwrap();
-        z.finish().unwrap()
-    }
-
-    #[test]
-    fn reads_a_list() {
-        let a = hex(r#"1.2.3.4 0 x y {"ipAddress":"1.2.3.4","region":"DE","capabilities":["OSSH","QUICv1","UNFRONTED-MEEK-HTTPS-PASSTHROUGH-v2"],"sshObfuscatedPort":443,"meekServerPort":8443}"#);
-        let b = hex(r#"5.6.7.8 0 x y {"ipAddress":"5.6.7.8","region":"US","capabilities":["SSH"],"sshPort":22}"#);
-        let servers = read_servers(&list(&format!("{a}\nnot hex\n{b}\n"))).unwrap();
-        assert_eq!(servers.len(), 2);
-        let s = &servers[0];
-        assert_eq!((s.ip.as_str(), s.region.as_str()), ("1.2.3.4", "DE"));
-        assert_eq!(s.protocols, ["OSSH", "TLS-OSSH", "UNFRONTED-MEEK-HTTPS-OSSH", "QUIC-OSSH"]);
-        // TLS-OSSH on the meek port; QUIC has no TCP port
-        assert_eq!(s.tcp_ports, [("OSSH".to_string(), 443), ("TLS-OSSH".to_string(), 8443), ("UNFRONTED-MEEK-HTTPS-OSSH".to_string(), 8443)]);
-        assert!(s.runs("") && s.runs("QUIC-OSSH") && !s.runs("SSH"));
-        assert_eq!((s.tcp_port("TLS-OSSH"), s.tcp_port("QUIC-OSSH")), (Some(8443), Some(443)));
-        assert_eq!(servers[1].tcp_port(""), Some(22));
-        assert!(read_servers(b"<html>").is_err());
-    }
-
-    #[test]
-    fn fronted_cdn_forms_read_as_fronted() {
-        assert!(server_runs(&["FRONTED-MEEK"], "FRONTED-MEEK-CDN-OSSH"));
-        assert!(server_runs(&["UNFRONTED-MEEK-SESSION-TICKET-PASSTHROUGH"], "UNFRONTED-MEEK-SESSION-TICKET-OSSH"));
-        assert!(!server_runs(&["OSSH"], "SSH"));
-    }
 
     #[test]
     fn rows_by_country_then_speed() {
-        let server = |ip: &str, region: &str| Server { ip: ip.into(), region: region.into(), protocols: vec![], tcp_ports: vec![] };
+        let server = |ip: &str, region: &str| {
+            let mut server = Server::default();
+            (server.ip, server.region) = (ip.into(), region.into());
+            server
+        };
         let mut st = State::default();
         st.set_servers(vec![server("1", "US"), server("2", "DE"), server("3", "DE"), server("4", "DE")], SystemTime::UNIX_EPOCH);
         st.list.tests = [("2".to_string(), -1), ("3".to_string(), 300), ("4".to_string(), 100)].into();
@@ -280,8 +237,8 @@ mod tests {
         assert!(st.list.tests.is_empty());
     }
 
-    /// Real tunnels, one to each of eight servers: XDG_DATA_HOME=$(mktemp -d) JIYU_PSIPHON=target/jiyu-psiphon
-    /// LIST=<a server_list_compressed> cargo test -p jiyu a_tunnel_to_each -- --ignored --nocapture
+    /// Real tunnels, one to each of eight servers: LIST=net/src/psiphon/server_list cargo test -p jiyu a_tunnel_to_each --
+    /// --ignored --nocapture
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "the internet"]
     async fn a_tunnel_to_each() {
@@ -290,10 +247,10 @@ mod tests {
         let settings: serde_json::Value = serde_json::from_str(&settings.core_json(false)).unwrap();
         let servers = read_servers(&list).unwrap();
         let step = servers.len() / 8;
-        let tests = servers.iter().step_by(step).take(8).enumerate().map(|(slot, s)| delay(&settings, &s.ip, slot));
+        let tests = servers.iter().step_by(step).take(8).map(|s| delay(&settings, &s.ip));
         let results = futures_util::future::join_all(tests).await;
         results.iter().for_each(|(ms, why)| println!("{ms} ms {}", why.split(':').next_back().unwrap()));
         assert!(results.iter().any(|r| r.0 > 0));
-        assert_eq!(delay(&settings, "192.0.2.1", 0).await.0, -1, "of no list");
+        assert_eq!(delay(&settings, "192.0.2.1").await.0, -1, "of no list");
     }
 }

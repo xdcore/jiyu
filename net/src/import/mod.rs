@@ -227,6 +227,21 @@ mod tests {
     }
 
     #[test]
+    fn warps_links() {
+        let of = |link: &str| parse(link).unwrap()["endpoints"].clone();
+        // Hiddify's own way to write the second through the first
+        let two = of("warp://p1@auto#Local&&detour=warp://p2@auto#Main");
+        assert_eq!((two[0]["tag"].as_str(), two[1]["tag"].as_str(), two[1]["detour"].as_str()), (Some("Local § 0"), Some("Main § 1"), Some("Local § 0")));
+        assert_eq!(two, of("warp://p2@auto#Main -> warp://p1@auto#Local"));
+        assert_eq!((of("warp://auto")[0]["mode"].as_str(), of("warp://auto?mode=wg")[0]["mode"].as_str()), (Some("auto"), Some("wg")));
+        // a device's name is no key, and a name in the hello asks for none
+        assert!(of("warp://p1@162.159.192.1:2408?mode=masque")[0]["masque"].get("device").is_none());
+        assert_eq!(of("masque://engage.cloudflareclient.com:2408?sni=front.test")[0]["masque"]["server_name"], "front.test");
+        let key = "MHcCAQEEIOLw0fDz9PX2-Pn6-_z9_v8AAQIDBAUGBwgJCgsMDQ4P";
+        assert_eq!(parse(&format!("masque://{key}@162.159.198.1:443?sni=own.test")).unwrap()["outbounds"][0]["type"], "masque");
+    }
+
+    #[test]
     fn removed_protocols_are_left_out() {
         for link in ["dnst://a.test/dnstt/socks?pubkey=k", "dnstt://a.test?pubkey=k", "masterdns://a.test?key=k", "soar://a.test?pk=k", "tor://", "snell://k@a.test:1", "mierus://u:p@a.test?port=1&protocol=TCP"] {
             assert!(parse(link).is_err(), "{link}");

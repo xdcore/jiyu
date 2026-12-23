@@ -243,7 +243,7 @@ fn protocol(o: &Value, settings: &Value) -> Option<Result<Fixed, String>> {
         if hop.from < 5 || hop.to < hop.from {
             return Err(format!("{kind}: ports hopped over in less than 5 seconds"));
         }
-        let quic_way = |alpn: Vec<u8>, obfs: Obfs| Way { alpn, named, obfs, ports: ports.clone(), hop };
+        let quic_way = |alpn: Vec<u8>, obfs: Obfs| Way { alpn, named, obfs, ports: ports.clone(), hop, ..Default::default() };
         let password = |v: &Value| v.as_str().unwrap_or("").as_bytes().to_vec();
         let client: Arc<dyn Protocol> = match kind {
             "Hysteria 2" => {
@@ -332,6 +332,7 @@ fn protocol(o: &Value, settings: &Value) -> Option<Result<Fixed, String>> {
                     macs: list("mac"),
                     kex: list("kex_algorithm"),
                     udp: over_tcp(&o)?,
+                    hidden: None,
                 })?)
             }
             "MasterDNS" => Arc::new(crate::masterdns::Client::parse(&o)?),

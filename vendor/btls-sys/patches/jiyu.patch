@@ -1,8 +1,8 @@
 diff --git a/include/openssl/ssl.h b/include/openssl/ssl.h
-index dd81949..e100662 100644
+index dd81949..8037254 100644
 --- a/include/openssl/ssl.h
 +++ b/include/openssl/ssl.h
-@@ -5285,6 +5285,29 @@ OPENSSL_EXPORT int SSL_CTX_set_extension_order(SSL_CTX *ctx, const uint16_t *ids
+@@ -5285,6 +5285,33 @@ OPENSSL_EXPORT int SSL_CTX_set_extension_order(SSL_CTX *ctx, const uint16_t *ids
  // send record size limit extension.
  OPENSSL_EXPORT void SSL_set_record_size_limit(SSL *ssl, uint16_t limit);
  
@@ -29,6 +29,10 @@ index dd81949..e100662 100644
 +              const uint8_t x25519_private_key[32], void *arg),
 +    void *arg);
 +
++// SSL_set_client_random (Jiyu) has |ssl|'s ClientHello sent with |random|,
++// which must not have been sent before (Psiphon's servers know a client by it).
++OPENSSL_EXPORT void SSL_set_client_random(SSL *ssl, const uint8_t random[32]);
++
  // SSL_CTX_set_record_size_limit configures whether sockets on |ctx| should
  // send record size limit extension.
  OPENSSL_EXPORT void SSL_CTX_set_record_size_limit(SSL_CTX *ctx, uint16_t limit);
@@ -49,7 +53,7 @@ index be01d9c..4635d2b 100644
    CBB enc_cbb, payload_cbb;
    uint8_t *payload;
 diff --git a/ssl/extensions.cc b/ssl/extensions.cc
-index f460204..56be626 100644
+index 1240cc6..3fd5e6a 100644
 --- a/ssl/extensions.cc
 +++ b/ssl/extensions.cc
 @@ -327,7 +327,11 @@ bool tls12_check_peer_sigalg(const SSL_HANDSHAKE *hs, uint8_t *out_alert,
@@ -84,7 +88,7 @@ index f460204..56be626 100644
    }
  
 diff --git a/ssl/handshake_client.cc b/ssl/handshake_client.cc
-index 378bc70..4963790 100644
+index 1380bea..5e92a35 100644
 --- a/ssl/handshake_client.cc
 +++ b/ssl/handshake_client.cc
 @@ -260,6 +260,29 @@ bool ssl_add_client_hello(SSL_HANDSHAKE *hs) {
@@ -117,8 +121,19 @@ index 378bc70..4963790 100644
    return ssl->method->add_message(ssl, std::move(msg));
  }
  
+@@ -419,6 +442,10 @@ static enum ssl_hs_wait_t do_start_connect(SSL_HANDSHAKE *hs) {
+   if (!RAND_bytes(ssl->s3->client_random, sizeof(ssl->s3->client_random))) {
+     return ssl_hs_error;
+   }
++  if (hs->config->has_client_random) {  // Jiyu
++    OPENSSL_memcpy(ssl->s3->client_random, hs->config->client_random,
++                   sizeof(ssl->s3->client_random));
++  }
+   if (hs->selected_ech_config &&
+       !RAND_bytes(hs->inner_client_random, sizeof(hs->inner_client_random))) {
+     return ssl_hs_error;
 diff --git a/ssl/internal.h b/ssl/internal.h
-index c80e565..12e9a74 100644
+index c80e565..cb86d68 100644
 --- a/ssl/internal.h
 +++ b/ssl/internal.h
 @@ -1612,7 +1612,8 @@ enum ssl_grease_index_t {
@@ -131,7 +146,7 @@ index c80e565..12e9a74 100644
  };
  
  enum tls12_server_hs_state_t {
-@@ -3426,6 +3427,25 @@ struct SSL_CONFIG {
+@@ -3426,6 +3427,30 @@ struct SSL_CONFIG {
    // record_size_limit is whether to send record size limit extension.
    uint16_t record_size_limit = 0;
  
@@ -154,14 +169,19 @@ index c80e565..12e9a74 100644
 +                         void *arg) = nullptr;
 +  void *client_hello_cb_arg = nullptr;
 +
++  // client_random, if |has_client_random|, is the ClientHello's random
++  // (Jiyu: Psiphon's).
++  bool has_client_random = false;
++  uint8_t client_random[SSL3_RANDOM_SIZE] = {0};
++
    // delegated_credentials, if not empty, is the set of signature algorithms
    // supported by the client.
    Array<uint16_t> delegated_credentials;
 diff --git a/ssl/ssl_lib.cc b/ssl/ssl_lib.cc
-index f2e3a70..581701d 100644
+index 117b9c9..635e530 100644
 --- a/ssl/ssl_lib.cc
 +++ b/ssl/ssl_lib.cc
-@@ -2204,6 +2204,35 @@ void SSL_set_record_size_limit(SSL *ssl, uint16_t limit) {
+@@ -2204,6 +2204,42 @@ void SSL_set_record_size_limit(SSL *ssl, uint16_t limit) {
    ssl->config->record_size_limit = limit;
  }
  
@@ -191,6 +211,13 @@ index f2e3a70..581701d 100644
 +  if (ssl->config) {
 +    ssl->config->client_hello_cb = cb;
 +    ssl->config->client_hello_cb_arg = arg;
++  }
++}
++
++void SSL_set_client_random(SSL *ssl, const uint8_t random[32]) {
++  if (ssl->config) {
++    ssl->config->has_client_random = true;
++    OPENSSL_memcpy(ssl->config->client_random, random, SSL3_RANDOM_SIZE);
 +  }
 +}
 +

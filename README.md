@@ -1,7 +1,6 @@
 # Jiyu
 
-A VPN client in Rust: its UI ([Slint](https://slint.dev)), its VPN service and its engine. Psiphon alone is in Go, a
-program of its own.
+A VPN client in Rust: its UI ([Slint](https://slint.dev)), its VPN service and its engine, with every protocol.
 
 The [Android ARM64 app](android/README.md) has its own Slint UI and an Android
 VpnService using the shared Rust engine. Build it with `./android/build.sh`.
@@ -9,7 +8,8 @@ VpnService using the shared Rust engine. Build it with `./android/build.sh`.
 Linux and Android take the same profiles (subscription links, share links, sing-box, Xray,
 Clash, WireGuard and OpenVPN configs); the General, DNS, Routing (LAN and Iran direct, with
 Chocolate4U's rule-sets downloaded by the app), UDP noise and MHR settings. A profile's configs are listed
-one by one, as in v2rayNG: one is picked, edited on its own page, and only it runs when connected.
+one by one, as in v2rayNG: one is picked, edited on its own page (a field for each of its protocol's options, the
+transport's, TLS's and AmneziaWG's), and only it runs when connected.
 Subscriptions show their traffic and days left, and download with their own user agent through
 Direct, Fragment, WARP or MHR.
 
@@ -26,11 +26,10 @@ In `service/src/wg/` and the crate `net/`, which Android shares:
 - DNS over UDP, TCP, TLS, QUIC, HTTPS and HTTP/3
 - Shadowsocks (AEAD and 2022, with simple-obfs, v2ray-plugin or shadow-tls), ShadowTLS 1 to 3, AnyTLS, SSH, Naive
 - Hysteria 1 and 2 (salamander, gecko, port hopping), TUIC, mKCP, VMess with alterId
-- AmneziaWG 1 to 3, WireGuard with several peers, `warp://` and `masque://` links, OpenVPN
+- AmneziaWG 1 to 3 (without its I1 to I5 where a filter drops what they look like), WireGuard with several peers,
+  `warp://` and `masque://` links, OpenVPN
 - one config through another (`detour`), as many as there are
 - Argo past an SNI spoof, Settings > Spoof: SEQ, TTL, timestamp, old ACK or no ACK flag on Linux, TTL on Android
-
-How each came from Go, step by step: `../plan.md` (Persian).
 
 ### URL test
 
@@ -50,7 +49,7 @@ Reconnect after changing the route. The Proton server test checks the server dir
 The shared Rust chain engine (`net/src/chain.rs`) takes VPN traffic through the
 two legs in order. WARP, Proton, Argo and Config can be used in either position.
 Fragment is available as an unblocker. MHR is a web relay and can only be the
-last leg. Psiphon runs in Go and provides TCP only. For WARP through Psiphon use
+last leg. Psiphon carries TCP only. For WARP through Psiphon use
 MASQUE HTTP/2 or Auto. For Proton through Psiphon use TCP or Stealth. If Psiphon
 is the exit, choose TCP, TLS or HTTPS for DNS. Unsupported chains return an error.
 Imported multi-hop strings are separate from this menu.
@@ -97,8 +96,10 @@ OpenVPN 3 Core inside the Rust engine. Jiyu handles routing, DNS and the packet
 stack. Client certificates and keys are inline. Static-key mode and OpenVPN
 server profiles are unsupported.
 
-Psiphon's protocol is Go's on both systems (`../hiddify-app-main/hiddify-core/AGENTS.md`):
-on Linux a process that ends with its tunnel, reached over SOCKS on loopback (`net/src/go.rs`).
+Psiphon (`net/src/psiphon.rs`) tries many servers and ways at once, 10 a second, and keeps the first that connects:
+SSH, OSSH, TLS-OSSH, Shadowsocks, QUIC and meek straight to a server, and meek through Akamai where the servers' own
+addresses are blocked. For that the edges come from DNS, by the names the servers' entries say, and the TLS says the name
+of another site there that the filter lets through; Settings > Psiphon takes an SNI and addresses of your own instead.
 
 How it stays light: WireGuard's packets go in batches (the TUN's and UDP's segmentation offloads); one
 thread does the work and another comes only once it is full; the apps' TCP reaches a proxy over the
@@ -145,6 +146,22 @@ core, the same way; XHTTP and WebSocket the middle of three runs of each in turn
 either: Xray's own pace, a POST of 1 MB every 30 ms. VMess in TLS seals its data twice since 0.9.9 (Go's numbers are from
 before): Xray's servers refuse it otherwise since 26.11.
 
+Psiphon, its Go client against ours (9.9.38), both with Psiphon's own server: a download without a delay in MB/s, then with
+one of 100 ms, where the round trips count:
+
+| | Rust | Go | Rust, 100 ms | Go, 100 ms |
+|---|---|---|---|---|
+| OSSH (ours in ChaCha20, which hides the lengths) | 399 | 463 | 3.5 to 4.9 | 0.7 |
+| SSH | 922 | 364 | | |
+| TLS-OSSH | 739 | 341 | | |
+| Shadowsocks-OSSH | 562 | 234 | | |
+| QUIC-OSSH | 287 | 173 | | |
+| meek over HTTP | 80 | 3.6 | 4.3 | 0.4 |
+| meek over HTTPS | 63 | 3.3 | | |
+
+Connecting takes 0.6 s against 1 s there, a request over meek 230 ms against 440 to 546. Through the CDN on a filtered line
+(FRONTED-MEEK-CDN-OSSH, 2026-12-23): connected in 1.1 to 1.8 s against 15 to 24.5 s, 0.68 MB/s down against 0.07.
+
 Memory while connected over WireGuard: 13 MB against 183 MB. With VMess over WebSocket and 200 connections
 open and quiet, then closed, twice: 38 then 20 MB, 21 then 17 MB (0.9.7.1: 84, 84, 151, 151). To measure:
 `service/tests/vmess.sh` (`PROXY=trojan` or `vless`, `MEMORY=1`) and `service/tests/wg.sh`, with
@@ -153,7 +170,8 @@ open and quiet, then closed, twice: 38 then 20 MB, 21 then 17 MB (0.9.7.1: 84, 8
 
 ## Build and run
 
-Needs Rust (stable), `protoc`, and Go for Psiphon. On Linux it connects through its own VPN service, JiyuAdminBG on port
+Needs Rust (stable), `protoc`, and Psiphon's public server list, which is not in git:
+`curl -fL -o net/src/psiphon/server_list https://s3.amazonaws.com//psiphon/web/mjr4-p23r-puwl/server_list_compressed`. On Linux it connects through its own VPN service, JiyuAdminBG on port
 18030, beside Hiddify's. `packaging/build-deb.sh` builds the `.deb`, whose install sets the service up (apt asks for the
 password); without it, Jiyu asks for the password at the first connect.
 

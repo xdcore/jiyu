@@ -411,6 +411,12 @@ pub(crate) fn unverified_ssl(server_name: &str, hello: &Hello) -> io::Result<btl
     ssl(server_name, hello, Verify::Nothing, None, false, None, None)
 }
 
+/// The random its ClientHello has.
+pub(crate) fn set_random(ssl: &mut btls::ssl::Ssl, random: &[u8; 32]) {
+    // SAFETY: an SSL of ours, which copies the 32 bytes
+    unsafe { btls_sys::SSL_set_client_random(ssl.as_ptr(), random.as_ptr()) };
+}
+
 /// A ClientHello's record as `hello`, for no connection (crate::spoof's fake one).
 pub(crate) fn client_hello(server_name: &str, hello: &Hello) -> io::Result<Vec<u8>> {
     let (near, mut far) = tokio::io::duplex(1 << 14);

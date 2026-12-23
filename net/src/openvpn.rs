@@ -573,7 +573,7 @@ mod tests {
         let config = crate::import::parse(&content).unwrap().to_string();
         let settings = json!({"remote-dns-address": "local", "direct-dns-address": "local"});
         let plan = crate::chain::Plan::single(&settings, &config);
-        let chain = crate::chain::Chain::open(&plan, dns::Ways::plain(), std::path::Path::new("/tmp"), None).await.unwrap();
+        let chain = crate::chain::Chain::open(&plan, dns::Ways::plain(), std::path::Path::new("/tmp"), crate::chain::quiet()).await.unwrap();
 
         tokio::time::timeout(Duration::from_secs(10), async {
             let to = "10.8.0.1:8080".parse().unwrap();

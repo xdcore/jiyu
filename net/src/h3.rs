@@ -169,9 +169,13 @@ fn read_text(b: &[u8], n: u32) -> Option<(String, usize)> {
     Some((String::from_utf8(bytes).ok()?, end))
 }
 
-/// A response's fields: names of the static table that are no status are empty; None for what this does not read.
+/// A response's fields: names of the static table that are neither the status nor a cookie's are empty; None for what this does not read.
 pub fn fields(section: &[u8]) -> Option<Vec<(String, String)>> {
-    let named = |index: u64| STATUS.iter().find(|(x, _)| *x == index).map(|(_, s)| (":status".to_string(), s.to_string())).unwrap_or_default();
+    let named = |index: u64| match STATUS.iter().find(|(x, _)| *x == index) {
+        Some((_, s)) => (":status".to_string(), s.to_string()),
+        None if index == 14 => ("set-cookie".into(), String::new()),
+        None => Default::default(),
+    };
     // required insert count, then the base
     let (_, a) = read_prefixed(section, 8)?;
     let (_, b) = read_prefixed(section.get(a..)?, 7)?;

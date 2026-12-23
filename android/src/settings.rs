@@ -1,7 +1,7 @@
-use crate::activity::{AppWindow, PsiphonCdn};
-use jiyu_net::psiphon_options::{CDNS, PROTOCOLS, REGIONS};
+use crate::activity::AppWindow;
+use jiyu_net::psiphon::{PROTOCOLS, REGIONS};
 use serde_json::{Value, json};
-use slint::{Model, ModelRc, SharedString, VecModel};
+use slint::{ModelRc, SharedString, VecModel};
 use std::path::Path;
 
 const NETWORKS: &[&str] = &["public", "bridge", "falcon"];
@@ -215,19 +215,19 @@ pub(crate) fn show(ui: &AppWindow, value: &Value) {
     ui.set_trick_segment_size(tricks["segment-size"].as_str().unwrap_or("10-100").into());
     ui.set_trick_segment_sleep(tricks["segment-sleep"].as_str().unwrap_or("0").into());
     ui.set_trick_segment_max_split(tricks["segment-max-split"].as_str().unwrap_or("").into());
-    let p = &value["psiphon"];
-    ui.set_psiphon_region(REGIONS.iter().position(|r| Some(r.0) == p["egress_region"].as_str()).unwrap_or_default() as i32);
-    let protocol = p["limit_tunnel_protocols"][0].as_str().unwrap_or_default();
-    ui.set_psiphon_protocol(PROTOCOLS.iter().position(|&p| p == protocol).map_or(0, |i| i as i32 + 1));
-    ui.set_psiphon_conduit(text(&p["inproxy_personal_compartment_id"]));
+    let (p, was) = (&value["unblocker"]["psiphon"], &value["psiphon"]);
+    // as 9.9.37 kept it, and those before
+    let was = was.is_object().then(|| json!({
+        "region": was["egress_region"], "protocol": was["limit_tunnel_protocols"][0], "server": was["target_server"], "route": was["route"],
+        "edges": joined(&was["scanner"]["cidrs"], "\n").as_str(), "server-names": joined(&was["scanner"]["server_names"], ", ").as_str(),
+    }));
+    let p = was.as_ref().unwrap_or(p);
+    ui.set_psiphon_region(REGIONS.iter().position(|r| Some(r.0) == p["region"].as_str()).unwrap_or_default() as i32);
+    ui.set_psiphon_protocol(PROTOCOLS.iter().position(|&x| Some(x) == p["protocol"].as_str()).map_or(0, |i| i as i32 + 1));
     ui.set_psiphon_route(position(FETCH, &p["route"], 0));
-    ui.set_psiphon_pinned(text(&p["target_server"]));
-    ui.set_psiphon_edges(joined(&p["scanner"]["cidrs"], ", "));
-    ui.set_psiphon_names(joined(&p["scanner"]["server_names"], ", "));
-    ui.set_psiphon_cdns(ModelRc::new(VecModel::from(CDNS.iter().map(|&(key, name)| PsiphonCdn {
-        name: name.into(),
-        on: p["scanner"]["sets"].as_array().is_some_and(|sets| sets.iter().any(|v| v == key)),
-    }).collect::<Vec<_>>())));
+    ui.set_psiphon_pinned(text(&p["server"]));
+    ui.set_psiphon_edges(text(&p["edges"]));
+    ui.set_psiphon_names(text(&p["server-names"]));
 }
 
 pub(crate) fn snapshot(ui: &AppWindow) -> Value {
@@ -240,7 +240,15 @@ pub(crate) fn snapshot(ui: &AppWindow) -> Value {
     let psiphon_protocol = (ui.get_psiphon_protocol() > 0).then(||
         PROTOCOLS.get((ui.get_psiphon_protocol() - 1) as usize).copied()
     ).flatten();
-    let sets: Vec<_> = ui.get_psiphon_cdns().iter().zip(CDNS).filter_map(|(cdn, (key, _))| cdn.on.then_some(key)).collect();
+    let psiphon = json!({
+        "region": REGIONS.get(ui.get_psiphon_region() as usize).map_or("AUTO", |r| r.0),
+        "protocol": psiphon_protocol.unwrap_or_default(),
+        "server": ui.get_psiphon_pinned().as_str(),
+        "edges": ui.get_psiphon_edges().trim(),
+        "server-names": ui.get_psiphon_names().trim(),
+        "route": psiphon_route,
+        "fetch": { "mode": psiphon_mode },
+    });
     let warp = json!({
         "endpoint": selected(ENDPOINTS, ui.get_warp_endpoint()),
         "license-key": ui.get_warp_license().trim(),
@@ -301,7 +309,7 @@ pub(crate) fn snapshot(ui: &AppWindow) -> Value {
         },
         "proton-fetch": { "mode": selected(PROTON_FETCH, ui.get_proton_route()) },
         "warp-mode": warp_mode,
-        "unblocker": { "warp": warp, "mode":mode.filter(|_| status == "unblocker") },
+        "unblocker": { "warp": warp, "psiphon": psiphon, "mode":mode.filter(|_| status == "unblocker") },
         "region": selected(ARGO_REGIONS, ui.get_argo_region()),
         "argo": {
             "network": selected(NETWORKS, ui.get_argo_network()),
@@ -347,15 +355,6 @@ pub(crate) fn snapshot(ui: &AppWindow) -> Value {
             "segment-size": ui.get_trick_segment_size().trim(),
             "segment-sleep": ui.get_trick_segment_sleep().trim(),
             "segment-max-split": ui.get_trick_segment_max_split().trim(),
-        },
-        "psiphon": {
-            "egress_region": REGIONS.get(ui.get_psiphon_region() as usize).map_or("", |r| if r.0 == "AUTO" { "" } else { r.0 }),
-            "inproxy_personal_compartment_id": ui.get_psiphon_conduit().trim(),
-            "limit_tunnel_protocols": psiphon_protocol.into_iter().collect::<Vec<_>>(),
-            "target_server": ui.get_psiphon_pinned().as_str(),
-            "route": psiphon_route,
-            "fetch-mode": psiphon_mode,
-            "scanner": { "sets": sets, "cidrs": list(&ui.get_psiphon_edges()), "server_names": list(&ui.get_psiphon_names()) },
         },
     })
 }

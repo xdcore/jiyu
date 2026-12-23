@@ -1,7 +1,7 @@
 #!/bin/sh
 # SOCKS and HTTP proxies on the Rust engine end to end, Shadowsocks beside them, and DNS tunnels (dnstt-server,
 # masterdns-server, slipstream-server and soar-server, those that are in target/servers: jiyu/plan.md says from where),
-# and the app's URL test of each, in namespaces of its own (as vmess.sh: no password, the host's network
+# Psiphon straight to its server and through a CDN's edges, and the app's URL test of each, in namespaces of its own (as vmess.sh: no password, the host's network
 # untouched). The servers are sing-box's (servers.sh); the site is reached through them alone.
 # Usage: service/tests/plain.sh     SERVICE_BIN: another build of the service; WAYS=masterdns: that alone
 set -eu
@@ -110,6 +110,25 @@ if [ -x "$work/doh" ] && [ -n "$tunnels" ]; then
   bg="$bg $!"
 fi
 
+psiphond() { # $1: its folder, $2: its address, the rest PROTOCOL:port; its entry goes where the service knows servers from
+  dir="$work/$1" at=$2
+  shift 2
+  mkdir -p "$dir" "$work/data/psiphon"
+  LOG_LEVEL=error "$root/target/servers/psiphond" generate "$dir" "$at" "$@"
+  python3 -I -c 'import json, sys; p = sys.argv[1]; c = json.load(open(p)); c.update(AllowBogons=True, RunPacketTunnel=False); json.dump(c, open(p, "w"))' "$dir/psiphond.config"
+  (cat "$dir/entry"; echo) >>"$work/data/psiphon/servers"
+  # it looks names up as the system does
+  echo 203.0.113.80 site.test >"$work/hosts"
+  $S unshare -m sh -c 'mount --bind "$1" /etc/hosts; exec "$2" run "$3"' sh "$work/hosts" "$root/target/servers/psiphond" "$dir" >"$dir.log" 2>&1 &
+  bg="$bg $!"
+}
+for i in 5 20 25; do $S ip addr add 10.99.0.$i/24 dev v1; done
+psiphond psiphon 10.99.0.1 OSSH:2002 UNFRONTED-MEEK-OSSH:2005
+psiphond fronted 10.99.0.5 FRONTED-MEEK-OSSH:443
+front=$(python3 -I -c 'import json, sys; t = bytes.fromhex(open(sys.argv[1]).read().strip()).decode(); e = json.loads(t[t.index("{"):]); print(e.get("meekFrontingHost") or e["meekFrontingHosts"][0])' "$work/fronted/entry")
+$S "$root/target/servers/cdn" https://10.99.0.5:443 "$front" store.steampowered.com 10.99.0.20 10.99.0.25 >"$work/cdn.log" 2>&1 &
+bg="$bg $!"
+
 export JIYU_SERVICE_DATA="$work/data" JIYU_SERVICE_RUN="$work/run" JIYU_SERVICE_LISTEN=127.0.0.1:18030
 export JIYU_ENGINE_NO_RESOLVED=1 DATA="$work/data"
 "${SERVICE_BIN:-$root/target/debug/jiyu-service}" run >"$work/service.log" 2>&1 &
@@ -132,9 +151,12 @@ over() { # how a tunnel's resolver is asked, by the end of its name; $2: that re
     *) echo "\"resolvers\":\"10.99.0.1:$3\"" ;;
   esac
 }
-for way in ${WAYS:-socks http https shadowsocks $tunnels}; do
-  udp=yes count=10
+for way in ${WAYS:-socks http https shadowsocks psiphon psiphon-meek psiphon-cdn $tunnels}; do
+  udp=yes count=10 psiphon= out='"type":"direct"'
   case $way in
+    psiphon) psiphon='"protocol":"OSSH","server":"10.99.0.1"' ;;
+    psiphon-meek) psiphon='"protocol":"UNFRONTED-MEEK-OSSH","server":"10.99.0.1"' ;;
+    psiphon-cdn) psiphon='"protocol":"FRONTED-MEEK-CDN-OSSH","server":"10.99.0.5","edges":"10.99.0.16/28"' ;;
     socks) out="\"type\":\"socks\",\"server_port\":1001,$login" ;;
     http) out="\"type\":\"http\",\"server_port\":1002,$login" udp= ;;
     https) out="\"type\":\"http\",\"server_port\":1003,$login,\"tls\":{\"enabled\":true,\"insecure\":true,\"server_name\":\"front.test\"}" udp= ;;
@@ -145,6 +167,10 @@ for way in ${WAYS:-socks http https shadowsocks $tunnels}; do
     shadowsocks) out='"type":"shadowsocks","server_port":1004,"method":"aes-128-gcm","password":"p"' ;;
   esac
   export CONFIG="{\"outbounds\":[{\"tag\":\"p\",\"server\":\"10.99.0.1\",$out}]}" SETTINGS="$(settings true)"
+  if [ -n "$psiphon" ]; then
+    udp=
+    SETTINGS="${SETTINGS%\}},\"builtin-profile\":\"psiphon\",\"unblocker\":{\"psiphon\":{$psiphon}}}"
+  fi
   echo "--- $way"
   check "the URL test, with no TUN and no service" "$probe delay | grep -q 'delay ms'"
   check "the service's own test" "$probe test | grep -q 'delay ms'"

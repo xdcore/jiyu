@@ -57,7 +57,8 @@ impl Targets {
         Targets::parse(IRAN)
     }
 
-    /// IPv4 addresses and CIDRs, however they are separated; what follows a # is a comment.
+    /// IPv4 addresses, CIDRs and ranges (1.2.3.0-1.2.3.99, 1.2.3.0-99), however they are separated; what follows a # is a
+    /// comment.
     pub fn parse(text: &str) -> Targets {
         let lines = text.trim_start_matches('\u{feff}').lines().map(|l| l.split('#').next().unwrap_or(""));
         let words = lines.flat_map(|l| l.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';'))).filter(|w| !w.is_empty());
@@ -81,15 +82,20 @@ impl Targets {
         Targets { ranges, total, skipped }
     }
 
-    fn at(&self, i: u64) -> Ipv4Addr {
+    pub(crate) fn at(&self, i: u64) -> Ipv4Addr {
         let (first, before) = self.ranges[self.ranges.partition_point(|r| r.1 <= i) - 1];
         Ipv4Addr::from((u64::from(first) + i - before) as u32)
     }
 }
 
-/// An address or CIDR as its first address and the one past its last.
+/// An address, a CIDR or two addresses as the first address and the one past the last.
 fn span(word: &str) -> Option<(u64, u64)> {
-    let word = word.strip_suffix(":53").unwrap_or(word);
+    let word = word.strip_suffix(":53").or(word.strip_suffix(":443")).unwrap_or(word);
+    if let Some((from, to)) = word.split_once('-') {
+        let from: Ipv4Addr = from.parse().ok()?;
+        let to = to.parse().or_else(|_| to.parse::<u8>().map(|last| Ipv4Addr::from(u32::from(from) & !255 | u32::from(last)))).ok()?;
+        return (from <= to).then(|| (u64::from(u32::from(from)), u64::from(u32::from(to)) + 1));
+    }
     let (ip, prefix) = word.split_once('/').unwrap_or((word, "32"));
     let size = 1u64 << 32u32.checked_sub(prefix.parse().ok()?)?;
     let first = u64::from(u32::from(ip.parse::<Ipv4Addr>().ok()?)) & !(size - 1);
@@ -98,7 +104,7 @@ fn span(word: &str) -> Option<(u64, u64)> {
 
 /// Every number below `total` once, out of order, with nothing kept: a generator that goes through a whole
 /// power of two, without those past the end.
-fn shuffled(total: u64, seed: u64) -> impl Iterator<Item = u64> + Clone {
+pub(crate) fn shuffled(total: u64, seed: u64) -> impl Iterator<Item = u64> + Clone {
     let size = total.next_power_of_two();
     let (step, add) = (seed & !7 | 5, seed >> 32 | 1);
     let mut x = seed;
@@ -137,7 +143,7 @@ fn knows(code: u8) -> bool {
     matches!(code, 0 | 3)
 }
 
-fn random() -> u64 {
+pub(crate) fn random() -> u64 {
     RandomState::new().hash_one(0)
 }
 

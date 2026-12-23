@@ -31,6 +31,12 @@ pub(super) fn vmess_base64(payload: &str) -> Option<Value> {
             params.entry("servicename".into()).or_insert(path);
         }
     }
+    // XHTTP has no header, and its mode there
+    if params.get("type").is_some_and(|network| matches!(network.as_str(), "xhttp" | "splithttp"))
+        && let Some(mode) = params.remove("headertype").filter(|m| matches!(m.as_str(), "auto" | "packet-up" | "stream-up" | "stream-one"))
+    {
+        params.entry("mode".into()).or_insert(mode);
+    }
     let name = decoded["ps"].as_str().filter(|s| !s.is_empty()).unwrap_or("vmess");
     let mut result = outbound("vmess", name, decoded["add"].as_str()?, text(&decoded["port"]).parse().unwrap_or(443), decoded["id"].as_str()?, &params);
     vmess_fields(&mut result, &text(&decoded["scy"]), &text(&decoded["aid"]), &text(&decoded["packetEncoding"]));

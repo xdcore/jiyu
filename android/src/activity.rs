@@ -1,6 +1,6 @@
-use crate::{builtin, mhr, pings, profiles, proton, resolvers, servers, settings, tunnels};
+use crate::{builtin, form, mhr, pings, profiles, proton, resolvers, servers, settings, tunnels};
 use crate::{traffic, traffic_format::{size, speed}};
-use slint::{Model, ModelRc};
+use slint::Model;
 use jni::{JavaVM, JValue, jni_sig, jni_str, objects::{JObject, JString}};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -28,6 +28,9 @@ pub(crate) fn android(app: &AndroidApp, command: &str, data: &str) -> jni::error
 #[derive(Default, Serialize, Deserialize)]
 struct Library {
     entries: Vec<(String, Value)>,
+    /// the user's names of subscriptions, by their link
+    #[serde(default)]
+    names: HashMap<String, String>,
     selected: usize,
     #[serde(default)]
     show_builtins: bool,
@@ -76,7 +79,8 @@ impl Library {
             self.show_builtin(ui);
         } else {
             let names: Vec<_> = self.groups.iter().map(|group| {
-                profile_row(&self.entries[group[0]].1).name
+                let (source, item) = &self.entries[group[0]];
+                self.names.get(source).map_or_else(|| profile_row(item).name, |name| name.into())
             }).collect();
             ui.set_profiles(Rc::new(VecModel::from(names)).into());
             self.show_selection(ui);
@@ -91,6 +95,15 @@ impl Library {
             &self.builtin_key
         };
         builtin::PROFILES.iter().position(|&(id, _)| id == key).unwrap_or(builtin::ARGO)
+    }
+
+    /// What is connected with it, as the notification names it.
+    fn title(&self) -> String {
+        if self.show_builtins {
+            builtin::PROFILES[self.current_builtin()].1.into()
+        } else {
+            self.entries.get(self.selected).map_or_else(String::new, |(_, item)| profile_row(item).name.into())
+        }
     }
 
     /// What the URL test of the profile picked is kept by.
@@ -150,8 +163,27 @@ impl Library {
             self.entries.remove(self.selected);
         } else {
             self.entries.retain(|(s, _)| *s != source);
+            self.names.remove(&source);
         }
         ui.set_message("".into());
+        self.show(ui);
+        self.save(ui);
+    }
+
+    /// The entry the page shows: the i-th of the profile picked.
+    fn entry(&self, ui: &AppWindow, i: i32) -> Option<usize> {
+        self.groups.get(ui.get_profile_index() as usize)?.get(i as usize).copied()
+    }
+
+    /// Gives the subscription at `old` its name, and what `new` had when it is another link.
+    fn rename(&mut self, ui: &AppWindow, old: &str, new: &str, name: &str) {
+        self.names.remove(old);
+        if !name.trim().is_empty() {
+            self.names.insert(new.into(), name.trim().into());
+        }
+        if old != new {
+            self.entries.retain(|(s, _)| s != old);
+        }
         self.show(ui);
         self.save(ui);
     }
@@ -226,7 +258,8 @@ fn android_main(app: AndroidApp) {
     store.show(&ui);
     let library = Rc::new(RefCell::new(store));
     let (tx, rx) = mpsc::channel();
-    let import = move |ui: &AppWindow, input: String| {
+    // `edits`: the link of the subscription it takes the place of, and its name
+    let import = move |ui: &AppWindow, input: String, edits: Option<(String, String)>| {
         if ui.get_profile_busy() || ui.get_state() != "off" { return }
         if input.trim().is_empty() {
             import_message(ui, "Paste a subscription link, share links or a config.");
@@ -239,7 +272,7 @@ fn android_main(app: AndroidApp) {
             let result = tokio::runtime::Builder::new_current_thread().enable_all().build()
                 .map_err(|_| "Cannot start download.".to_owned())
                 .and_then(|rt| rt.block_on(profiles::import(input)));
-            let _ = tx.send(result);
+            let _ = tx.send((edits, result));
         });
     };
     ui.on_select_profile({
@@ -270,11 +303,42 @@ fn android_main(app: AndroidApp) {
         let (weak, library) = (ui.as_weak(), library.clone());
         move |i| if let Some(ui) = weak.upgrade() {
             let mut store = library.borrow_mut();
-            if let Some(&index) = store.groups.get(ui.get_profile_index() as usize)
-                .and_then(|group| group.get(i as usize))
-            {
+            if let Some(index) = store.entry(&ui, i) {
                 store.select(&ui, index);
             }
+        }
+    });
+    // the config the page shows, by its place in the library
+    let editing_config: Rc<std::cell::Cell<usize>> = Rc::default();
+    ui.on_edit_config({
+        let (weak, library, editing_config) = (ui.as_weak(), library.clone(), editing_config.clone());
+        move |i| if let Some(ui) = weak.upgrade() {
+            let store = library.borrow();
+            let Some(index) = store.entry(&ui, i) else { return };
+            editing_config.set(index);
+            form::open(&ui, &store.entries[index].1);
+        }
+    });
+    form::bind(&ui, {
+        let library = library.clone();
+        move |ui, was, config| {
+            let mut store = library.borrow_mut();
+            let entry = store.entries.get_mut(editing_config.get()).filter(|entry| entry.1 == *was).ok_or(form::GONE)?;
+            entry.1 = profiles::edited(config, &entry.1)?;
+            store.show(ui);
+            store.save(ui);
+            Ok(())
+        }
+    });
+    ui.on_edit_profile({
+        let (weak, library) = (ui.as_weak(), library.clone());
+        move || if let Some(ui) = weak.upgrade() {
+            let store = library.borrow();
+            let Some((source, _)) = store.entries.get(store.selected).filter(|(source, _)| !source.is_empty()) else { return };
+            ui.set_editing(store.selected as i32);
+            ui.set_dialog_name(store.names.get(source).cloned().unwrap_or_default().into());
+            ui.set_dialog_content(source.into());
+            ui.set_add_error("".into());
         }
     });
     ui.on_update_profile({
@@ -282,14 +346,24 @@ fn android_main(app: AndroidApp) {
         move || if let Some(ui) = weak.upgrade() {
             let store = library.borrow();
             if let Some((url, _)) = store.entries.get(store.selected).filter(|(url, _)| !url.is_empty()) {
-                import(&ui, url.clone());
+                import(&ui, url.clone(), None);
             }
         }
     });
     ui.on_add_profile({
-        let (weak, import) = (ui.as_weak(), import.clone());
-        move |_, content| if let Some(ui) = weak.upgrade() {
-            import(&ui, content.into());
+        let (weak, library, import) = (ui.as_weak(), library.clone(), import.clone());
+        move |name, content| if let Some(ui) = weak.upgrade() {
+            let store = library.borrow();
+            let edited = usize::try_from(ui.get_editing()).ok().and_then(|i| store.entries.get(i)).map(|e| e.0.clone()).filter(|s| !s.is_empty());
+            drop(store);
+            match edited {
+                // its name alone is another
+                Some(old) if old == content.trim() => {
+                    library.borrow_mut().rename(&ui, &old, &old, &name);
+                    ui.set_adding(false);
+                }
+                old => import(&ui, content.into(), old.map(|old| (old, name.into()))),
+            }
         }
     });
     ui.on_delete_profile({
@@ -324,12 +398,6 @@ fn android_main(app: AndroidApp) {
         let app = app.clone();
         move || { let _ = android(&app, "queue-back", ""); }
     });
-    ui.on_android_vpn_notification_toggled({
-        let app = app.clone();
-        move |enabled| {
-            let _ = android(&app, "set-vpn-notification", if enabled { "on" } else { "off" });
-        }
-    });
     ui.on_trick_ok(|value, kind| settings::valid_range(&value, &kind));
     ui.on_spoof_domain_ok(|domain| jiyu_net::spoof::is_domain(&domain));
     ui.on_ipv4_ok(|ip| ip.trim().is_empty() || ip.trim().parse::<std::net::Ipv4Addr>().is_ok());
@@ -363,17 +431,6 @@ fn android_main(app: AndroidApp) {
         move |index| if let Some(ui) = weak.upgrade() {
             settings::preset(&ui, index);
             ui.invoke_settings_changed();
-        }
-    });
-    ui.on_psiphon_cdn_toggled({
-        let weak = ui.as_weak();
-        move |index, on| if let Some(ui) = weak.upgrade() {
-            let mut rows: Vec<_> = ui.get_psiphon_cdns().iter().collect();
-            if let Some(row) = rows.get_mut(index as usize) {
-                row.on = on;
-                ui.set_psiphon_cdns(ModelRc::new(VecModel::from(rows)));
-                ui.invoke_settings_changed();
-            }
         }
     });
     ui.on_open_url({
@@ -449,7 +506,7 @@ fn android_main(app: AndroidApp) {
     };
     let results = bind_pings(&ui, &data, &library, &request, &proton);
     ui.on_toggle_connection({
-        let (weak, app) = (ui.as_weak(), app.clone());
+        let (weak, app, library, request) = (ui.as_weak(), app.clone(), library.clone(), request.clone());
         move || if let Some(ui) = weak.upgrade() {
             ui.set_message("".into());
             if ui.get_state() == "off" && (ui.get_argo_busy() || ui.get_psiphon_busy() || ui.get_proton_testing()) {
@@ -466,8 +523,8 @@ fn android_main(app: AndroidApp) {
                 // a test's tunnel may be of the same account, or key, as the connection's
                 ui.invoke_ping_stop();
                 let connect = {
-                    let app = app.clone();
-                    move |settings: Value| android(&app, "start", &serde_json::json!({ "settings": settings }).to_string())
+                    let (app, title, key) = (app.clone(), library.borrow().title(), key(&request));
+                    move |settings: Value| android(&app, "start", &started(&settings, &title, &key))
                 };
                 if uses_proton(&request) {
                     return proton.prepare(&ui, request, Rc::new(move |ui, settings| {
@@ -490,13 +547,17 @@ fn android_main(app: AndroidApp) {
                 None => pings::over(&ui, run),
             }
         }
-        if let Ok(result) = rx.try_recv() {
+        if let Ok((edits, result)) = rx.try_recv() {
             ui.set_profile_busy(false);
             match result {
                 Ok((url, list)) => {
                     import_message(&ui, "");
                     ui.set_adding(false);
-                    library.borrow_mut().update(&ui, url, list);
+                    let mut store = library.borrow_mut();
+                    if let Some((old, name)) = edits {
+                        store.rename(&ui, &old, &url, &name);
+                    }
+                    store.update(&ui, url, list);
                 }
                 Err(e) => import_message(&ui, &e),
             }
@@ -507,10 +568,15 @@ fn android_main(app: AndroidApp) {
         if let Ok(file) = android(&app, "take-import", "") && !file.is_empty() {
             ui.set_dnstt_file(file.into());
         }
-        if let Ok(value) = android(&app, "get-vpn-notification", "") {
-            let enabled = value == "on";
-            if ui.get_android_vpn_notification() != enabled {
-                ui.set_android_vpn_notification(enabled);
+        // the tile connects what is picked now, with no app open
+        if android(&app, "take-left", "").is_ok_and(|value| value == "yes") {
+            let picked = request(&ui, None).ok().map(|settings| (key(&settings), settings));
+            let key = picked.as_ref().map_or("", |p| &p.0);
+            if android(&app, "last-key", "").is_ok_and(|last| last != key) {
+                // Proton's needs a certificate first, which only a connect here gets
+                let config = picked.as_ref().filter(|(_, settings)| !uses_proton(settings));
+                let config = config.map_or_else(String::new, |(_, settings)| started(settings, &library.borrow().title(), key));
+                let _ = android(&app, "remember", &format!("{key}\n{config}"));
             }
         }
         if let Ok(reply) = android(&app, "poll", "") {
@@ -578,6 +644,19 @@ fn working(ui: &AppWindow) -> String {
 
 type Request = Rc<dyn Fn(&AppWindow, Option<String>) -> Result<Value, String>>;
 
+/// What the service is started with.
+fn started(settings: &Value, title: &str, key: &str) -> String {
+    let proton = &settings["proton"];
+    let title = [title, proton["name"].as_str().filter(|_| title == "Proton").unwrap_or("")].join(" ");
+    serde_json::json!({ "settings": settings, "title": title.trim(), "key": key, "until": proton["until"] }).to_string()
+}
+
+/// Tells one request from another.
+fn key(settings: &Value) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(settings.to_string()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
 fn uses_proton(request: &Value) -> bool {
     let hop = match request["chain-status"].as_str() {
         Some("extra_security") => &request["extra-security"]["mode"],
@@ -598,7 +677,8 @@ fn bind_pings(ui: &AppWindow, data: &std::path::Path, library: &Rc<RefCell<Libra
     // each of `targets`, a key and its config, with these settings
     let run = {
         let (stop, data) = (stop.clone(), data.to_owned());
-        Rc::new(move |ui: &AppWindow, settings: Value, targets: Vec<(String, String)>| {
+        Rc::new(move |ui: &AppWindow, mut settings: Value, targets: Vec<(String, String)>| {
+            crate::psiphon::with_list(&mut settings, &data);
             let live = ui.get_state() == "on";
             let keys: Vec<_> = targets.iter().map(|t| t.0.clone()).collect();
             let run = pings::begin(ui, &keys);
@@ -608,8 +688,7 @@ fn bind_pings(ui: &AppWindow, data: &std::path::Path, library: &Rc<RefCell<Libra
                     let delay = if live {
                         crate::engine::test_live(settings).await
                     } else {
-                        let psiphon = crate::psiphon::factory(&settings, &data);
-                        jiyu_net::url_test::delay(&settings, &content, &data, Some(psiphon)).await
+                        jiyu_net::url_test::delay(&settings, &content, &data).await
                     };
                     delay.map(|d| (d.as_millis() as u64).max(1))
                 })

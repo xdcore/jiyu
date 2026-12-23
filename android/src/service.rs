@@ -1,6 +1,6 @@
 //! Java owns the cancellation pipe. Rust opens and owns the VPN interface once
 //! the selected carrier has the addressing information it needs.
-use crate::{builtin, engine, mhr, psiphon, routing::{self, Routing}, traffic::{self, Tun}, traffic_format::speed, warp};
+use crate::{builtin, engine, mhr, psiphon, routing::{self, Routing}, traffic::{self, Tun}, traffic_format::{size, speed}, warp};
 use jni::{Env, EnvUnowned, JValue, jni_sig, jni_str, objects::{JObject, JString}};
 use serde_json::Value;
 use std::{fs::File, os::fd::{BorrowedFd, FromRawFd}, net::SocketAddr, path::Path, sync::Arc, time::Duration};
@@ -26,8 +26,8 @@ fn open_tun(env: &mut Env<'_>, service: &JObject<'_>, addresses: &str, mtu: u16,
 pub extern "system" fn Java_com_hiddify_hiddify_JiyuVpn_sampleTraffic<'a>(
     mut env: EnvUnowned<'a>, _service: JObject<'a>,
 ) -> JString<'a> {
-    let sample = traffic::sample();
-    let text = format!("↓ {}    ↑ {}", speed(sample.down), speed(sample.up));
+    // a local proxy alone has no interface to count at
+    let text = traffic::sample().map_or("Local proxy".to_owned(), |t| format!("↓ {} | {}   ↑ {} | {}", size(t.down_total), speed(t.down), size(t.up_total), speed(t.up)));
     env.with_env(|env| JString::from_str(env, text)).resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
@@ -54,6 +54,7 @@ pub extern "system" fn Java_com_hiddify_hiddify_JiyuVpn_runTunnel<'a>(
 ) -> JString<'a> {
     env.with_env(|env| -> jni::errors::Result<_> {
         let mut run = || -> Result<(), String> {
+            traffic::forget();
             let config = config.to_string();
             let store = data.to_string();
             let data = Path::new(&store);
@@ -62,9 +63,10 @@ pub extern "system" fn Java_com_hiddify_hiddify_JiyuVpn_runTunnel<'a>(
             jiyu_net::dns::set_network_dns(&JString::cast_local(env, network).map_err(|e| e.to_string())?.to_string());
             let fallback_dns = dns.to_string();
             let request: Value = serde_json::from_str(&config).map_err(|_| "Invalid VPN profile.")?;
-            let settings = request.get("settings").cloned().unwrap_or_else(|| {
+            let mut settings = request.get("settings").cloned().unwrap_or_else(|| {
                 serde_json::json!({"remote-dns-address": fallback_dns})
             });
+            psiphon::with_list(&mut settings, data);
             let mtu = jiyu_net::warp_link::mtu(&settings, &Value::Null, 1500)?;
             let mut routing = Routing::new(&settings, data)?;
             if routing.needs_owner() {
@@ -100,8 +102,8 @@ pub extern "system" fn Java_com_hiddify_hiddify_JiyuVpn_runTunnel<'a>(
                 let listeners = jiyu_net::inbound::Listener::from_settings(&settings, !proxy_only, false)?;
                 if proxy_only && listeners.is_empty() { return Err("Enable a local or LAN proxy port".into()); }
                 let fake_ip_tunnel = settings["enable-fake-dns"] == true && matches!(profile, "warp" | "warp_masque" | "proton");
-                // an imported config is the shared chain's, whatever its protocol
-                if !listeners.is_empty() || fake_ip_tunnel || profile.is_empty() {
+                // an imported config is the shared chain's, whatever its protocol, and so is Psiphon
+                if !listeners.is_empty() || fake_ip_tunnel || matches!(profile, "" | "psiphon") {
                     let chain = if jiyu_net::chain::active(&settings) {
                         Some(jiyu_net::chain::Plan::new(&settings, settings["selected-config"].as_str().unwrap_or(""))?)
                     } else if profile == "mhr" {
@@ -112,7 +114,7 @@ pub extern "system" fn Java_com_hiddify_hiddify_JiyuVpn_runTunnel<'a>(
                     let chain = if let Some(plan) = chain {
                         tokio::select! {
                             _ = cancel.readable() => return Ok(()),
-                            result = jiyu_net::chain::Chain::open(&plan, jiyu_net::dns::Ways::plain(), data, Some(psiphon::factory(&settings, data))) => Some(result?),
+                            result = jiyu_net::chain::Chain::open(&plan, jiyu_net::dns::Ways::plain(), data, jiyu_net::chain::quiet()) => Some(result?),
                         }
                     } else { None };
                     let run = async {
@@ -154,10 +156,9 @@ pub extern "system" fn Java_com_hiddify_hiddify_JiyuVpn_runTunnel<'a>(
                 }
                 if jiyu_net::chain::active(&settings) {
                     let plan = jiyu_net::chain::Plan::new(&settings, settings["selected-config"].as_str().unwrap_or(""))?;
-                    let factory = psiphon::factory(&settings, data);
                     let chain = tokio::select! {
                         _ = cancel.readable() => return Ok(()),
-                        result = jiyu_net::chain::Chain::open(&plan, jiyu_net::dns::Ways::plain(), data, Some(factory)) => result?,
+                        result = jiyu_net::chain::Chain::open(&plan, jiyu_net::dns::Ways::plain(), data, jiyu_net::chain::quiet()) => result?,
                     };
                     if chain.exit.tcp_only() && matches!(routing.remote_dns.server().kind,
                         jiyu_net::dns::Kind::Quic | jiyu_net::dns::Kind::Http3(_)) {
@@ -209,7 +210,6 @@ pub extern "system" fn Java_com_hiddify_hiddify_JiyuVpn_runTunnel<'a>(
                     let carrier = match profile {
                         "fragment" => engine::Carrier::Fragment(Arc::new(jiyu_net::fragment::Tricks::from_settings(&settings, true)?)),
                         "mhr" => engine::Carrier::Mhr(mhr::Mhr::open(&settings, data).await?),
-                        "psiphon" => engine::Carrier::Psiphon(psiphon::Psiphon::open(&settings, data).await?),
                         _ => return Err("This built-in profile is unavailable on Android.".into()),
                     };
                     let tun = open_tun(env, &service, "172.19.0.1/30", mtu, routing::LISTENER)?;

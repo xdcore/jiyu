@@ -199,6 +199,12 @@ pub(super) fn xray(name: &str, settings: &Value) -> Result<Value, String> {
     Ok(out)
 }
 
+/// Whether it is as long as a key: 32 bytes, or more around them.
+fn is_key(text: &str) -> bool {
+    let text = text.replace(' ', "+").replace('-', "+").replace('_', "/");
+    base64::engine::general_purpose::STANDARD_NO_PAD.decode(text.trim_end_matches('=')).is_ok_and(|key| key.len() >= 32)
+}
+
 pub(super) fn warp(link: &Link) -> Result<Value, String> {
     let get = |keys: &[&str]| link.get(keys);
     let masque = link.scheme == "masque" || matches!(get(&["mode"]), "masque" | "auto");
@@ -208,7 +214,7 @@ pub(super) fn warp(link: &Link) -> Result<Value, String> {
     set(&mut profile, "private_key", get(&["privatekey", "pk"]));
     set(&mut profile, "auth_token", get(&["authtoken", "token"]));
     let mut out = json!({"type": "warp", "tag": link.tag(&link.scheme), "profile": profile,
-        "mode": if link.scheme == "masque" { "masque" } else { get(&["mode"]) },
+        "mode": match get(&["mode"]) { _ if link.scheme == "masque" => "masque", "" => "auto", mode => mode },
         "mtu": get(&["mtu"]).parse::<u32>().unwrap_or_default()});
     let scan = get(&["scanner", "scan"]);
     if !scan.is_empty() { out["scanner"] = json!({"enabled": enabled(scan)}); }
@@ -234,7 +240,8 @@ pub(super) fn warp(link: &Link) -> Result<Value, String> {
     options["tls"] = tls;
     let mut device = json!({});
     let device_key = get(&["key", "privatekey"]);
-    let device_key = if device_key.is_empty() { &link.userinfo } else { device_key };
+    // before the @ there is its key, or a name for a device of ours
+    let device_key = if device_key.is_empty() && is_key(&link.userinfo) { &link.userinfo } else { device_key };
     set(&mut device, "private_key", &device_key.replace(' ', "+"));
     set(&mut device, "endpoint_public_key", get(&["peer", "endpointpublickey", "publickey"]));
     for (field, aliases) in [
@@ -255,9 +262,9 @@ pub(super) fn warp(link: &Link) -> Result<Value, String> {
         device[field] = json!(addr);
     }
     if device["ipv4"].is_null() && device["ipv6"].is_null() { device["ipv4"] = json!("172.16.0.2"); }
-    let is_warp = sni.is_empty() || sni.ends_with(".cloudflareclient.com") || sni == "www.cloudflare.com";
+    // with no key of its own it is WARP's, whatever name the hello has
+    let is_warp = device_key.is_empty() || sni.is_empty() || sni.ends_with(".cloudflareclient.com") || sni == "www.cloudflare.com";
     if link.scheme == "masque" && !is_warp {
-        if device_key.is_empty() { return Err("A non-WARP MASQUE profile needs a device key.".into()); }
         options.as_object_mut().unwrap().remove("enabled");
         options["type"] = json!("masque");
         options["tag"] = json!(link.tag("masque"));

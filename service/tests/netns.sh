@@ -6,7 +6,7 @@
 set -eu
 cd "$(dirname "$0")/../.."
 export PATH="$HOME/.cargo/bin:$PATH"
-cargo build -q -p jiyu-service --example probe
+cargo build -q -p jiyu-service --bins --example probe
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/data" "$work/run" "$work/empty"

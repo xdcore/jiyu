@@ -199,14 +199,11 @@ pub struct Psiphon {
     pub region: String,
     /// the one protocol it runs (crate::psiphon::PROTOCOLS); "" every one it can
     pub protocol: String,
-    pub conduit_pairing_id: String,
     /// the IP of the one server it connects to; "" Psiphon picks
     pub server: String,
     /// how its server list is got while not connected: a fetch route, "" direct
     pub fetch_route: String,
-    /// the CDNs domain fronting goes through (crate::psiphon::CDNS); none, all of them
-    pub cdns: Vec<String>,
-    /// the user's own CDN edges instead, CIDRs comma-separated, with their server names
+    /// the addresses and ranges it finds the CDN's edges in, and the names their TLS has; "" those it knows
     pub edges: String,
     pub server_names: String,
 }
@@ -216,10 +213,8 @@ impl Default for Psiphon {
         Self {
             region: "AUTO".into(),
             protocol: String::new(),
-            conduit_pairing_id: String::new(),
             server: String::new(),
             fetch_route: String::new(),
-            cdns: Vec::new(),
             edges: String::new(),
             server_names: String::new(),
         }
@@ -658,18 +653,13 @@ impl Settings {
         let mut psiphon = json!({
             "region": p.region,
             "protocol": p.protocol,
-            "conduit-pairing-id": p.conduit_pairing_id.trim(),
             "server": p.server,
+            "edges": p.edges,
+            "server-names": p.server_names,
             "fetch": { "mode": self.fetch_mode(&p.fetch_route) },
         });
         if with_list && !self.psiphon_list.is_empty() {
             psiphon["server-list"] = json!(self.psiphon_list);
-        }
-        let edges = split_list(&p.edges);
-        if !p.cdns.is_empty() || !edges.is_empty() {
-            // the user's own edges take the place of the CDNs', with their names
-            let names = if edges.is_empty() { Vec::new() } else { split_list(&p.server_names) };
-            psiphon["scanner"] = json!({ "sets": p.cdns, "cidrs": edges, "server-names": names });
         }
         json!({ "warp": warp, "psiphon": psiphon })
     }
@@ -899,7 +889,7 @@ mod tests {
         let hop = &v["unblocker"];
         assert_eq!(hop["warp"], json!({ "license-key": "", "endpoint": "scan", "mtu": 0 }));
         assert_eq!(hop["psiphon"]["region"], "AUTO");
-        assert!(hop["psiphon"].get("scanner").is_none() && hop["psiphon"].get("server-list").is_none());
+        assert!(hop["psiphon"]["edges"] == "" && hop["psiphon"].get("server-list").is_none());
         // the same WARP and Psiphon for both hops, as the current app; each its own mode
         assert_eq!((&v["extra-security"]["warp"], &v["extra-security"]["psiphon"]), (&hop["warp"], &hop["psiphon"]));
         assert_eq!(hop["mode"], "psiphon");
@@ -911,8 +901,8 @@ mod tests {
         s.warp.masque.server_name = "a.example".into();
         s.warp.tunnel = "warp_masque".into();
         s.psiphon.fetch_route = "warp".into();
-        s.psiphon.cdns = vec!["fastly".into()];
-        s.psiphon.server_names = "ignored.example".into();
+        s.psiphon.edges = "2.16.16.0/24\n23.32.238.4-9".into();
+        s.psiphon.server_names = "a.example, b.example".into();
         s.psiphon_list = "QUJD".into();
         s.argo.fetch_route = "warp".into();
         let v: serde_json::Value = serde_json::from_str(&s.core_json(true)).unwrap();
@@ -925,8 +915,7 @@ mod tests {
         // the WARP route is WARP over its tunnel
         assert_eq!(psiphon["fetch"]["mode"], "warp_masque");
         assert_eq!(v["argo"]["fetch"]["mode"], "warp_masque");
-        // the server names go only with the user's own edges
-        assert_eq!(psiphon["scanner"], json!({ "sets": ["fastly"], "cidrs": [], "server-names": [] }));
+        assert_eq!((psiphon["edges"].as_str(), psiphon["server-names"].as_str()), (Some("2.16.16.0/24\n23.32.238.4-9"), Some("a.example, b.example")));
         assert_eq!(psiphon["server-list"], "QUJD");
         assert!(v["extra-security"]["psiphon"].get("server-list").is_none());
         // the list a connect adds is never saved

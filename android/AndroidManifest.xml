@@ -1,5 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="app.hiddify.com" android:versionCode="60041" android:versionName="9.9.37">
+    package="app.hiddify.com" android:versionCode="60042" android:versionName="9.9.38">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34"/>
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
@@ -21,7 +21,7 @@
             </intent-filter>
         </activity>
         <activity android:name="com.hiddify.hiddify.NotificationConnectActivity" android:exported="false"
-            android:theme="@android:style/Theme.NoDisplay" android:excludeFromRecents="true"/>
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" android:excludeFromRecents="true" android:taskAffinity=""/>
         <service android:name="com.hiddify.hiddify.JiyuTile" android:exported="true"
             android:label="Jiyu" android:icon="@drawable/tile"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">

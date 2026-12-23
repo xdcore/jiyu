@@ -13,6 +13,20 @@ pub fn single(entry: &Value) -> String {
     }
 }
 
+/// `new` in the place of `old`, in the config it is of too; Err: why it cannot run.
+pub fn edited(mut new: Value, old: &Value) -> Result<Value, String> {
+    if let Some(mut config) = new.as_object_mut().and_then(|entry| entry.remove(CONFIG)) {
+        for list in ["outbounds", "endpoints"] {
+            for entry in config[list].as_array_mut().into_iter().flatten().filter(|e| e["tag"] == old["tag"]) {
+                *entry = new.clone();
+            }
+        }
+        new[CONFIG] = config;
+    }
+    chain::supported(&single(&new), &Value::Null)?;
+    Ok(new)
+}
+
 /// The entries the engine runs, the same as on Linux.
 pub fn parse(body: &str) -> Result<Vec<Value>, String> {
     let parsed = jiyu_net::import::parse(body)?;
@@ -75,6 +89,21 @@ mod tests {
         assert_eq!(list[0]["transport"]["xPaddingBytes"], "100-1000");
         let chained = parse(&format!("{link} -> trojan://t@h.test")).unwrap();
         assert_eq!(chained.iter().map(|e| config::hops(&single(e)).unwrap().len()).collect::<Vec<_>>(), [1, 2], "one alone, one through it");
+    }
+
+    #[test]
+    fn a_config_edited_is_what_connects() {
+        let list = parse("trojan://t@h.test:443?security=tls#A -> trojan://t@h2.test:443?security=tls#B").unwrap();
+        // the one that goes through the other
+        let old = list.iter().find(|e| !e[CONFIG].is_null()).unwrap();
+        let mut new = old.clone();
+        (new["server"], new["tag"]) = ("new.test".into(), "C § 1".into());
+        let new = edited(new, old).unwrap();
+        let hops = config::hops(&single(&new)).unwrap();
+        assert_eq!((hops.len(), hops[0]["server"].as_str(), hops[0]["tag"].as_str()), (2, Some("new.test"), Some("C § 1")));
+        let mut wrong = list[0].clone();
+        wrong.as_object_mut().unwrap().remove("server");
+        assert!(edited(wrong, &list[0]).unwrap_err().contains("server"));
     }
 
     #[test]

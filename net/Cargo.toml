@@ -1,6 +1,6 @@
 [package]
 name = "jiyu-net"
-version = "9.9.37"
+version = "9.9.38"
 edition = "2024"
 
 # The network code both the UI and the VPN service run: Chrome's TLS, WireGuard's UDP noise,
@@ -8,6 +8,7 @@ edition = "2024"
 [dependencies]
 sha2 = "0.11"
 regex = "1"
+regex-syntax = "0.8"
 tokio = { version = "1", features = ["net", "io-util", "time", "macros", "sync", "rt", "process"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"
@@ -21,6 +22,9 @@ boringtun = { version = "0.6", default-features = false }
 blake2 = "0.10"
 chacha20 = "0.9"
 chacha20poly1305 = "0.10"
+# NaCl's box, of Psiphon's meek (src/psiphon/meek.rs)
+salsa20 = "0.10"
+poly1305 = "0.8"
 # Browsers' TLS (src/tls.rs): BoringSSL, Chrome's own library, as btls (its knobs for other browsers' hellos)
 btls = "0.5.6"
 btls-sys = "0.5.6"

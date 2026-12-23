@@ -1,0 +1,586 @@
+//! Psiphon: SSH to one of its servers, hidden in one of several ways, TCP only. Which server, way and edge of a CDN gets
+//! through a network shows only by trying: many are tried at once, and the first that carries is kept until it ends.
+
+mod edges;
+mod entry;
+mod meek;
+
+pub use entry::{LIST_URL, PROTOCOLS, REGIONS, Server, country, read_servers, server_entries, server_runs};
+
+use crate::chain::Hop;
+use crate::fragment::Tricks;
+use crate::noise::random_bytes;
+use crate::pool::Buffer;
+use crate::quic_way::{self, Obfs};
+use crate::relay::{Opening, Protocol, Target};
+use crate::ssh::{self, Keep, Mux, Turns};
+use crate::tls::Hello;
+use crate::v2ray::{Batched, Outbound, Stream, Tls, Transport};
+use crate::{dns, shadowsocks};
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
+use ring::{hkdf, hmac};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::net::TcpStream;
+use tokio::sync::watch;
+use tokio::time::Instant;
+
+/// How many servers are tried at once at most, how long after one the next begins, and how long one may take: a filter
+/// that drops a connection's packets says nothing of it
+const AT_ONCE: usize = 40;
+const EACH: Duration = Duration::from_millis(100);
+const ONE: Duration = Duration::from_secs(15);
+/// A hello that a filter drops is never answered
+const HELLO: Duration = Duration::from_secs(4);
+/// Before all of them are tried again
+const AGAIN: Duration = Duration::from_secs(5);
+/// What the servers' own addresses have before the CDN's edges, which carry less, are tried beside them
+const HEAD_START: Duration = Duration::from_secs(2);
+/// How long a connect waits for the first tunnel, less than the apps do for the connect, and the test of one server
+const FIRST: Duration = Duration::from_secs(55);
+const TEST: Duration = Duration::from_secs(30);
+/// And how long an app's connection waits for the next
+const TUNNEL: Duration = Duration::from_secs(180);
+/// How long a tunnel may not answer: through meek an answer waits for the next request, and a request for a connection
+const ANSWER: Duration = Duration::from_secs(8);
+const MEEK_ANSWER: Duration = Duration::from_secs(40);
+/// The list as it was when Jiyu was built, the file of the servers that other servers told of, and that of what worked
+const BUILT_IN: &[u8] = include_bytes!("psiphon/server_list");
+const LEARNED: &str = "servers";
+const WORKED: &str = "worked.json";
+/// What the servers ask of a client that is nobody's in particular
+const NOBODY: &str = "FFFFFFFFFFFFFFFF";
+/// The ways to a server's own address, those that carry the most first, and those through a CDN's edges
+const STRAIGHT: [&str; 8] = [
+    "OSSH", "QUIC-OSSH", "TLS-OSSH", "SHADOWSOCKS-OSSH", "SSH", "UNFRONTED-MEEK-HTTPS-OSSH", "UNFRONTED-MEEK-SESSION-TICKET-OSSH",
+    "UNFRONTED-MEEK-OSSH",
+];
+const FRONTED: [&str; 6] = [
+    "FRONTED-MEEK-CDN-OSSH", "FRONTED-MEEK-CDN-QUIC-OSSH", "FRONTED-MEEK-CDN-HTTP-OSSH", "FRONTED-MEEK-OSSH", "FRONTED-MEEK-QUIC-OSSH",
+    "FRONTED-MEEK-HTTP-OSSH",
+];
+
+/// The servers of the list built in.
+pub fn built_in() -> Vec<Server> {
+    read_servers(BUILT_IN).unwrap_or_default()
+}
+
+fn other(e: impl std::fmt::Display) -> io::Error {
+    io::Error::other(e.to_string())
+}
+
+struct Length(usize);
+impl hkdf::KeyType for Length {
+    fn len(&self) -> usize {
+        self.0
+    }
+}
+
+/// 32 bytes of a key of Psiphon's lists.
+fn derived(secret: &str, salt: &[u8]) -> [u8; 32] {
+    let mut key = [0; 32];
+    hkdf::Salt::new(hkdf::HKDF_SHA256, salt).extract(secret.as_bytes()).expand(&[], Length(32)).and_then(|k| k.fill(&mut key)).expect("a short key");
+    key
+}
+
+/// The random of a ClientHello that a server with `key` takes for its own client's; it passes every other on to another
+/// site. `timed`: of these minutes alone.
+pub(crate) fn passthrough(key: &str, timed: bool) -> [u8; 32] {
+    let mut salt = b"passthrough-obfuscation-key".to_vec();
+    if timed {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        salt.extend(((now + 600) / 1200).to_le_bytes());
+    }
+    let mut random = [0; 32];
+    random[..16].copy_from_slice(&random_bytes(16));
+    let tag = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &derived(key, &salt)), &random[..16]);
+    random[16..].copy_from_slice(&tag.as_ref()[..16]);
+    random
+}
+
+/// Settings > Psiphon, and what the TLS of every protocol is made with.
+struct Options {
+    /// "": any
+    region: String,
+    protocol: String,
+    server: String,
+    /// the list the app got
+    list: Vec<u8>,
+    choice: edges::Choice,
+    hello: &'static Hello,
+    tricks: Tricks,
+}
+
+impl Options {
+    fn from_settings(s: &Value, region: Option<&str>) -> Result<Options, String> {
+        use base64::Engine;
+        let p = &s["unblocker"]["psiphon"];
+        let text = |key: &str| p[key].as_str().unwrap_or_default().trim().to_string();
+        let region = region.filter(|r| !r.is_empty()).map_or_else(|| text("region"), String::from);
+        Ok(Options {
+            region: if region == "AUTO" { String::new() } else { region },
+            // one it no longer has is any
+            protocol: Some(text("protocol")).filter(|p| PROTOCOLS.contains(&p.as_str())).unwrap_or_default(),
+            server: text("server"),
+            list: base64::engine::general_purpose::STANDARD.decode(text("server-list")).unwrap_or_default(),
+            choice: edges::Choice::new(&text("edges"), &text("server-names"))?,
+            hello: crate::tls::hello(s["tls-fingerprint"].as_str().unwrap_or("")),
+            tricks: Tricks::from_settings(s, false)?,
+        })
+    }
+}
+
+/// How its servers are reached, a folder for what is learned of them, and who is told of it.
+pub struct Place {
+    pub hop: Hop,
+    pub servers: [Arc<dns::Client>; 2],
+    /// None: a test, of which nothing is, and which tries each server's own ways once
+    pub data: Option<PathBuf>,
+    /// it goes through another tunnel, which has gone round the filter already
+    pub nested: bool,
+    pub log: crate::chain::Log,
+}
+
+/// Something to try.
+#[derive(Clone)]
+struct Way {
+    server: Arc<Server>,
+    protocol: &'static str,
+    /// of the CDN in front of it, and the name the hello has
+    edge: Option<(IpAddr, String)>,
+}
+
+impl std::fmt::Display for Way {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.edge {
+            None => write!(f, "{} {}", self.protocol, self.server.ip),
+            Some((ip, name)) => write!(f, "{} {ip} {name}", self.protocol),
+        }
+    }
+}
+
+/// A tunnel that is there, and what its server says to a new client.
+struct Found {
+    way: Way,
+    mux: Arc<Mux>,
+    says: Value,
+}
+
+/// What a search is made with.
+struct Finder {
+    place: Place,
+    options: Options,
+    /// how many did not come up since one did, and why the last did not
+    failed: Mutex<(usize, String)>,
+    /// connections that only said that an edge is there, for what is tried with it first
+    open: Mutex<HashMap<SocketAddr, TcpStream>>,
+}
+
+impl Finder {
+    /// Takes note of what did not come up.
+    fn count(&self, what: &dyn std::fmt::Display, e: &io::Error) {
+        let mut failed = self.failed.lock().unwrap();
+        let why = if e.kind() == io::ErrorKind::TimedOut { "no answer".to_string() } else { e.to_string() };
+        *failed = (failed.0 + 1, format!("{what}: {why}"));
+        (self.place.log)(0, format!("Psiphon: {}", failed.1));
+    }
+
+    fn outbound(&self, address: SocketAddr, tls: Option<Tls>) -> Outbound {
+        let mut way = Outbound::new(vec![address], tls, Transport::Tcp, self.place.hop.dial());
+        way.chain = Some(self.place.hop.clone());
+        way
+    }
+
+    /// A name for a server that has none to tell: the user's, or any.
+    fn name(&self) -> String {
+        let names = &self.options.choice.names;
+        if !names.is_empty() {
+            return names[crate::sealed::between(0, names.len() as u32) as usize].clone();
+        }
+        let letters = random_bytes(crate::sealed::between(6, 13) as usize);
+        let name: String = letters.iter().map(|b| char::from(b'a' + b % 26)).collect();
+        format!("www.{name}.com")
+    }
+
+    fn quic_tls(name: &str, hello: &'static Hello) -> Tls {
+        Tls { server_name: name.into(), insecure: true, hello, tricks: Tricks::default(), ech: None, reality: None, pins: vec![] }
+    }
+
+    /// TLS to `address` as the settings' browser makes it, whosever the certificate is: SSH's key tells the server. And
+    /// whether it is for HTTP/2.
+    async fn tls(&self, address: SocketAddr, name: &str, secret: Option<(&str, bool)>) -> io::Result<(Stream, bool)> {
+        let there = self.open.lock().unwrap().remove(&address);
+        let tcp = crate::roam::Roaming::new(match there { Some(tcp) => tcp, None => (self.place.hop.dial())(address).await? });
+        let mut ssl = crate::tls::unverified_ssl(name, self.options.hello)?;
+        if let Some((key, timed)) = secret {
+            crate::tls::set_random(&mut ssl, &passthrough(key, timed));
+        }
+        let made = async {
+            let mut tls = crate::tls::TlsStream::new(ssl, Batched::new(self.options.tricks.begin(tcp, self.options.hello).await?)).map_err(other)?;
+            Pin::new(&mut tls).connect().await.map_err(other)?;
+            Ok(tls)
+        };
+        let tls = tokio::time::timeout(HELLO, made).await.map_err(|_| other("TLS: the hello is not answered"))?.map_err(|e: io::Error| other(format!("TLS: {e}")))?;
+        let h2 = tls.ssl().selected_alpn_protocol() == Some(b"h2");
+        Ok((Box::new(tls), h2))
+    }
+
+    /// The connection SSH goes over.
+    async fn carrier(self: &Arc<Self>, way: &Way, turns: &Option<Arc<Turns>>) -> io::Result<Stream> {
+        let s = &way.server;
+        let ip: IpAddr = s.ip.parse().map_err(other)?;
+        let at = |port: Option<u16>| port.map(|port| SocketAddr::new(ip, port)).ok_or_else(|| other("the server says no port for it"));
+        match way.protocol {
+            "SSH" => self.outbound(at(s.port("sshport"))?, None).open().await,
+            "OSSH" => self.outbound(at(s.port("sshobfuscatedport"))?, None).open().await,
+            "TLS-OSSH" => {
+                let port = s.port("tlsosshport").or(s.port("meekserverport"));
+                Ok(self.tls(at(port)?, &self.name(), Some((s.text("meekobfuscatedkey"), true))).await?.0)
+            }
+            "SHADOWSOCKS-OSSH" => {
+                let io = self.outbound(at(s.port("sshshadowsocksport"))?, None).open().await?;
+                Ok(Box::new(shadowsocks::bare(io, s.text("sshshadowsockskey")).map_err(other)?))
+            }
+            "QUIC-OSSH" => {
+                let key = s.text("sshobfuscatedkey");
+                let quic = quic_way::Way {
+                    alpn: b"\x02h3".into(),
+                    named: true,
+                    obfs: Obfs::Psiphon(derived(key, b"quic-obfuscation-key")),
+                    passthrough: Some(key.into()),
+                    longest: Some(1439),
+                    ..Default::default()
+                };
+                // a hello of one packet: nobody sees whose it is
+                let tls = Self::quic_tls(&self.name(), crate::tls::hello("hellofirefox_120"));
+                let made = quic.connect(&self.outbound(at(s.port("sshobfuscatedquicport"))?, Some(tls)), Arc::new(quinn::congestion::BbrConfig::default())).await?;
+                Ok(Box::new(quic_way::Session::new(made, |_| None).stream().await?))
+            }
+            _ => self.meek(way, turns.clone().unwrap_or_default()).await,
+        }
+    }
+
+    async fn meek(self: &Arc<Self>, way: &Way, turns: Arc<Turns>) -> io::Result<Stream> {
+        let (s, protocol) = (&way.server, way.protocol.replacen("-CDN", "", 1));
+        let plain = protocol.contains("HTTP-") || protocol == "UNFRONTED-MEEK-OSSH";
+        // of a server with no CDN it is what a filter sees: in the hello, or in the request itself
+        let (at, name) = match &way.edge {
+            Some((ip, name)) => (SocketAddr::new(*ip, if plain { 80 } else { 443 }), name.clone()),
+            None => (SocketAddr::new(s.ip.parse().map_err(other)?, s.port("meekserverport").ok_or_else(|| other("the server says no port for it"))?), self.name()),
+        };
+        let fronts = [s.list("meekfrontinghosts"), vec![s.text("meekfrontinghost")]].concat();
+        let config = meek::Config {
+            host: if way.edge.is_some() { fronts[0].into() } else { name.clone() },
+            key: s.text("meekobfuscatedkey").into(),
+            public: s.text("meekcookieencryptionpublickey").into(),
+            protocol: protocol.clone(),
+            // the server reads requests in the open with something that waits for more once it has several
+            pipelined: way.edge.is_none() && !plain,
+        };
+        let timed = !s.has(&format!("{}-PASSTHROUGH", protocol.trim_end_matches("-OSSH")));
+        let (finder, server, fronted) = (self.clone(), s.clone(), way.edge.is_some());
+        let reach = move || -> Pin<Box<dyn Future<Output = io::Result<meek::Wire>> + Send>> {
+            let (finder, server, name, protocol) = (finder.clone(), server.clone(), name.clone(), protocol.clone());
+            Box::pin(async move {
+                if protocol.contains("QUIC") {
+                    let made = finder.outbound(at, Some(Self::quic_tls(&name, finder.options.hello)));
+                    let (conn, _control) = tokio::time::timeout(HELLO, made.quic()).await??;
+                    return Ok(meek::Wire::H3 { conn, _control });
+                }
+                let (io, h2) = if plain {
+                    (finder.outbound(at, None).open().await?, false)
+                } else {
+                    finder.tls(at, &name, Some((server.text("meekobfuscatedkey"), timed)).filter(|_| !fronted)).await?
+                };
+                meek::Wire::new(io, h2).await
+            })
+        };
+        meek::connect(config, Box::new(reach), turns).await
+    }
+
+    /// SSH over `way`, signed in to and greeted, and what the server says of itself.
+    async fn connect(self: &Arc<Self>, way: &Way) -> io::Result<(Arc<Mux>, Value)> {
+        use base64::Engine;
+        let s = &way.server;
+        let host_key = base64::engine::general_purpose::STANDARD.decode(s.text("sshhostkey")).map_err(|_| other("the server's key"))?;
+        // where nothing is around SSH, the cipher that hides its packets' lengths
+        let bare = matches!(way.protocol, "SSH" | "OSSH");
+        let ciphers = if bare { ["chacha20-poly1305@openssh.com", "aes128-gcm@openssh.com"] } else { ["aes128-gcm@openssh.com", "chacha20-poly1305@openssh.com"] };
+        let session: String = random_bytes(16).iter().map(|b| format!("{b:02x}")).collect();
+        let options = ssh::Options {
+            user: s.text("sshusername").into(),
+            password: Some(json!({"SessionId": session, "SshPassword": s.text("sshpassword")}).to_string()),
+            key: None,
+            host_keys: vec![host_key],
+            version: "SSH-2.0-Go".into(),
+            payload: String::new(),
+            host_key_algorithms: ["rsa-sha2-256", "rsa-sha2-512"].map(String::from).into(),
+            ciphers: ciphers.iter().chain(&["aes256-gcm@openssh.com", "aes128-ctr", "aes192-ctr", "aes256-ctr"]).map(|c| c.to_string()).collect(),
+            macs: vec![],
+            kex: vec![],
+            udp: false,
+            hidden: (way.protocol != "SSH").then(|| s.text("sshobfuscatedkey").into()),
+        };
+        let about = json!({
+            "client_session_id": session, "server_secret": s.text("webserversecret"), "propagation_channel_id": NOBODY, "sponsor_id": NOBODY,
+            "client_version": "1", "client_platform": if cfg!(target_os = "android") { "Android" } else { "Linux" }, "relay_protocol": way.protocol.replacen("-CDN", "", 1),
+        });
+        let turns = way.protocol.contains("MEEK").then(Arc::<Turns>::default);
+        let io = self.carrier(way, &turns).await?;
+        let keep = Keep::psiphon(if turns.is_some() { MEEK_ANSWER } else { ANSWER }, turns);
+        let (mux, answer) = Mux::connect(io, &options, keep, "psiphon-handshake", about.to_string().as_bytes()).await?;
+        let answer = answer.ok_or_else(|| other("the server refuses the handshake"))?;
+        Ok((mux, serde_json::from_slice(&answer).unwrap_or_default()))
+    }
+
+    /// The servers there are for the settings' region or server; why there are none.
+    fn known(&self) -> Result<Vec<Arc<Server>>, String> {
+        let o = &self.options;
+        let learned = self.read(LEARNED);
+        // the app's list may be older than the one built in
+        let lists = [&o.list[..], BUILT_IN].map(|list| read_servers(list).unwrap_or_default());
+        let wanted = |s: &Server| if o.server.is_empty() { o.region.is_empty() || s.region == o.region } else { s.ip == o.server };
+        let mut seen = HashSet::new();
+        let all = [server_entries(&learned)].into_iter().chain(lists).flatten();
+        let servers: Vec<_> = all.filter(|s| wanted(s) && s.runs(&o.protocol) && seen.insert(s.ip.clone())).map(Arc::new).collect();
+        if servers.is_empty() {
+            let place = match (&o.server[..], &o.region[..]) { ("", "") => String::new(), ("", region) => format!(" in {}", country(region)), (server, _) => format!(" at {server}") };
+            return Err(format!("no server{place} that runs {}", if o.protocol.is_empty() { "a protocol known here" } else { &o.protocol }));
+        }
+        Ok(servers)
+    }
+
+    fn read(&self, file: &str) -> String {
+        self.place.data.as_ref().and_then(|d| std::fs::read_to_string(d.join(file)).ok()).unwrap_or_default()
+    }
+
+    /// A file that is lost costs a search from nothing.
+    fn write(&self, file: &str, content: String) {
+        let Some(folder) = &self.place.data else { return };
+        let new = folder.join(format!(".{file}"));
+        let _ = std::fs::create_dir_all(folder).and_then(|()| std::fs::write(&new, content)).and_then(|()| std::fs::rename(&new, folder.join(file)));
+    }
+
+    /// What worked before with one of `servers` and `protocols`, the last first.
+    fn kept(&self, servers: &[Arc<Server>], protocols: &[&'static str]) -> Vec<Way> {
+        let all: Vec<[String; 4]> = serde_json::from_str(&self.read(WORKED)).unwrap_or_default();
+        let way = |[ip, protocol, edge, name]: [String; 4]| {
+            let server = servers.iter().find(|s| s.ip == ip)?.clone();
+            let edge = if edge.is_empty() { None } else { Some((edge.parse().ok()?, name)) };
+            Some(Way { server, protocol: protocols.iter().find(|p| **p == protocol)?, edge })
+        };
+        all.into_iter().filter_map(way).collect()
+    }
+
+    /// Keeps what worked, and the servers it told of.
+    fn keep(&self, found: &Found) {
+        let (edge, name) = found.way.edge.as_ref().map(|(ip, name)| (ip.to_string(), name.clone())).unwrap_or_default();
+        let this = [found.way.server.ip.clone(), found.way.protocol.into(), edge, name];
+        let mut all: Vec<[String; 4]> = serde_json::from_str(&self.read(WORKED)).unwrap_or_default();
+        all.retain(|w| w[..3] != this[..3]);
+        all.insert(0, this);
+        all.truncate(12);
+        self.write(WORKED, json!(all).to_string());
+        let told: Vec<&str> = found.says["encoded_server_list"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        if !told.is_empty() {
+            let (before, mut seen) = (self.read(LEARNED), HashSet::new());
+            let lines = told.into_iter().chain(before.lines()).filter(|l| Server::read(l).is_some_and(|s| seen.insert(s.ip))).take(300);
+            self.write(LEARNED, lines.collect::<Vec<_>>().join("\n"));
+        }
+    }
+
+    /// The first tunnel that comes up of all the ways there are.
+    async fn search(self: &Arc<Self>) -> Result<Found, String> {
+        let (o, servers) = (&self.options, self.known()?);
+        let takes = |p: &&'static str| (o.protocol == *p || o.protocol.is_empty()) && servers.iter().any(|s| s.runs(p)) && !(p.contains("QUIC") && self.place.hop.tcp_only());
+        let straight: Vec<_> = STRAIGHT.into_iter().filter(takes).collect();
+        // of the CDN's with any protocol: the scanner's, which finds what the servers' own entries name as well
+        let fronted: Vec<_> = FRONTED.into_iter().filter(takes).filter(|p| !o.protocol.is_empty() || !self.place.nested && p.contains("-CDN")).collect();
+        let behind: Vec<_> = servers.iter().filter(|s| fronted.iter().any(|p| s.runs(p))).cloned().collect();
+        let all = [&straight[..], &fronted].concat();
+        let edges_first = straight.is_empty() || self.kept(&servers, &all).first().is_some_and(|w| w.edge.is_some());
+        let through_edges = async {
+            tokio::time::sleep(if edges_first { Duration::ZERO } else { HEAD_START }).await;
+            self.fronted(&behind, &fronted).await
+        };
+        Ok(tokio::select! {
+            Some(found) = self.straight(&servers, &straight), if !straight.is_empty() => found,
+            found = through_edges, if !fronted.is_empty() => found,
+            else => return Err(format!("{} needs UDP, which the hop before it does not carry", o.protocol)),
+        })
+    }
+
+    /// The first tunnel to one of `servers` at its own address; None: a test's, and none came up.
+    async fn straight(self: &Arc<Self>, servers: &[Arc<Server>], protocols: &[&'static str]) -> Option<Found> {
+        loop {
+            let mut plan = Plan { servers, protocols, first: self.kept(servers, protocols).into(), tries: HashMap::new(), tried: HashSet::new() };
+            let (mut running, mut next) = (FuturesUnordered::new(), plan.next());
+            let mut tick = tokio::time::interval(EACH);
+            while next.is_some() || !running.is_empty() {
+                tokio::select! {
+                    _ = tick.tick(), if next.is_some() && running.len() < AT_ONCE => {
+                        let way = std::mem::replace(&mut next, plan.next()).expect("asked above");
+                        running.push(async move {
+                            let made = tokio::time::timeout(ONE, self.connect(&way)).await;
+                            (way, made.unwrap_or_else(|e| Err(e.into())))
+                        });
+                    }
+                    Some((way, made)) = running.next() => match made {
+                        Ok((mux, says)) => return Some(Found { way, mux, says }),
+                        Err(e) => self.count(&way, &e),
+                    },
+                }
+            }
+            self.place.data.as_ref()?;
+            tokio::time::sleep(AGAIN).await;
+        }
+    }
+
+    /// Once this device reaches `to` from another address than now: a tunnel's connection is of a network that is gone.
+    async fn moved(&self, to: IpAddr) {
+        let Some(udp) = self.place.hop.here() else { return std::future::pending().await };
+        let from = || async {
+            let socket = udp(SocketAddr::new(to, 443)).ok()?;
+            socket.connect(SocketAddr::new(to, 443)).await.ok()?;
+            Some(socket.local_addr().ok()?.ip())
+        };
+        let mut first = from().await;
+        loop {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            // with no network there is no address: the next one tells
+            if let Some(now) = from().await && *first.get_or_insert(now) != now {
+                return;
+            }
+        }
+    }
+}
+
+/// The ways a search goes through: what worked before, then a server for each protocol in turn, each time another.
+struct Plan<'a> {
+    servers: &'a [Arc<Server>],
+    protocols: &'a [&'static str],
+    first: VecDeque<Way>,
+    /// how often each protocol was tried, and what was
+    tries: HashMap<&'static str, usize>,
+    tried: HashSet<(String, &'static str)>,
+}
+
+impl Plan<'_> {
+    fn next(&mut self) -> Option<Way> {
+        let way = self.first.pop_front().or_else(|| self.another())?;
+        *self.tries.entry(way.protocol).or_default() += 1;
+        self.tried.insert((way.server.ip.clone(), way.protocol));
+        Some(way)
+    }
+
+    /// A server not tried yet with the protocol tried least of those that have one.
+    fn another(&self) -> Option<Way> {
+        let left = |p: &'static str| -> Vec<&Arc<Server>> { self.servers.iter().filter(|s| s.runs(p) && !self.tried.contains(&(s.ip.clone(), p))).collect() };
+        let tries = |p: &'static str| self.tries.get(p).copied().unwrap_or(0);
+        let (servers, protocol) = self.protocols.iter().map(|&p| (left(p), p)).filter(|(servers, _)| !servers.is_empty()).min_by_key(|&(_, p)| tries(p))?;
+        Some(Way { server: servers[crate::sealed::between(0, servers.len() as u32) as usize].clone(), protocol, edge: None })
+    }
+}
+
+/// Psiphon as a proxy's protocol: every connection a channel of the tunnel there is, or waits for the next.
+pub struct Tunnel {
+    now: watch::Receiver<Option<Arc<Mux>>>,
+    finder: Arc<Finder>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Tunnel {
+    /// Once a first tunnel is there; after it there is the next. `region`: another than the settings'.
+    pub async fn open(settings: &Value, region: Option<&str>, place: Place) -> Result<Tunnel, String> {
+        let within = if place.data.is_some() { FIRST } else { TEST };
+        if let Some(folder) = &place.data {
+            // what its core in Go kept there, up to 9.9.37
+            let _ = std::fs::remove_dir_all(folder.join("psiphon/ca.psiphon.PsiphonTunnel.tunnel-core"));
+        }
+        let finder = Arc::new(Finder { place, options: Options::from_settings(settings, region)?, failed: Mutex::default(), open: Mutex::default() });
+        finder.known()?;
+        let (tell, now) = watch::channel(None);
+        let search = finder.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let began = Instant::now();
+                let found = match search.search().await {
+                    Ok(found) => found,
+                    Err(e) => {
+                        let mut failed = search.failed.lock().unwrap();
+                        if failed.0 == 0 {
+                            failed.1 = e;
+                        }
+                        return;
+                    }
+                };
+                search.open.lock().unwrap().clear();
+                let tried = std::mem::take(&mut *search.failed.lock().unwrap()).0;
+                (search.place.log)(2, format!("Psiphon: connected by {} in {:.1} s, {tried} others tried", found.way, began.elapsed().as_secs_f32()));
+                search.keep(&found);
+                tell.send_replace(Some(found.mux.clone()));
+                let to = found.way.edge.as_ref().map(|(ip, _)| *ip).or_else(|| found.way.server.ip.parse().ok());
+                let why = tokio::select! {
+                    why = found.mux.ended() => why,
+                    () = search.moved(to.expect("it was dialled")) => "another network".into(),
+                };
+                (search.place.log)(3, format!("Psiphon: the tunnel ended: {why}"));
+                tell.send_replace(None);
+            }
+        });
+        let tunnel = Tunnel { now, finder, task };
+        let mut first = tunnel.now.clone();
+        let there = tokio::time::timeout(within, first.wait_for(|mux| mux.is_some())).await.is_ok_and(|there| there.is_ok());
+        if there { Ok(tunnel) } else { Err(tunnel.why()) }
+    }
+
+    /// Why there is no tunnel yet, as far as it is known.
+    fn why(&self) -> String {
+        match &*self.finder.failed.lock().unwrap() {
+            (0, why) => format!("no tunnel: {why}"),
+            (tried, last) => format!("no tunnel, {tried} tried; the last: {last}"),
+        }
+    }
+}
+
+impl Protocol for Tunnel {
+    fn name(&self) -> &'static str {
+        "Psiphon"
+    }
+    fn datagram(&self) -> usize {
+        0
+    }
+    /// As Keep::psiphon says.
+    fn half_closes(&self) -> bool {
+        false
+    }
+    fn open<'a>(&'a self, _: &'a Outbound, target: &'a Target, udp: bool) -> crate::relay::Opens<'a> {
+        Box::pin(async move {
+            if udp {
+                return Err(other("Psiphon carries TCP only"));
+            }
+            let (mut now, until) = (self.now.clone(), Instant::now() + TUNNEL);
+            loop {
+                let there = now.wait_for(|mux| mux.as_ref().is_some_and(|m| m.over().is_none()));
+                let Ok(Ok(mux)) = tokio::time::timeout_at(until, there).await.map(|r| r.map(|mux| mux.clone())) else { return Err(other(self.why())) };
+                if let Some(channel) = mux.expect("waited for").open(target).await? {
+                    let opening: Opening = (Box::new(channel), Buffer::default());
+                    return Ok(opening);
+                }
+            }
+        })
+    }
+}

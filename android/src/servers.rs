@@ -1,13 +1,13 @@
 use crate::{
     activity::{AppWindow, ArgoServerRow, PsiphonServerRow},
-    builtin, psiphon::{self, Psiphon}, settings,
+    builtin, pings, psiphon, settings,
 };
-use jiyu_net::{argo::{self, Options, Remote}, psiphon_options::{Server, country}};
+use jiyu_net::{argo::{self, Options, Remote}, psiphon::{Server, country}};
 use serde_json::Value;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::{
     cell::RefCell, collections::{HashMap, HashSet}, future::Future,
-    path::{Path, PathBuf}, rc::Rc, sync::Arc, time::{Duration, Instant},
+    path::{Path, PathBuf}, rc::Rc, sync::Arc, time::Duration,
 };
 
 #[derive(Default)]
@@ -169,7 +169,7 @@ impl Servers {
 }
 
 fn psiphon_filters(ui: &AppWindow) -> (&'static str, &'static str) {
-    use jiyu_net::psiphon_options::{PROTOCOLS, REGIONS};
+    use jiyu_net::psiphon::{PROTOCOLS, REGIONS};
     let region = REGIONS.get(ui.get_psiphon_region() as usize).map_or("AUTO", |item| item.0);
     let protocol = PROTOCOLS.get(ui.get_psiphon_protocol().saturating_sub(1) as usize)
         .copied().filter(|_| ui.get_psiphon_protocol() > 0).unwrap_or_default();
@@ -263,18 +263,21 @@ impl Lists {
         } else {
             kind.show(&state, ui);
         }
-        let settings = Arc::new(settings::snapshot(ui));
-        let (updates, data) = (self.updates.clone(), self.data.clone());
+        let mut settings = settings::snapshot(ui);
+        psiphon::with_list(&mut settings, &self.data);
+        let (settings, updates) = (Arc::new(settings), self.updates.clone());
         self.launch(async move {
-            let test = async {
-                for id in ids {
-                    let result = match kind {
+            let tests = ids.into_iter().map(|id| {
+                let (settings, remote) = (settings.clone(), remote.clone());
+                (id.clone(), async move {
+                    match kind {
                         Kind::Argo => argo_test(&settings, remote.as_deref(), &id).await,
-                        Kind::Psiphon => psiphon_test(&settings, &data, &id).await,
-                    };
-                    if updates.send(Event::Tested(kind, id, result)).is_err() { break }
-                }
-            };
+                        Kind::Psiphon => jiyu_net::url_test::psiphon_server(&settings, &id).await.map(|d| d.as_millis() as u64),
+                    }
+                })
+            }).collect();
+            let at_once = match kind { Kind::Argo => 1, Kind::Psiphon => 8 };
+            let test = pings::all(tests, at_once, |id, result| { let _ = updates.send(Event::Tested(kind, id, result)); });
             tokio::select! { _ = stop => {}, _ = test => {} }
             let _ = updates.send(Event::End(kind));
         });
@@ -321,22 +324,6 @@ async fn argo_test(settings: &Value, remote: Option<&Remote>, id: &str) -> Resul
     let options = Options::from_settings(settings)?;
     argo::delay(&options, &builtin::argo_reach(settings)?, remote, id, settings::test_url(settings)?)
         .await.map(|d| d.as_millis() as u64)
-}
-
-async fn psiphon_test(settings: &Value, data: &Path, id: &str) -> Result<u64, String> {
-    let mut settings = settings.clone();
-    settings["psiphon"]["target_server"] = id.into();
-    let test = async {
-        let url = settings::test_url(&settings)?;
-        let (_, host, port) = jiyu_net::https::web_target(url)?;
-        let session = Psiphon::open(&settings, data).await?;
-        let start = Instant::now();
-        let address = if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
-        let io = session.dial_name(&address).await?;
-        jiyu_net::https::get_on(io, url, jiyu_net::tls::hello("chrome")).await?;
-        Ok(start.elapsed().as_millis() as u64)
-    };
-    tokio::time::timeout(Duration::from_secs(35), test).await.map_err(|_| "Psiphon: test timed out.")?
 }
 
 pub(crate) fn bind(ui: &AppWindow, data: &Path) -> (Lists, slint::Timer) {

@@ -40,6 +40,18 @@ pub(crate) enum Obfs {
     Salamander(Vec<u8>),
     /// the handshake's packets in pieces of a size in the range, under Salamander
     Gecko(Vec<u8>, Range),
+    /// Psiphon's: ChaCha20 over the padding's length, the padding and the packet, its nonce before them
+    Psiphon([u8; 32]),
+}
+
+/// The longest packet Psiphon pads: what goes before the way's MTU is known.
+const PADDED: usize = 1280;
+
+/// ChaCha20 over `data`, whose first 12 bytes are the nonce.
+fn chacha(key: &[u8; 32], data: &mut [u8]) {
+    let (nonce, data) = data.split_at_mut(12);
+    // SAFETY: in place, over as many bytes as there are, with a key and a nonce of their lengths
+    unsafe { btls_sys::CRYPTO_chacha_20(data.as_mut_ptr(), data.as_ptr(), data.len(), key.as_ptr(), nonce.as_ptr(), 0) };
 }
 
 fn mask(data: &mut [u8], key: &[u8]) {
@@ -59,12 +71,13 @@ impl Obfs {
             Obfs::None => 0,
             Obfs::Xplus(_) => 16,
             Obfs::Salamander(_) | Obfs::Gecko(..) => 8,
+            Obfs::Psiphon(_) => 12,
         }
     }
 
     fn key(&self, salt: &[u8]) -> [u8; 32] {
         match self {
-            Obfs::None => [0; 32],
+            Obfs::None | Obfs::Psiphon(_) => [0; 32],
             Obfs::Xplus(password) => ring::digest::digest(&ring::digest::SHA256, &[password, salt].concat()).as_ref().try_into().expect("32 bytes"),
             Obfs::Salamander(password) | Obfs::Gecko(password, _) => blake2b(&[password, salt]),
         }
@@ -72,6 +85,16 @@ impl Obfs {
 
     /// A packet as it goes, or the packets.
     fn hide(&self, packet: &[u8], message: u8) -> Vec<Vec<u8>> {
+        if let Obfs::Psiphon(key) = self {
+            let most = PADDED.saturating_sub(13 + packet.len()).min(255);
+            let mut out = Vec::with_capacity(13 + most + packet.len());
+            out.extend(random_bytes(13));
+            out[12] = (usize::from(out[12]) % (most + 1)) as u8;
+            out.extend(random_bytes(out[12].into()));
+            out.extend_from_slice(packet);
+            chacha(key, &mut out);
+            return vec![out];
+        }
         let one = |parts: &[&[u8]]| {
             let mut out = random_bytes(self.salt());
             let key = self.key(&out);
@@ -104,6 +127,12 @@ impl Obfs {
         if data.len() <= salt {
             return None;
         }
+        if let Obfs::Psiphon(key) = self {
+            chacha(key, data);
+            let start = salt + 1 + usize::from(data[salt]);
+            // one with QUIC's fixed bit not set is there to mislead
+            return data.get(start).is_some_and(|b| b & 0x40 != 0).then(|| drop(data.drain(..start)));
+        }
         let key = self.key(&data[..salt]);
         data.drain(..salt);
         mask(data, &key);
@@ -125,6 +154,10 @@ pub(crate) struct Way {
     /// the server's name goes in the hello
     pub named: bool,
     pub obfs: Obfs,
+    /// the key Psiphon's server knows its clients by, in the hello's random
+    pub passthrough: Option<String>,
+    /// the longest packet of QUIC's own that goes, when not what the way takes
+    pub longest: Option<u16>,
     /// the ports hopped over, and the seconds between two hops
     pub ports: Vec<Range>,
     pub hop: Range,
@@ -150,12 +183,21 @@ impl Way {
         let tls = outbound.tls.as_ref().ok_or_else(|| other("QUIC without TLS"))?;
         let mut failed = other("the server has no address");
         for &address in &outbound.addresses {
-            let mut config = quinn::ClientConfig::new(crate::quic::Client::new(crate::tls::quic_ssl_as(tls, &self.alpn, self.named)?));
+            let mut ssl = crate::tls::quic_ssl_as(tls, &self.alpn, self.named)?;
+            if let Some(key) = &self.passthrough {
+                crate::tls::set_random(&mut ssl, &crate::psiphon::passthrough(key, true));
+            }
+            let mut config = quinn::ClientConfig::new(crate::quic::Client::new(ssl));
             let mut transport = quinn::TransportConfig::default();
             transport.keep_alive_interval(Some(Duration::from_secs(10))).max_idle_timeout(Some(IDLE.try_into().expect("30 s")));
             transport.stream_receive_window(STREAM.into()).receive_window(CONNECTION.into()).send_window(CONNECTION.into());
             transport.max_concurrent_uni_streams(4096u32.into());
             transport.congestion_controller_factory(congestion.clone());
+            if let Some(longest) = self.longest {
+                let mut discovery = quinn::MtuDiscoveryConfig::default();
+                discovery.upper_bound(longest);
+                transport.mtu_discovery_config(Some(discovery));
+            }
             config.transport_config(Arc::new(transport));
             let made = async {
                 let socket = self.socket(outbound, address).await?;
@@ -554,8 +596,8 @@ mod tests {
 
     #[test]
     fn packets_are_hidden_and_shown() {
-        let long: Vec<u8> = (0..1200u32).map(|i| i as u8 | 0x80).collect();
-        for (obfs, count) in [(Obfs::Xplus(b"p".into()), 1..=1), (Obfs::Salamander(b"p".into()), 1..=1), (Obfs::Gecko(b"p".into(), Range { from: 512, to: 1200 }), 2..=8)] {
+        let long: Vec<u8> = (0..1200u32).map(|i| i as u8 | 0xc0).collect();
+        for (obfs, count) in [(Obfs::Xplus(b"p".into()), 1..=1), (Obfs::Psiphon([7; 32]), 1..=1), (Obfs::Salamander(b"p".into()), 1..=1), (Obfs::Gecko(b"p".into(), Range { from: 512, to: 1200 }), 2..=8)] {
             for packet in [&long[..], &[0x40, 1, 2, 3]] {
                 let hidden = obfs.hide(packet, 7);
                 assert!(count.contains(&hidden.len()) || packet.len() == 4 && hidden.len() == 1);

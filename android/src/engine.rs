@@ -59,8 +59,6 @@ pub(crate) enum Carrier {
     Mhr(Arc<crate::mhr::Mhr>),
     Direct,
     Tunnel(Arc<Stack>, crate::warp::DnsSender),
-    #[cfg(target_os = "android")]
-    Psiphon(Arc<crate::psiphon::Psiphon>),
 }
 
 impl Carrier {
@@ -135,7 +133,7 @@ impl Carrier {
                         Action::Block | Action::NeedData => continue,
                         Action::Direct | Action::DirectFragment => Datagrams::direct(&dns::Ways::plain(), to).await,
                         Action::Proxy => match &carrier {
-                            Self::Mhr(_) | Self::Psiphon(_) => continue,
+                            Self::Mhr(_) => continue,
                             Self::Chain(c) if c.exit.tcp_only() => continue,
                             _ => Datagrams::through(&carrier, to).await,
                         }
@@ -170,12 +168,6 @@ impl Carrier {
                 }
             }
             Self::Mhr(mhr) => mhr.tcp(stream, dst).await,
-            #[cfg(target_os = "android")]
-            Self::Psiphon(psiphon) => {
-                if let Ok(mut out) = psiphon.dial(dst).await {
-                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut out).await;
-                }
-            }
         }
     }
 
@@ -190,8 +182,6 @@ impl Carrier {
             Self::Direct | Self::Fragment(_) => forward_udp(flow).await,
             Self::Mhr(mhr) => mhr.udp(flow).await,
             Self::Tunnel(_, _) => {},
-            #[cfg(target_os = "android")]
-            Self::Psiphon(psiphon) => psiphon.udp(flow).await,
         }
     }
 
@@ -203,10 +193,6 @@ impl Carrier {
         }
         let kind = &remote.server().kind;
         if !matches!(kind, dns::Kind::Udp | dns::Kind::Local) {
-            #[cfg(target_os = "android")]
-            if matches!(self, Self::Psiphon(_)) && matches!(kind, dns::Kind::Quic | dns::Kind::Http3(_)) {
-                return None;
-            }
             let key = match self {
                 Self::Argo(session) => Arc::as_ptr(session) as usize,
                 Self::Tunnel(stack, _) => Arc::as_ptr(stack) as usize,
@@ -232,15 +218,6 @@ impl Carrier {
                 send.send((to, query.to_vec(), reply)).await.ok()?;
                 let answer = answer.recv().await?;
                 return (answer.len() >= 12 && answer[2] & 0x80 != 0 && answer[..2] == query[..2]).then_some(answer);
-            }
-            #[cfg(target_os = "android")]
-            Self::Psiphon(psiphon) => {
-                let mut tcp = psiphon.dial(to).await.ok()?;
-                tcp.write_u16(query.len().try_into().ok()?).await.ok()?;
-                tcp.write_all(query).await.ok()?;
-                let mut answer = vec![0; tcp.read_u16().await.ok()?.into()];
-                tcp.read_exact(&mut answer).await.ok()?;
-                return (answer.len() >= 12 && answer[..2] == query[..2]).then_some(answer);
             }
         };
         let (mut send, mut recv) = client.open(way, &relay::Target::Ip(to), true).await.ok()?;
@@ -470,7 +447,7 @@ mod tests {
     async fn start(tun: Tun, settings: &serde_json::Value, content: &str, routing: Option<Arc<Routing>>) -> tokio::task::JoinHandle<Result<(), String>> {
         use jiyu_net::chain::{Chain, Plan, active};
         let plan = if active(settings) { Plan::new(settings, content).unwrap() } else { Plan::single(settings, content) };
-        let chain = Chain::open(&plan, dns::Ways::plain(), std::path::Path::new("."), None).await.unwrap();
+        let chain = Chain::open(&plan, dns::Ways::plain(), std::path::Path::new(""), jiyu_net::chain::quiet()).await.unwrap();
         tokio::spawn(run(tun, 1500, move || Carrier::Chain(chain.clone()), routing, || {}))
     }
 

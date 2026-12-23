@@ -87,8 +87,14 @@ impl Meter {
 static SESSION: Mutex<Option<Meter>> = Mutex::new(None);
 
 #[cfg(target_os = "android")]
-pub(crate) fn sample() -> Sample {
-    SESSION.lock().unwrap().as_mut().map_or_else(Sample::default, |meter| meter.sample(Instant::now()))
+pub(crate) fn sample() -> Option<Sample> {
+    SESSION.lock().unwrap().as_mut().map(|meter| meter.sample(Instant::now()))
+}
+
+/// The last connection's numbers are not the next one's.
+#[cfg(target_os = "android")]
+pub(crate) fn forget() {
+    *SESSION.lock().unwrap() = None;
 }
 
 #[cfg(target_os = "android")]

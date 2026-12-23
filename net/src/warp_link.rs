@@ -18,6 +18,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc::{Receiver, Sender};
 
@@ -323,8 +324,8 @@ async fn warp_wireguard(mut w: Value, device: &Device, awg: Option<Arc<Awg>>, no
     }
     // shortcut: the scan is plain WireGuard's, which WARP's servers answer; AmneziaWG's junk could go before each probe
     let to = peer(&w, device, noise, store, &plain_udp).await?;
-    let keys = Keypair { private: device.private_key, public: device.peer_key, psk: None, reserved: None, awg };
-    wireguard(udp(hop, to).await?, &keys, device.addresses(), noise).await
+    let keys = Keypair { private: device.private_key, public: device.peer_key, awg, ..Default::default() };
+    shaken(hop, to, &keys, device.addresses(), noise).await
 }
 
 /// Room in a tunnel's socket for a burst of a fast line, as wireguard-go: with the system's own size a connection's
@@ -450,8 +451,8 @@ async fn link(e: &Value, s: &Value, store: &mut Store, hop: &Hop, nested: bool) 
 async fn open_wireguard(device: &Device, to: SocketAddr, noise: Option<&Noise>) -> Result<Packets, String> {
     let socket = plain_udp(to).map_err(|e| format!("WARP: {e}"))?;
     socket.connect(to).await.map_err(|e| format!("WARP: {to}: {e}"))?;
-    let keys = Keypair { private: device.private_key, public: device.peer_key, psk: None, reserved: None, awg: None };
-    wireguard(Wire::Udp(socket), &keys, device.addresses(), noise)
+    let keys = Keypair { private: device.private_key, public: device.peer_key, ..Default::default() };
+    wireguard(Wire::Udp(socket), &keys, device.addresses(), noise, SHAKE)
         .await.map(Link::packets).map_err(|e| format!("WARP: {to}: {e}"))
 }
 
@@ -494,8 +495,8 @@ pub(crate) async fn proton_via(settings:&Value,hop:&Hop)->Result<Link,String>{
             };
             let addresses = vec![("10.2.0.2".parse().unwrap(), 32), ("2a07:b944::2:2".parse().unwrap(), 128)];
             let noise = if peer.transport == Transport::Udp { noise.as_ref() } else { None };
-            let keys = Keypair { private, public: peer.public_key, psk: None, reserved: None, awg: None };
-            wireguard(link, &keys, addresses, noise).await
+            let keys = Keypair { private, public: peer.public_key, ..Default::default() };
+            wireguard(link, &keys, addresses, noise, SHAKE).await
         };
         match tokio::time::timeout(Duration::from_secs(7), attempt).await {
             Ok(Ok(link)) => return Ok(link),
@@ -574,7 +575,7 @@ impl WireGuard {
             if allowed.is_empty() {
                 allowed = vec![(Ipv4Addr::UNSPECIFIED.into(), 0), (Ipv6Addr::UNSPECIFIED.into(), 0)];
             }
-            peers.push(Peer { keys: Keypair { private, public, psk, reserved, awg: awg.clone() }, server, port, allowed });
+            peers.push(Peer { keys: Keypair { private, public, psk, reserved, awg: awg.clone(), ..Default::default() }, server, port, allowed });
         }
         if peers.is_empty() {
             return Err("WireGuard without a server's address".into());
@@ -611,7 +612,12 @@ impl WireGuard {
             };
             SocketAddr::new(*ips.first().ok_or("No WireGuard address")?, *port)
         };
-        wireguard(udp(&place.hop, to).await?, keys, self.addresses.clone(), noise).await
+        let before = keys.bare.load(Ordering::Relaxed);
+        let link = shaken(&place.hop, to, keys, self.addresses.clone(), noise).await;
+        if link.is_ok() && !before && keys.bare.load(Ordering::Relaxed) {
+            (place.log)(2, "AmneziaWG: the server answers without I1 to I5: this network drops what they look like".into());
+        }
+        link
     }
 }
 
@@ -625,6 +631,7 @@ pub(crate) struct Place {
     pub store: PathBuf,
     /// not the first hop
     pub nested: bool,
+    pub log: crate::chain::Log,
 }
 
 /// Whether a profile's endpoint is one of these, which `endpoint` opens.
@@ -741,14 +748,19 @@ impl Wire {
 
 /// The initiations with no answer after which a link is over: every 5 s, then a new socket, so a new flow to a filter.
 const TRIES: u32 = 3;
+/// How long the first handshake is tried for, an initiation a second
+const SHAKE: Duration = Duration::from_secs(6);
 
 /// A tunnel's keys, and what its messages are on the wire.
+#[derive(Default)]
 struct Keypair {
     private: [u8; 32],
     public: [u8; 32],
     psk: Option<[u8; 32]>,
     reserved: Option<[u8; 3]>,
     awg: Option<Arc<Awg>>,
+    /// AmneziaWG's special packets are left out, as they were when the server answered last
+    bare: AtomicBool,
 }
 
 /// WireGuard's messages on a wire, or AmneziaWG's.
@@ -856,17 +868,34 @@ async fn send_batch(socket: &tokio::net::UdpSocket, mut packets: &[Vec<u8>]) -> 
     Ok(())
 }
 
-async fn wireguard(wire: Wire, keys: &Keypair, addresses: Vec<(IpAddr, u8)>, noise: Option<&Noise>) -> Result<Link, String> {
+/// WireGuard to `to`; AmneziaWG as its config says, and where that brings no answer without its special packets, in turns, each
+/// on a flow of its own: what they look like may be the very thing a filter drops, and the server knows nothing of them.
+async fn shaken(hop: &Hop, to: SocketAddr, keys: &Keypair, addresses: Vec<(IpAddr, u8)>, noise: Option<&Noise>) -> Result<Link, String> {
+    if !keys.awg.as_ref().is_some_and(|a| a.pretends()) {
+        return wireguard(udp(hop, to).await?, keys, addresses, noise, SHAKE).await;
+    }
+    let mut why = String::new();
+    for seconds in [1, 1, 2, 2] {
+        match wireguard(udp(hop, to).await?, keys, addresses.clone(), noise, Duration::from_secs(seconds)).await {
+            Ok(link) => return Ok(link),
+            Err(e) => why = e,
+        }
+        keys.bare.fetch_xor(true, Ordering::Relaxed);
+    }
+    Err(why)
+}
+
+async fn wireguard(wire: Wire, keys: &Keypair, addresses: Vec<(IpAddr, u8)>, noise: Option<&Noise>, within: Duration) -> Result<Link, String> {
     let mut index = [0u8; 4];
     let _ = getrandom::fill(&mut index);
     let own = StaticSecret::from(keys.private);
-    let awg = keys.awg.as_ref().map(|a| crate::awg::Session::new(a.clone(), &keys.public, PublicKey::from(&own).as_bytes()));
+    let awg = keys.awg.as_ref().map(|a| crate::awg::Session::new(a.clone(), &keys.public, PublicKey::from(&own).as_bytes(), keys.bare.load(Ordering::Relaxed)));
     let rekey = keys.awg.as_ref().and_then(|a| a.rekey());
     let mut tunn = Tunn::new(own, PublicKey::from(keys.public), keys.psk, Some(crate::warp::KEEPALIVE), u32::from_le_bytes(index) >> 8, None)
         .map_err(|e| e.to_string())?;
     let mut messages = Messages { wire, noise: noise.cloned(), reserved: keys.reserved, awg, dressed: Vec::new(), unanswered: 0 };
     let (mut out, mut buf) = (vec![0u8; 65536 + 64], vec![0u8; 65536]);
-    // the handshake, sent again each second, within 6 s
+    // the handshake, sent again each second
     let shake = async {
         loop {
             if let TunnResult::WriteToNetwork(b) = tunn.format_handshake_initiation(&mut out, true) {
@@ -883,7 +912,7 @@ async fn wireguard(wire: Wire, keys: &Keypair, addresses: Vec<(IpAddr, u8)>, noi
             }
         }
     };
-    tokio::time::timeout(Duration::from_secs(6), shake).await.map_err(|_| "No answer to WireGuard's handshake.")??;
+    tokio::time::timeout(within, shake).await.map_err(|_| "No answer to WireGuard's handshake.")??;
     messages.unanswered = 0;
     let carry = move |(mut up, down): Ends| -> Pin<Box<dyn Future<Output = Ends> + Send>> {
         Box::pin(async move {
@@ -1075,8 +1104,8 @@ mod tests {
                 socket.connect(address).await.map_err(|e| e.to_string())?;
                 let noise = crate::noise::level("balanced", "", "", "")?;
                 let public = PublicKey::from(&StaticSecret::from(server_key)).to_bytes();
-                let keys = Keypair { private: client_key, public, psk: None, reserved: None, awg: None };
-                wireguard(Wire::Udp(socket), &keys, vec![("10.9.0.2".parse().unwrap(), 32)], noise.as_ref()).await
+                let keys = Keypair { private: client_key, public, ..Default::default() };
+                wireguard(Wire::Udp(socket), &keys, vec![("10.9.0.2".parse().unwrap(), 32)], noise.as_ref(), SHAKE).await
             }).await.unwrap();
             let packet = crate::packet::udp("10.9.0.2".parse().unwrap(), 4000, "10.9.0.1".parse().unwrap(), 53, b"ask").unwrap();
             packets.send.send(packet.clone()).await.unwrap();
@@ -1293,5 +1322,46 @@ mod tests {
         served.write_all(b"200").await.unwrap();
         c.read_exact(&mut got).await.unwrap();
         assert_eq!(&got, b"200");
+    }
+
+    /// AmneziaWG behind a filter that closes a flow which begins as its config says.
+    #[tokio::test]
+    async fn special_packets_that_close_a_flow_are_left_out() {
+        let (server_key, client_key) = ([5u8; 32], [6u8; 32]);
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let to = udp.local_addr().unwrap();
+        // what came on each flow
+        let flows = Arc::new(std::sync::Mutex::new(Vec::<(SocketAddr, Vec<Vec<u8>>)>::new()));
+        let seen = flows.clone();
+        tokio::spawn(async move {
+            let (mut buf, mut out, mut session) = (vec![0u8; 2048], vec![0u8; 2048], None::<Tunn>);
+            loop {
+                let (n, from) = udp.recv_from(&mut buf).await.unwrap();
+                let closed = {
+                    let mut flows = seen.lock().unwrap();
+                    if flows.last().is_none_or(|f| f.0 != from) { flows.push((from, vec![])); }
+                    let flow = &mut flows.last_mut().unwrap().1;
+                    flow.push(buf[..n].to_vec());
+                    flow[0].starts_with(&[0xc9, 1])
+                };
+                if closed || n != 148 { continue }
+                let tunn = session.insert(Tunn::new(StaticSecret::from(server_key), PublicKey::from(&StaticSecret::from(client_key)), None, None, 9, None).unwrap());
+                if let TunnResult::WriteToNetwork(b) = tunn.decapsulate(None, &buf[..n], &mut out) {
+                    udp.send_to(b, from).await.unwrap();
+                }
+            }
+        });
+        let awg = Awg::parse(&json!({"jc": 2, "jmin": 30, "jmax": 40, "i1": "<b 0xc901><r 50>", "i2": "<b 0x7b><r 9>"})).unwrap();
+        let keys = Keypair { private: client_key, public: PublicKey::from(&StaticSecret::from(server_key)).to_bytes(), awg, ..Default::default() };
+        // the app's noise is not for AmneziaWG
+        let noise = crate::noise::level("high", "", "", "").unwrap();
+        let link = shaken(&Hop::plain(), to, &keys, vec![("10.9.0.2".parse().unwrap(), 32)], noise.as_ref()).await;
+        assert!(link.is_ok() && keys.bare.load(Ordering::Relaxed));
+        let flows = flows.lock().unwrap();
+        let sizes: Vec<Vec<usize>> = flows.iter().map(|f| f.1.iter().map(Vec::len).collect()).collect();
+        assert_eq!(sizes.len(), 2, "{sizes:?}");
+        let is_junk = |n: &usize| (30..=40).contains(n);
+        assert!(sizes[0][..2] == [52, 10] && sizes[0][2..4].iter().all(is_junk) && sizes[0][4] == 148, "{sizes:?}");
+        assert!(sizes[1][..2].iter().all(is_junk) && sizes[1][2] == 148, "{sizes:?}");
     }
 }

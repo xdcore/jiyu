@@ -1,7 +1,7 @@
 //! A URL test: how long the settings' test address takes through what a connect would run, opened for the
 //! test alone, with no TUN and no root; or through the connection there is.
 
-use crate::chain::{Chain, External, Hop, Plan, active};
+use crate::chain::{Chain, Hop, Plan, active, quiet};
 use crate::relay::{self, Target};
 use crate::{dns, dns_message, https, mhr};
 use serde_json::{Value, json};
@@ -13,13 +13,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 const DEFAULT: &str = "https://1.1.1.1";
 /// How long a tunnel may take to open: WARP scans and Argo signs in first
 const OPEN: Duration = Duration::from_secs(60);
-/// The first request also waits for the proxy's own connection, Psiphon's for its whole tunnel
+/// The first request also waits for the proxy's own connection
 const FIRST: Duration = Duration::from_secs(20);
-const PSIPHON: Duration = Duration::from_secs(90);
 const NEXT: Duration = Duration::from_secs(10);
-/// For a Psiphon pinned to one server: one that works connects in seconds
-#[cfg(target_os = "linux")]
-const SERVER: Duration = Duration::from_secs(30);
 
 /// The settings' test address, as what they connect with carries it.
 fn address(settings: &Value) -> Result<String, String> {
@@ -47,8 +43,8 @@ fn running(settings: &Value) -> Result<String, String> {
 }
 
 /// The delay of the profile the settings name (a built-in one, else `config`), with their chain. `data` is
-/// the app's own folder, `psiphon` what runs Psiphon.
-pub async fn delay(settings: &Value, config: &str, data: &Path, psiphon: Option<External>) -> Result<Duration, String> {
+/// the app's own folder.
+pub async fn delay(settings: &Value, config: &str, data: &Path) -> Result<Duration, String> {
     let url = address(settings)?;
     let profile = settings["builtin-profile"].as_str().unwrap_or("");
     let plan = match (active(settings), profile) {
@@ -61,25 +57,22 @@ pub async fn delay(settings: &Value, config: &str, data: &Path, psiphon: Option<
         (false, _) => Some(Plan::single(settings, config)),
     };
     let Some(plan) = plan else { return relayed(settings, mhr::plain_dial(), &url).await };
-    let has = |key: &str| plan.first == key || plan.last == key;
-    let first = if has("psiphon") { PSIPHON } else { FIRST };
-    let opening = Chain::open(&plan, dns::Ways::plain(), data, psiphon);
+    let opening = Chain::open(&plan, dns::Ways::plain(), data, quiet());
     let chain = tokio::time::timeout(OPEN, opening).await.map_err(|_| format!("no tunnel in {} s", OPEN.as_secs()))??;
-    let tested = if profile == "mhr" { relayed(settings, chain.exit.dial(), &url).await } else { through(&chain.exit, settings, &url, first).await };
+    let tested = if profile == "mhr" { relayed(settings, chain.exit.dial(), &url).await } else { through(&chain.exit, settings, &url, FIRST).await };
     // nothing waits for Argo's goodbye
     tokio::spawn(async move { chain.goodbye().await });
     tested
 }
 
 /// The delay of one of Psiphon's servers, by its address, through a tunnel to it alone.
-#[cfg(target_os = "linux")]
-pub async fn psiphon_server(settings: &Value, ip: &str, module: &crate::go::Module) -> Result<Duration, String> {
+pub async fn psiphon_server(settings: &Value, ip: &str) -> Result<Duration, String> {
     let mut settings = settings.clone();
     (settings["builtin-profile"], settings["chain-status"]) = ("psiphon".into(), "".into());
     settings["unblocker"]["psiphon"]["server"] = ip.into();
     let url = address(&settings)?;
-    let chain = Chain::open(&Plan::single(&settings, ""), dns::Ways::plain(), &module.data, Some(module.psiphon(&settings))).await?;
-    let first = through(&chain.exit, &settings, &url, SERVER).await?;
+    let chain = Chain::open(&Plan::single(&settings, ""), dns::Ways::plain(), Path::new(""), quiet()).await?;
+    let first = through(&chain.exit, &settings, &url, FIRST).await?;
     // one that answered once alone has failed the next time
     let again = through(&chain.exit, &settings, &url, NEXT).await.map_err(|e| format!("unstable: {e}"))?;
     Ok(first.min(again))
@@ -89,7 +82,7 @@ pub async fn psiphon_server(settings: &Value, ip: &str, module: &crate::go::Modu
 pub async fn local(settings: &Value, port: u16, password: Option<&str>) -> Result<Duration, String> {
     let user = if password.is_some() { "hiddify" } else { "" };
     let config = json!({"outbounds": [{"type": "socks", "server": "127.0.0.1", "server_port": port, "username": user, "password": password}]});
-    delay(&json!({"connection-test-url": running(settings)?}), &config.to_string(), Path::new(""), None).await
+    delay(&json!({"connection-test-url": running(settings)?}), &config.to_string(), Path::new("")).await
 }
 
 /// The delay with ordinary sockets, which a VPN that runs takes.
@@ -239,15 +232,15 @@ mod tests {
         let (url, port) = site_and_proxy().await;
         let settings = json!({"connection-test-url": url});
         let config = |port: u16| json!({"outbounds": [{"type": "http", "server": "127.0.0.1", "server_port": port}]}).to_string();
-        let good = delay(&settings, &config(port), Path::new(""), None).await.unwrap();
+        let good = delay(&settings, &config(port), Path::new("")).await.unwrap();
         assert!(good < Duration::from_secs(5));
         direct(&settings).await.unwrap();
         // nothing listens on port 1: the way's reason, not only that there was no answer
-        let why = delay(&settings, &config(1), Path::new(""), None).await.unwrap_err();
+        let why = delay(&settings, &config(1), Path::new("")).await.unwrap_err();
         assert!(why.contains("refused"), "{why}");
         // what is not supported is said by name, and a bad address is no test
-        let why = delay(&settings, r#"{"outbounds":[{"type":"mystery"}]}"#, Path::new(""), None).await.unwrap_err();
+        let why = delay(&settings, r#"{"outbounds":[{"type":"mystery"}]}"#, Path::new("")).await.unwrap_err();
         assert!(why.contains("mystery"), "{why}");
-        assert!(delay(&json!({"connection-test-url": "ftp://x"}), &config(port), Path::new(""), None).await.is_err());
+        assert!(delay(&json!({"connection-test-url": "ftp://x"}), &config(port), Path::new("")).await.is_err());
     }
 }

@@ -13,6 +13,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
+import android.widget.Toast;
 import app.hiddify.com.R;
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -29,18 +30,20 @@ public final class JiyuVpn extends VpnService {
     static final AtomicReference<String> error = new AtomicReference<>("");
     private static final String CHANNEL = "jiyu-vpn";
     private static final int NOTIFICATION = 11;
-    private static final int IDLE_NOTIFICATION = 12;
-    static final String NOTIFICATION_PREF = "vpn-notification";
+    // what was connected last, sealed: a config has its keys; and what tells one from another
+    private static final String LAST = "last-connected";
+    static final String LAST_KEY = "last-connected-key";
     private final Handler main = new Handler(Looper.getMainLooper());
     private volatile ParcelFileDescriptor shutdown;
     private boolean running;
     private boolean destroyed;
+    private String title = "";
     private Notification.Builder connectedNotification;
-    private String shownSpeed;
+    private String shownTraffic;
     private final Runnable trafficUpdate = new Runnable() {
         @Override public void run() {
             if (connectedNotification == null) return;
-            showSpeed(sampleTraffic());
+            showTraffic();
             main.postDelayed(this, 1000);
         }
     };
@@ -53,33 +56,53 @@ public final class JiyuVpn extends VpnService {
         JiyuTile.refresh(context);
     }
 
-    private static NotificationManager vpnNotifications(Context context) {
-        NotificationManager manager = context.getSystemService(NotificationManager.class);
-        manager.createNotificationChannel(
-            new NotificationChannel(CHANNEL, "VPN", NotificationManager.IMPORTANCE_LOW));
-        return manager;
+    /** Keeps `config` for a connect with no app open; "": there is none that needs no app. */
+    static void remember(Context context, String key, String config) {
+        boolean kept = ProtonAccount.seal(context, LAST, config).isEmpty();
+        context.getSharedPreferences("jiyu", MODE_PRIVATE).edit().putString(LAST_KEY, kept ? key : "").apply();
     }
 
-    private static Notification.Builder notification(Context context, boolean idle) {
-        int flags = PendingIntent.FLAG_IMMUTABLE;
-        PendingIntent open = PendingIntent.getActivity(context, 0, new Intent(context, MainActivity.class), flags);
-        PendingIntent action = idle
-            ? PendingIntent.getActivity(context, 2, new Intent(context, NotificationConnectActivity.class), flags)
-            : PendingIntent.getService(context, 1, new Intent(context, JiyuVpn.class).setAction(STOP), flags);
-        return new Notification.Builder(context, CHANNEL)
-            .setContentTitle("Jiyu VPN").setContentText(state).setOngoing(true).setOnlyAlertOnce(true)
-            .setShowWhen(false).setSmallIcon(R.drawable.status).setContentIntent(open)
-            .addAction(new Notification.Action.Builder(null, idle ? "Connect" : "Disconnect", action).build());
-    }
-
-    static void refreshIdleNotification(Context context) {
-        NotificationManager manager = vpnNotifications(context);
-        boolean enabled = context.getSharedPreferences("jiyu", MODE_PRIVATE).getBoolean(NOTIFICATION_PREF, false);
-        if (enabled && "Disconnected".equals(state) && manager.areNotificationsEnabled()) {
-            manager.notify(IDLE_NOTIFICATION, notification(context, true).build());
-        } else {
-            manager.cancel(IDLE_NOTIFICATION);
+    /** What was connected last, or is picked since; "": what there is only connects from the app. */
+    static String last(Context context) {
+        String config = ProtonAccount.unseal(context, LAST);
+        try {
+            long until = new JSONObject(config).optLong("until");
+            return until > 0 && until < System.currentTimeMillis() / 1000 ? "" : config;
+        } catch (JSONException e) {
+            return "";
         }
+    }
+
+    static boolean start(Context context, String config) {
+        setState(context, "Connecting");
+        try {
+            context.startForegroundService(new Intent(context, JiyuVpn.class).putExtra("config", config));
+            return true;
+        } catch (RuntimeException e) {
+            setState(context, "Disconnected");
+            return false;
+        }
+    }
+
+    /** Connects what last() says, without a word; false: it takes an activity. */
+    static boolean startLast(Context context) {
+        String config = last(context);
+        return !config.isEmpty() && (proxyOnly(config) || prepare(context) == null) && start(context, config);
+    }
+
+    private Notification.Builder notification(String says) {
+        int flags = PendingIntent.FLAG_IMMUTABLE;
+        PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class), flags);
+        PendingIntent stop = PendingIntent.getService(this, 1, new Intent(this, JiyuVpn.class).setAction(STOP), flags);
+        getSystemService(NotificationManager.class).createNotificationChannel(
+            new NotificationChannel(CHANNEL, "VPN", NotificationManager.IMPORTANCE_LOW));
+        Notification.Builder notification = new Notification.Builder(this, CHANNEL)
+            .setContentTitle(title.isEmpty() ? says : says + " to " + title).setOngoing(true).setOnlyAlertOnce(true)
+            .setShowWhen(false).setSmallIcon(R.drawable.status).setColor(0xff22d3ee).setContentIntent(open)
+            .addAction(new Notification.Action.Builder(null, "Disconnect", stop).build());
+        // Android 12 holds one back for 10 s otherwise
+        if (Build.VERSION.SDK_INT >= 31) notification.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
+        return notification;
     }
 
     static boolean proxyOnly(String config) {
@@ -99,13 +122,16 @@ public final class JiyuVpn extends VpnService {
         if (running) return START_NOT_STICKY;
         String config = intent.getStringExtra("config");
         setState(this, "Connecting");
-        vpnNotifications(this).cancel(IDLE_NOTIFICATION);
-        startForeground(NOTIFICATION, notification(this, false).build());
         ParcelFileDescriptor[] pipe = null;
         try {
+            JSONObject request = config == null ? new JSONObject() : new JSONObject(config);
+            title = request.optString("title");
+            startForeground(NOTIFICATION, notification("Connecting").build());
             if (config == null || (!proxyOnly(config) && prepare(this) != null)) throw new IOException();
-            JSONObject settings = new JSONObject(config).optJSONObject("settings");
+            JSONObject settings = request.optJSONObject("settings");
             profile = settings == null ? "" : settings.optString("builtin-profile");
+            // the Keystore takes its time
+            new Thread(() -> remember(this, request.optString("key"), config)).start();
             pipe = ParcelFileDescriptor.createPipe();
             shutdown = pipe[1];
             running = true;
@@ -205,18 +231,19 @@ public final class JiyuVpn extends VpnService {
         main.post(() -> {
             if (destroyed || shutdown == null) return;
             setState(this, "Connected");
-            connectedNotification = notification(this, false);
-            shownSpeed = "";
-            showSpeed("↓ 0 B/s    ↑ 0 B/s");
+            connectedNotification = notification("Connected");
+            shownTraffic = null;
+            showTraffic();
             main.postDelayed(trafficUpdate, 1000);
         });
     }
 
-    private void showSpeed(String speed) {
-        if (speed.equals(shownSpeed)) return;
-        shownSpeed = speed;
+    private void showTraffic() {
+        String traffic = sampleTraffic();
+        if (traffic.equals(shownTraffic)) return;
+        shownTraffic = traffic;
         getSystemService(NotificationManager.class).notify(NOTIFICATION,
-            connectedNotification.setContentText(speed).build());
+            connectedNotification.setContentText(traffic).setStyle(new Notification.BigTextStyle().bigText(traffic)).build());
     }
 
     private void stopTrafficUpdates() {
@@ -235,11 +262,14 @@ public final class JiyuVpn extends VpnService {
         running = false;
         close(shutdown);
         shutdown = null;
-        if (!message.isEmpty()) error.set(message);
+        if (!message.isEmpty()) {
+            error.set(message);
+            // connected by the tile: there is no page to say why it did not
+            if (!MainActivity.focused) Toast.makeText(this, "Jiyu: " + message, Toast.LENGTH_LONG).show();
+        }
         setState(this, "Disconnected");
         profile = "";
         stopForeground(STOP_FOREGROUND_REMOVE);
-        refreshIdleNotification(this);
         stopSelf();
     }
 
@@ -247,6 +277,8 @@ public final class JiyuVpn extends VpnService {
         if (!running) { finish(""); return; }
         stopTrafficUpdates();
         setState(this, "Stopping");
+        // gone with the tap, not once every carrier has said its goodbye
+        stopForeground(STOP_FOREGROUND_REMOVE);
         // Closing the write end wakes Rust even if no TUN packets are arriving.
         close(shutdown);
         shutdown = null;

@@ -1,6 +1,6 @@
 #!/bin/sh
-# Builds dist/jiyu_<version>_amd64.deb: the release binary, its menu entry and icon, its own VPN service
-# (/opt/jiyu), JiyuAdminBG on port 18030 (service/), beside Hiddify's, and Psiphon's program, the one part in Go.
+# Builds dist/jiyu_<version>_amd64.deb: the release binary, its menu entry and icon, and its own VPN service
+# (/opt/jiyu), JiyuAdminBG on port 18030 (service/), beside Hiddify's.
 # Install: sudo apt install ./dist/jiyu_<version>_amd64.deb (apt's password installs the service;
 # without systemd then, Jiyu asks for it at the first connect)
 set -eu
@@ -17,15 +17,12 @@ name="jiyu_${version}_amd64"
 root="target/deb/$name"
 
 cargo build --release -p jiyu -p jiyu-service
-psiphon="$PWD/target/jiyu-psiphon"
-(cd ../hiddify-app-main/hiddify-core/hiddify-sing-box && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -tags with_utls -gcflags=all=-l -ldflags='-w -s -checklinkname=0 -buildid=' -o "$psiphon" ./cmd/jiyu-psiphon)
 
 rm -rf "$root"
 install -Dm755 target/release/jiyu "$root/usr/bin/jiyu"
 install -Dm644 packaging/jiyu.desktop "$root/usr/share/applications/jiyu.desktop"
 install -Dm644 assets/icon.png "$root/usr/share/icons/hicolor/256x256/apps/jiyu.png"
 install -Dm755 target/release/jiyu-service "$root/opt/jiyu/jiyu-service"
-install -Dm755 "$psiphon" "$root/opt/jiyu/jiyu-psiphon"
 
 # the shared libraries the two binaries link, as packages (dpkg-shlibdeps wants a debian/control beside it)
 work="target/deb/shlibdeps"

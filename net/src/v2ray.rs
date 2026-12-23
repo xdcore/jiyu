@@ -554,14 +554,14 @@ impl AsyncWrite for Gun {
 /// The socket's reads and writes in larger ones: a busy connection's TLS records go some at a time, not
 /// each in a system call or two of its own. A quiet one has no buffer.
 #[derive(Debug)]
-struct Batched<S> {
+pub(crate) struct Batched<S> {
     io: S,
     read: Buffer,
     write: Buffer,
 }
 
 impl<S: AsyncWrite + Unpin> Batched<S> {
-    fn new(io: S) -> Batched<S> {
+    pub(crate) fn new(io: S) -> Batched<S> {
         Batched { io, read: Buffer::default(), write: Buffer::default() }
     }
 

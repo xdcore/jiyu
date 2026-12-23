@@ -98,7 +98,7 @@ final class ProtonAccount {
         return hash;
     }
 
-    private SecretKey key(boolean create) throws Exception {
+    private static SecretKey key(boolean create) throws Exception {
         KeyStore store = KeyStore.getInstance("AndroidKeyStore");
         store.load(null);
         SecretKey key = (SecretKey) store.getKey(ALIAS, null);
@@ -110,8 +110,11 @@ final class ProtonAccount {
         return generator.generateKey();
     }
 
-    String load() {
-        String stored = context.getSharedPreferences("jiyu", Context.MODE_PRIVATE).getString(ALIAS, "");
+    String load() { return unseal(context, ALIAS); }
+
+    /** What was sealed under a name, "" when nothing was. */
+    static String unseal(Context context, String name) {
+        String stored = context.getSharedPreferences("jiyu", Context.MODE_PRIVATE).getString(name, "");
         if (stored.isEmpty()) return "";
         try {
             String[] parts = stored.split(":", 2);
@@ -123,15 +126,17 @@ final class ProtonAccount {
         }
     }
 
-    String save(String account) {
+    String save(String account) { return seal(context, ALIAS, account); }
+
+    static String seal(Context context, String name, String account) {
         android.content.SharedPreferences.Editor editor = context.getSharedPreferences("jiyu", Context.MODE_PRIVATE).edit();
         try {
-            if (account.isEmpty()) return editor.remove(ALIAS).commit() ? "" : "Could not clear the Proton session.";
+            if (account.isEmpty()) return editor.remove(name).commit() ? "" : "Could not clear the Proton session.";
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(Cipher.ENCRYPT_MODE, key(true));
             String encrypted = Base64.encodeToString(cipher.getIV(), Base64.NO_WRAP) + ":" +
                 Base64.encodeToString(cipher.doFinal(account.getBytes(StandardCharsets.UTF_8)), Base64.NO_WRAP);
-            return editor.putString(ALIAS, encrypted).commit() ? "" : "Could not store the Proton session.";
+            return editor.putString(name, encrypted).commit() ? "" : "Could not store the Proton session.";
         } catch (Exception e) {
             return "Could not store the Proton session in Android Keystore.";
         }

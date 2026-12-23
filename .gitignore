@@ -1,2 +1,4 @@
 /target/
 /dist/
+# Psiphon's public server list, built in: README.md says where it is from
+/net/src/psiphon/server_list

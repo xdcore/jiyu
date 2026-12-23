@@ -93,6 +93,11 @@ impl Awg {
         Ok((awg != plain).then(|| Arc::new(awg)))
     }
 
+    /// Whether something goes first that is to look like another protocol's.
+    pub fn pretends(&self) -> bool {
+        !self.special.is_empty()
+    }
+
     /// Whether a WARP peer's reserved bytes fit its messages, where WireGuard's are.
     pub fn takes_reserved(&self) -> bool {
         self.pads == [0; 4] && self.key.is_none() && self.types.iter().all(|t| t.to <= 255)
@@ -131,16 +136,18 @@ pub struct Session {
     last: [u8; 16],
     cookie: Option<([u8; 16], Instant)>,
     window: usize,
+    /// without the special packets
+    bare: bool,
 }
 
 impl Session {
-    pub fn new(awg: Arc<Awg>, server: &[u8; 32], own: &[u8; 32]) -> Session {
-        Session { to: label(b"mac1----", server), cookies: label(b"cookie--", server), own: label(b"mac1----", own), awg, last: [0; 16], cookie: None, window: WINDOW }
+    pub fn new(awg: Arc<Awg>, server: &[u8; 32], own: &[u8; 32], bare: bool) -> Session {
+        Session { bare, to: label(b"mac1----", server), cookies: label(b"cookie--", server), own: label(b"mac1----", own), awg, last: [0; 16], cookie: None, window: WINDOW }
     }
 
     /// What goes before a handshake.
     pub fn junk(&self) -> Vec<Vec<u8>> {
-        let special = self.awg.special.iter().filter_map(|t| expand(t).ok());
+        let special = self.awg.special.iter().filter(|_| !self.bare).filter_map(|t| expand(t).ok());
         special.chain((0..self.awg.junk).map(|_| random_bytes(self.awg.size.rand() as usize))).collect()
     }
 
@@ -242,7 +249,7 @@ mod tests {
         let keys = [[5u8; 32], [6u8; 32]];
         let public = keys.map(|k| PublicKey::from(&StaticSecret::from(k)).to_bytes());
         let mut tunns = [0, 1].map(|i| Tunn::new(StaticSecret::from(keys[i]), PublicKey::from(public[1 - i]), None, None, i as u32, None).unwrap());
-        let mut ends = [0, 1].map(|i| Session::new(awg.clone(), &public[1 - i], &public[i]));
+        let mut ends = [0, 1].map(|i| Session::new(awg.clone(), &public[1 - i], &public[i], false));
         let packet = crate::packet::udp("10.0.0.1".parse().unwrap(), 9, "10.0.0.2".parse().unwrap(), 9, &[7; 100]).unwrap();
         let (mut out, mut wire, mut got) = (vec![0; 2048], Vec::new(), 0);
         let mut padded = packet.clone();
@@ -292,7 +299,7 @@ mod tests {
         let rekey = |v: Value| Awg::parse(&v).unwrap().unwrap().rekey().unwrap().as_secs();
         assert_eq!(rekey(json!({"rekey_after_time": 60})), 60);
         assert_eq!(rekey(json!({"reject_after_time": "100-120"})), 85, "before the server drops the key");
-        let session = Session::new(Awg::parse(&json!({"jc": 3, "jmin": 10, "jmax": 20, "i1": "<b 0x0102><r 4>"})).unwrap().unwrap(), &[0; 32], &[0; 32]);
+        let session = Session::new(Awg::parse(&json!({"jc": 3, "jmin": 10, "jmax": 20, "i1": "<b 0x0102><r 4>"})).unwrap().unwrap(), &[0; 32], &[0; 32], false);
         let junk = session.junk();
         assert_eq!((junk.len(), &junk[0][..2], junk[0].len()), (4, &[1u8, 2][..], 6));
         assert!(junk[1..].iter().all(|p| (10..=20).contains(&p.len())));

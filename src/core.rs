@@ -18,7 +18,7 @@ use crate::store::Settings;
 use adminbgservice::AdminBgStartRequest;
 use adminbgservice::hiddify_admin_bg_client::HiddifyAdminBgClient;
 use hcore::core_client::CoreClient;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
 use tokio::process::Command;
@@ -64,11 +64,6 @@ async fn service() -> Result<(Channel, Secret), String> {
         .await
         .map_err(|e| format!("Could not reach the VPN service: {e}"))?;
     Ok((channel, Secret(secret.parse().map_err(|_| "bad VPN service secret".to_string())?)))
-}
-
-/// Psiphon's program, the one part in Go: the package's, or another build of it.
-pub fn psiphon_path() -> PathBuf {
-    std::env::var_os("JIYU_PSIPHON").map(PathBuf::from).unwrap_or_else(|| "/opt/jiyu/jiyu-psiphon".into())
 }
 
 /// The engine's own JSON: an object with its outbounds or endpoints.

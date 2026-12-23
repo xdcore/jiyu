@@ -129,6 +129,9 @@ pub(super) fn parse(text: &str) -> Result<Profile, String> {
         let decoded = (!line.contains("://")).then(|| unbase64(line)).flatten();
         for line in decoded.as_deref().unwrap_or(line).lines().map(str::trim) {
             if line.is_empty() || line.starts_with(['#', '/']) { continue; }
+            // Hiddify's older way to write a chain, the last through those before it
+            let turned = line.contains("detour=").then(|| line.replace("&amp;", "&").split("&&detour=").collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" -> "));
+            let line = turned.as_deref().unwrap_or(line);
             let mut chain = Vec::new();
             for part in line.rsplit(" -> ") {
                 match expand(part.trim()) {
@@ -258,8 +261,9 @@ fn standard(link: Link) -> Result<Value, String> {
             }
             if kind == "naive" && link.scheme == "naive+quic" { out["quic"] = json!(true); }
             if kind == "ssh" {
-                if !get(&["pk"]).is_empty() { out["private_key"] = json!(list(get(&["pk"]))); }
-                if !get(&["hk"]).is_empty() { out["host_key"] = json!(list(get(&["hk"]))); }
+                for (field, keys) in [("private_key", &["pk", "privatekey"]), ("host_key", &["hk", "hostkey"])] {
+                    if !get(keys).is_empty() { out[field] = json!(list(get(keys))); }
+                }
             }
         }
         "shadowsocks" => {

@@ -9,12 +9,24 @@ export struct ConfigItem {
     ping: string,
 }
 
-// A value of a config, on its page: where it is (keys with dots), its text, and string, number,
-// bool or list.
+// A field of a config, on its page: its number there, its text, and what it takes: text, number, long, list, bool, or
+// choice, which is one of its choices.
 export struct ConfigFieldItem {
-    path: string,
+    id: int,
+    label: string,
     text: string,
     kind: string,
+    choices: [string],
+    index: int,
+}
+
+export struct ConfigRow {
+    fields: [ConfigFieldItem],
+}
+
+export struct ConfigSection {
+    title: string,
+    rows: [ConfigRow],
 }
 
 // A routing rule as the rule list shows it.
@@ -67,12 +79,6 @@ export struct ProtonRow {
     picked: bool,
     expandable: bool,
     expanded: bool,
-}
-
-// A CDN Psiphon's domain fronting may go through, ticked when it does.
-export struct PsiphonCdn {
-    name: string,
-    on: bool,
 }
 
 // An Argo server of the Argo page: state is "", "testing", "ok" or "fail".
@@ -563,6 +569,46 @@ component SwitchRow inherits HorizontalLayout {
         enabled: root.enabled;
         checked <=> root.checked;
         toggled => { root.toggled(); }
+    }
+}
+
+// A field of a config's page, under its name.
+component ConfigFieldBox inherits VerticalLayout {
+    in property <ConfigFieldItem> item;
+    callback edited(string);
+    spacing: 6px;
+    alignment: start;
+    if root.item.kind == "bool": SwitchRow {
+        text: root.item.label;
+        checked: root.item.text == "true";
+        toggled => { root.edited(self.checked ? "true" : "false"); }
+    }
+    if root.item.kind != "bool": Text {
+        text: root.item.label + (root.item.kind == "list" ? "  (one a line)" : "");
+        color: Theme.muted;
+        font-size: 12px;
+        overflow: elide;
+    }
+    if root.item.kind == "choice": ComboBox {
+        model: root.item.choices;
+        current-index: root.item.index;
+        selected => { root.edited(self.current-index); }
+    }
+    // its own least width would push the row's others off a phone
+    if root.item.kind == "text" || root.item.kind == "number": Rectangle {
+        min-width: 0px;
+        height: 36px;
+        LineEdit {
+            width: root.width;
+            height: 36px;
+            input-type: root.item.kind == "number" ? InputType.number : InputType.text;
+            text: root.item.text;
+            edited(text) => { root.edited(text); }
+        }
+    }
+    if root.item.kind == "long" || root.item.kind == "list": ListEdit {
+        initial: root.item.text;
+        edited(text) => { root.edited(text); }
     }
 }
 
@@ -1230,8 +1276,6 @@ export component AppWindow inherits Window {
     in-out property <string> android-domestic-dns;
     in property <string> android-dns-error;
     callback save-android-dns();
-    in-out property <bool> android-vpn-notification;
-    callback android-vpn-notification-toggled(bool);
 
     callback navigate-back() -> bool;
     callback android-back-key();
@@ -1334,11 +1378,11 @@ export component AppWindow inherits Window {
     callback ping-all();
     callback ping-stop();
     // the config page
-    in property <string> config-title;
     in property <string> config-summary;
-    in property <[ConfigFieldItem]> config-fields;
+    in property <[ConfigSection]> config-sections;
     in property <string> config-error;
     callback config-field-edited(int, string);
+    callback config-save();
     // MHR
     in-out property <string> mhr-ids;
     in-out property <string> mhr-key;
@@ -1399,12 +1443,9 @@ export component AppWindow inherits Window {
     in-out property <int> psiphon-region;
     in property <[string]> psiphon-protocol-labels;
     in-out property <int> psiphon-protocol;
-    in-out property <string> psiphon-conduit;
     in-out property <int> psiphon-route;
-    in property <[PsiphonCdn]> psiphon-cdns;
     in-out property <string> psiphon-edges;
     in-out property <string> psiphon-names;
-    callback psiphon-cdn-toggled(int, bool);
     // its servers: the region's of the list the app got; auto while none is pinned
     in property <[PsiphonServerRow]> psiphon-servers;
     in property <bool> psiphon-auto: true;
@@ -1745,7 +1786,7 @@ export component AppWindow inherits Window {
                 }
             }
             Text {
-                text: root.page == 0 ? "JIYU" : root.page == 2 ? "CONFIG" : root.page == 3 ? "TRAFFIC" : root.page == 4 ? "LOGS" : root.in-section ? root.section-titles[root.section] : "SETTINGS";
+                text: root.page == 0 ? "JIYU" : root.page == 2 ? "EDIT CONFIG" : root.page == 3 ? "TRAFFIC" : root.page == 4 ? "LOGS" : root.in-section ? root.section-titles[root.section] : "SETTINGS";
                 color: Theme.text;
                 font-size: 18px;
                 font-weight: 700;
@@ -1874,18 +1915,25 @@ export component AppWindow inherits Window {
                                 drop-shadow-blur: 12px;
                                 VerticalLayout {
                                     padding: 6px;
-                                    if !root.android-ui || root.android-builtin: MenuRow {
+                                    if root.profile-builtin: MenuRow {
                                         text: "Edit";
                                         clicked => {
-                                            if root.profile-builtin {
-                                                // a built-in profile is locked: its settings are its page
-                                                root.page = 1;
-                                                root.section = root.profile-builtin-key == "warp" ? 10 : root.profile-builtin-key == "psiphon" ? 11 : root.profile-builtin-key == "proton" ? 12 : root.profile-builtin-key == "mhr" ? 5 : root.profile-builtin-key == "fragment" ? 7 : root.profile-builtin-key == "dnstt" ? 14 : 9;
-                                                root.argo-back-home = true;
-                                            } else {
-                                                root.edit-profile();
-                                                root.adding = true;
-                                            }
+                                            // a built-in profile is locked: its settings are its page
+                                            root.page = 1;
+                                            root.section = root.profile-builtin-key == "warp" ? 10 : root.profile-builtin-key == "psiphon" ? 11 : root.profile-builtin-key == "proton" ? 12 : root.profile-builtin-key == "mhr" ? 5 : root.profile-builtin-key == "fragment" ? 7 : root.profile-builtin-key == "dnstt" ? 14 : 9;
+                                            root.argo-back-home = true;
+                                        }
+                                    }
+                                    if !root.profile-builtin && root.configs.length > 0: MenuRow {
+                                        text: "Edit config";
+                                        clicked => { root.edit-config(root.picked); }
+                                    }
+                                    // on Android each config that is no subscription's is a profile of its own
+                                    if !root.profile-builtin && (root.profile-remote || !root.android-ui): MenuRow {
+                                        text: root.profile-remote ? "Edit subscription" : "Edit source";
+                                        clicked => {
+                                            root.edit-profile();
+                                            root.adding = true;
                                         }
                                     }
                                     if root.profile-remote && !root.profile-builtin: MenuRow {
@@ -2317,58 +2365,64 @@ export component AppWindow inherits Window {
             }
         }
 
-        // a config's page: every value of it, each editable
+        // a config's page: its fields, which Save puts in the profile together
         if root.page == 2: ScrollView {
             vertical-stretch: 1;
             VerticalLayout {
                 padding: 20px;
                 spacing: 16px;
                 alignment: start;
-                Card {
-                    Text {
-                        text: root.config-title;
-                        color: Theme.text;
-                        font-size: 17px;
-                        font-weight: 700;
-                        wrap: word-wrap;
-                    }
-                    Text {
-                        text: root.config-summary;
-                        color: Theme.muted;
-                        font-size: 12px;
-                        wrap: word-wrap;
-                    }
-                    if root.config-error != "": Text {
-                        text: root.config-error;
-                        color: Theme.danger;
-                        wrap: word-wrap;
-                    }
-                }
-                Card {
-                    for f[i] in root.config-fields: VerticalLayout {
-                        spacing: 6px;
-                        if f.kind == "bool": SwitchRow {
-                            text: f.path;
-                            checked: f.text == "true";
-                            toggled => { root.config-field-edited(i, self.checked ? "true" : "false"); }
-                        }
-                        if f.kind != "bool": Text {
-                            text: f.path + (f.kind == "list" ? "  (one per line)" : "");
-                            color: Theme.muted;
-                            font-size: 12px;
-                        }
-                        if f.kind != "bool": ListEdit {
-                            initial: f.text;
-                            edited(text) => { root.config-field-edited(i, text); }
-                        }
-                    }
-                }
                 Text {
-                    text: "Saved as you type; a profile's update downloads it again and replaces your changes.";
+                    text: root.config-summary;
+                    color: Theme.muted;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+                for s in root.config-sections: Card {
+                    title: s.title;
+                    for r in s.rows: HorizontalLayout {
+                        spacing: 10px;
+                        for f in r.fields: ConfigFieldBox {
+                            item: f;
+                            // an address is longer than its port
+                            horizontal-stretch: f.kind == "number" ? 1 : 2;
+                            preferred-width: 0px;
+                            edited(text) => { root.config-field-edited(f.id, text); }
+                        }
+                    }
+                }
+                if root.profile-remote: Text {
+                    text: "An update of the subscription brings its own values back.";
                     color: Theme.muted;
                     font-size: 12px;
                     wrap: word-wrap;
                     horizontal-alignment: center;
+                }
+            }
+        }
+        if root.page == 2: Rectangle {
+            height: 1px;
+            background: Theme.border;
+        }
+        if root.page == 2: VerticalLayout {
+            padding: 12px;
+            spacing: 8px;
+            if root.config-error != "": Text {
+                text: root.config-error;
+                color: Theme.danger;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+                Button {
+                    text: "Cancel";
+                    clicked => { root.navigate-back(); }
+                }
+                Button {
+                    text: "Save";
+                    primary: true;
+                    clicked => { root.config-save(); }
                 }
             }
         }
@@ -2484,11 +2538,6 @@ export component AppWindow inherits Window {
                         text: "Dark mode";
                         checked <=> root.dark;
                         toggled => { root.settings-changed(); }
-                    }
-                    if root.android-ui: SwitchRow {
-                        text: "VPN notification";
-                        checked <=> root.android-vpn-notification;
-                        toggled => { root.android-vpn-notification-toggled(root.android-vpn-notification); }
                     }
                     if !root.android-ui: SwitchRow {
                         text: "Start when I log in";
@@ -4268,41 +4317,37 @@ export component AppWindow inherits Window {
                             selected => { root.settings-changed(); }
                         }
                     }
-                    Field {
-                        label: "Conduit pairing ID";
-                        HintLineEdit {
-                            text <=> root.psiphon-conduit;
-                            hint-text: "Not set";
-                            edited => { root.settings-changed(); }
-                        }
-                    }
                     Note {
-                        text: "With a Conduit pairing ID, Psiphon connects through your own Conduit station only, over its in-proxy protocols.";
+                        text: "Auto tries them all at once and keeps the first that connects.";
                     }
                 }
                 if root.section == 11: Card {
                     title: "DOMAIN FRONTING";
                     Note {
-                        text: root.psiphon-edges != "" ? "Your own edges are tried in place of the CDNs'." : "The CDNs whose edges the scanner tries, keeping the ones that answer on this network. None ticked: all of them.";
-                    }
-                    for c[i] in root.psiphon-cdns: CheckBox {
-                        text: c.name;
-                        checked: c.on;
-                        enabled: root.psiphon-edges == "";
-                        toggled => { root.psiphon-cdn-toggled(i, self.checked); }
+                        text: "Where Psiphon's own servers are blocked, it reaches those behind Akamai through one of Akamai's many addresses, under the name of another site. A scanner finds both by itself; what you set here is used instead.";
                     }
                     Field {
-                        label: "Your own edges (IPs or ranges, comma-separated)";
-                        LineEdit {
-                            text <=> root.psiphon-edges;
+                        label: "SNI (the name the filter sees)";
+                        HintLineEdit {
+                            text <=> root.psiphon-names;
+                            hint-text: "Automatic, or such as www.speedtest.net";
                             edited => { root.settings-changed(); }
                         }
+                        Note {
+                            text: "For more than one, put commas between them. The Meek and TLS protocols that go straight to a server use it too.";
+                        }
                     }
-                    if root.psiphon-edges != "": Field {
-                        label: "Server names of your edges";
-                        LineEdit {
-                            text <=> root.psiphon-names;
+                    Field {
+                        label: "IPs to connect through";
+                        HintTextEdit {
+                            height: 110px;
+                            text <=> root.psiphon-edges;
+                            hint-text: "Automatic, or your list";
+                            wrap: word-wrap;
                             edited => { root.settings-changed(); }
+                        }
+                        Note {
+                            text: "Akamai's IPv4 addresses and ranges, such as 2.16.16.0/24 or 2.16.16.150-160, on lines or apart by commas. All of them are tried, 40 a second, until one connects.";
                         }
                     }
                 }
@@ -4422,7 +4467,7 @@ export component AppWindow inherits Window {
                         }
                     }
                     Note {
-                        text: root.android-ui ? "Each server gets a real Psiphon tunnel with these settings, one at a time. Test while disconnected." : "A quick TCP connection orders the servers, then each gets a real Psiphon tunnel with these settings (8 at a time, up to 30 s each). Test while disconnected for your own network's results.";
+                        text: root.android-ui ? "Each server gets a real Psiphon tunnel with these settings, eight at a time. Test while disconnected." : "A quick TCP connection orders the servers, then each gets a real Psiphon tunnel with these settings (8 at a time, up to 30 s each). Test while disconnected for your own network's results.";
                     }
                     if root.psiphon-count == "" && !root.psiphon-busy: Note {
                         text: "No list yet: get it above. Until then Psiphon uses the list built into Jiyu.";
@@ -4825,14 +4870,14 @@ export component AppWindow inherits Window {
                                     clicked => { root.ping-config(i); }
                                 }
                             }
-                            if !root.android-ui: VerticalLayout {
+                            VerticalLayout {
                                 alignment: center;
                                 Button {
                                     text: "Edit";
+                                    enabled: !root.android-ui || root.profiles-editable;
                                     clicked => {
-                                        root.edit-config(i);
                                         root.configs-open = false;
-                                        root.page = 2;
+                                        root.edit-config(i);
                                     }
                                 }
                             }
@@ -4847,12 +4892,12 @@ export component AppWindow inherits Window {
         background: #000000a0;
         TouchArea { }
         Card {
-            title: root.editing < 0 ? "ADD PROFILE" : "EDIT PROFILE";
+            title: root.editing < 0 ? "ADD PROFILE" : root.profile-remote ? "EDIT SUBSCRIPTION" : "EDIT PROFILE";
             x: 20px;
             width: parent.width - 40px;
             height: min(parent.height - (root.android-ui && parent.height < 330px ? 16px : 60px), 540px);
             y: (parent.height - self.height) / 2;
-            if !root.android-ui: HintLineEdit {
+            if !root.android-ui || root.editing >= 0: HintLineEdit {
                 text <=> root.dialog-name;
                 hint-text: "Name (optional)";
             }

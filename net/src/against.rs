@@ -38,7 +38,7 @@ async fn open(config: &Value, settings: &Value) -> Result<Arc<Chain>, String> {
     crate::chain::supported(&content, settings)?;
     let dir = std::env::temp_dir().join(format!("jiyu-against-{}", free()));
     std::fs::create_dir_all(&dir).unwrap();
-    tokio::time::timeout(TEN * 2, Chain::open(&Plan::single(settings, &content), crate::dns::Ways::plain(), Path::new(&dir), None)).await.map_err(|_| "it does not open".to_string())?
+    tokio::time::timeout(TEN * 2, Chain::open(&Plan::single(settings, &content), crate::dns::Ways::plain(), Path::new(&dir), crate::chain::quiet())).await.map_err(|_| "it does not open".to_string())?
 }
 
 /// 3 MB each way at once on two connections side by side.
@@ -593,5 +593,218 @@ async fn slipnet_links() {
         let link = link(kind, &set);
         let read = crate::import::parse(&link).unwrap_or_else(|e| panic!("{what}: {e}"));
         carries(read["outbounds"].clone(), LOCAL, at, &[], what).await;
+    }
+}
+
+/// A share link's form of a text.
+fn escaped(text: &str) -> String {
+    text.bytes().map(|b| if b.is_ascii_alphanumeric() { char::from(b).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+/// What a user pastes, read as an import reads it, connects: links as panels write them, Clash's YAML and configs' files, the
+/// V2Ray protocols against Xray, the others against sing-box, amneziawg-go and Go's SSH.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "target/servers"]
+async fn pasted() {
+    use base64::engine::{Engine, general_purpose::STANDARD};
+    let at = echo_on("0.0.0.0:0").await;
+    let id = "b831381d-6324-4d53-ad4f-8cda48b30811";
+    let made = std::process::Command::new(servers() + "/xray").arg("x25519").output().expect("target/servers/xray");
+    let made = String::from_utf8([made.stdout, made.stderr].concat()).unwrap();
+    let reality: Vec<&str> = made.lines().filter_map(|l| l.split_once(": ")).map(|(_, v)| v.trim()).filter(|v| v.len() > 20).collect();
+    let (cert, key) = identity();
+    let lines = |pem: &str| pem.lines().map(String::from).collect::<Vec<_>>();
+    let cert_of = json!({"certificates": [{"certificate": lines(&cert), "key": lines(&key)}]});
+    let ports: Vec<u16> = (0..24).map(|_| free()).collect();
+    let (short, long) = ("8JCsPssfgS8tiRwiMlhARg==", "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=");
+    let stream = |network: &str, tls: bool, more: Value| {
+        let mut s = json!({"network": network, "security": if tls { "tls" } else { "none" }});
+        if tls {
+            s["tlsSettings"] = cert_of.clone();
+            s["tlsSettings"]["alpn"] = if matches!(network, "ws" | "httpupgrade") { json!(["http/1.1"]) } else { json!(["h2", "http/1.1"]) };
+        }
+        s.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        s
+    };
+    let inbound = |i: usize, protocol: &str, settings: Value, stream: Value| json!({"listen": LOCAL, "port": ports[i], "protocol": protocol, "settings": settings, "streamSettings": stream});
+    let vless = || json!({"clients": [{"id": id}], "decryption": "none"});
+    let vmess = || json!({"clients": [{"id": id}]});
+    let trojan = || json!({"clients": [{"password": "pass w/rd"}]});
+    let http = json!({"rawSettings": {"header": {"type": "http", "request": {"path": ["/h"]}}}});
+    let mask = |header: &str, value: &str| json!({"type": "mkcp-legacy", "settings": {"header": header, "value": value}});
+    let config = json!({"log": {"loglevel": "warning"}, "outbounds": [{"protocol": "freedom", "settings": {"finalRules": [{"action": "allow"}]}}], "inbounds": [
+        inbound(0, "vless", vless(), stream("raw", false, json!({}))),
+        inbound(1, "vless", vless(), stream("ws", false, json!({"wsSettings": {"path": "/w"}}))),
+        inbound(2, "vless", vless(), stream("ws", true, json!({"wsSettings": {"path": "/w"}}))),
+        inbound(3, "vless", vless(), stream("grpc", true, json!({"grpcSettings": {"serviceName": "svc"}}))),
+        inbound(4, "vless", vless(), stream("httpupgrade", true, json!({"httpupgradeSettings": {"path": "/u"}}))),
+        inbound(5, "vless", vless(), stream("xhttp", true, json!({"xhttpSettings": {"path": "/x", "mode": "auto"}}))),
+        inbound(6, "vless", json!({"clients": [{"id": id, "flow": "xtls-rprx-vision"}], "decryption": "none"}), json!({"network": "raw", "security": "reality",
+            "realitySettings": {"target": format!("{LOCAL}:{}", ports[12]), "serverNames": ["front.test"], "privateKey": reality[0], "shortIds": ["0123ab"]}})),
+        inbound(7, "vless", vless(), stream("raw", false, http.clone())),
+        inbound(8, "vless", vless(), json!({"network": "mkcp", "finalmask": {"udp": [mask("", "seed"), mask("wechat", "")]}})),
+        inbound(9, "vmess", vmess(), stream("raw", false, json!({}))),
+        inbound(10, "vmess", vmess(), stream("ws", true, json!({"wsSettings": {"path": "/w"}}))),
+        inbound(11, "vmess", vmess(), stream("raw", false, http)),
+        inbound(12, "trojan", trojan(), stream("raw", true, json!({}))),
+        inbound(13, "trojan", trojan(), stream("ws", true, json!({"wsSettings": {"path": "/w"}}))),
+        inbound(14, "shadowsocks", json!({"method": "aes-256-gcm", "password": "p:w", "network": "tcp,udp"}), json!({})),
+        inbound(15, "shadowsocks", json!({"method": "2022-blake3-aes-256-gcm", "password": long, "network": "tcp,udp"}), json!({})),
+        inbound(16, "socks", json!({"auth": "password", "accounts": [{"user": "me", "pass": "a pass"}], "udp": true, "ip": LOCAL}), json!({})),
+        inbound(17, "http", json!({"accounts": [{"user": "me", "pass": "a pass"}]}), json!({})),
+        inbound(18, "vmess", vmess(), stream("grpc", true, json!({"grpcSettings": {"serviceName": "svc"}}))),
+        inbound(19, "vmess", vmess(), stream("xhttp", true, json!({"xhttpSettings": {"path": "/x", "mode": "auto"}}))),
+    ]});
+    let _xray = Server::start(&(servers() + "/xray"), &["run", "-c"], config, ports[0]).await;
+    let (h3, _) = tls("h3");
+    let (hysteria, _) = tls("hysteria");
+    let (h2, _) = tls("h2");
+    let more: Vec<u16> = (0..8).map(|_| free()).collect();
+    let on = |i: usize, kind: &str, rest: Value| {
+        let mut inbound = json!({"type": kind, "listen": LOCAL, "listen_port": more[i]});
+        inbound.as_object_mut().unwrap().extend(rest.as_object().unwrap().clone());
+        inbound
+    };
+    let _box = sing_box(vec![
+        on(0, "hysteria2", json!({"users": [{"password": "pass"}], "obfs": {"type": "salamander", "password": "ob"}, "tls": h3})),
+        on(1, "hysteria", json!({"up_mbps": 500, "down_mbps": 500, "obfs": "ob", "users": [{"auth_str": "secret"}], "tls": hysteria})),
+        on(2, "tuic", json!({"users": [{"uuid": id, "password": "pass"}], "tls": h3})),
+        on(3, "anytls", json!({"users": [{"password": "pass"}], "tls": h2})),
+        on(4, "naive", json!({"users": [{"username": "u", "password": "p"}], "tls": h2})),
+        on(5, "shadowsocks", json!({"method": "2022-blake3-aes-128-gcm", "password": short, "users": [{"name": "a", "password": "AAECAwQFBgcICQoLDA0ODw=="}]})),
+    ], vec![]).await;
+    let vmess_json = |i: usize, more: Value| {
+        let mut v = json!({"v": "2", "ps": "a", "add": LOCAL, "port": ports[i].to_string(), "id": id, "aid": "0", "scy": "auto", "net": "tcp", "type": "none", "host": "", "path": "", "tls": "", "sni": "", "alpn": ""});
+        v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        format!("vmess://{}", STANDARD.encode(v.to_string()))
+    };
+    let link = |i: usize, rest: &str| format!("vless://{id}@{LOCAL}:{}?encryption=none&{rest}#a%20name", ports[i]);
+    let secure = "security=tls&sni=front.test&fp=chrome&allowInsecure=1";
+    let (all, tcp) = (&[4usize, 1200][..], &[][..]);
+    // one of them, many times
+    let only = std::env::var("ONLY").unwrap_or_default();
+    for (what, text, sizes) in [
+        ("VLESS", link(0, "type=tcp&security=none&headerType=none"), all),
+        ("VLESS, WebSocket", link(1, "type=ws&security=none&host=front.test&path=%2Fw"), all),
+        ("VLESS, WebSocket, TLS, early data", link(2, &format!("type=ws&{secure}&host=front.test&path=%2Fw%3Fed%3D2560&alpn=http%2F1.1")), all),
+        ("VLESS, gRPC", link(3, &format!("type=grpc&{secure}&serviceName=svc&mode=gun")), all),
+        ("VLESS, HTTPUpgrade", link(4, &format!("type=httpupgrade&{secure}&host=front.test&path=%2Fu")), all),
+        ("VLESS, XHTTP", link(5, &format!("type=xhttp&{secure}&host=front.test&path=%2Fx&mode=auto&alpn=h2")), all),
+        ("VLESS, splithttp's name", link(5, &format!("type=splithttp&{secure}&host=front.test&path=%2Fx&mode=packet-up&extra=%7B%22xPaddingBytes%22%3A%22100-1000%22%7D")), all),
+        ("VLESS, REALITY, Vision", link(6, &format!("type=tcp&security=reality&flow=xtls-rprx-vision&sni=front.test&fp=chrome&pbk={}&sid=0123ab&spx=%2F", reality[1])), all),
+        ("VLESS, an HTTP header", link(7, "type=tcp&security=none&headerType=http&host=a.test%2Cb.test&path=%2Fh"), all),
+        ("VLESS, mKCP", link(8, "type=kcp&security=none&headerType=wechat-video&seed=seed"), all),
+        ("VMess", vmess_json(9, json!({})), all),
+        ("VMess, WebSocket, TLS", vmess_json(10, json!({"net": "ws", "tls": "tls", "host": "front.test", "path": "/w", "sni": "front.test", "allowInsecure": "1"})), all),
+        ("VMess, an HTTP header", vmess_json(11, json!({"type": "http", "host": "a.test", "path": "/h"})), all),
+        ("VMess, gRPC", vmess_json(18, json!({"net": "grpc", "type": "gun", "path": "svc", "tls": "tls", "sni": "front.test", "allowInsecure": 1, "port": ports[18]})), all),
+        ("VMess, XHTTP", vmess_json(19, json!({"net": "xhttp", "type": "stream-up", "path": "/x", "tls": "tls", "sni": "front.test", "alpn": "h2", "allowInsecure": "1"})), all),
+        ("VMess, the standard's link", format!("vmess://{id}@{LOCAL}:{}?encryption=auto&type=ws&{secure}&host=front.test&path=%2Fw#v", ports[10]), all),
+        ("Trojan", format!("trojan://{}@{LOCAL}:{}?{secure}&type=tcp#t", escaped("pass w/rd"), ports[12]), all),
+        ("Trojan, WebSocket", format!("trojan://{}@{LOCAL}:{}?sni=front.test&allowInsecure=1&type=ws&host=front.test&path=%2Fw#t", escaped("pass w/rd"), ports[13]), all),
+        ("Shadowsocks", format!("ss://{}@{LOCAL}:{}#s", STANDARD.encode("aes-256-gcm:p:w").trim_end_matches('='), ports[14]), all),
+        ("Shadowsocks, all in base64", format!("ss://{}#s", STANDARD.encode(format!("aes-256-gcm:p:w@{LOCAL}:{}", ports[14]))), all),
+        ("Shadowsocks 2022", format!("ss://2022-blake3-aes-256-gcm:{}@{LOCAL}:{}#s", escaped(long), ports[15]), all),
+        ("Shadowsocks 2022, a user's key", format!("ss://{}@{LOCAL}:{}#s", STANDARD.encode(format!("2022-blake3-aes-128-gcm:{short}:AAECAwQFBgcICQoLDA0ODw==")), more[5]), all),
+        ("SOCKS", format!("socks://{}@{LOCAL}:{}#s", STANDARD.encode("me:a pass"), ports[16]), all),
+        ("SOCKS5", format!("socks5://me:a%20pass@{LOCAL}:{}", ports[16]), all),
+        ("HTTP", format!("http://me:a%20pass@{LOCAL}:{}#h", ports[17]), tcp),
+        ("Hysteria 2", format!("hy2://pass@{LOCAL}:{}/?sni=front.test&insecure=1&obfs=salamander&obfs-password=ob#h", more[0]), all),
+        ("Hysteria", format!("hysteria://{LOCAL}:{}?protocol=udp&auth=secret&peer=front.test&insecure=1&upmbps=300&downmbps=300&alpn=hysteria&obfs=xplus&obfsParam=ob#h", more[1]), all),
+        ("TUIC", format!("tuic://{id}:pass@{LOCAL}:{}?congestion_control=bbr&udp_relay_mode=native&alpn=h3&sni=front.test&allow_insecure=1#t", more[2]), all),
+        ("AnyTLS", format!("anytls://pass@{LOCAL}:{}/?sni=front.test&insecure=1#a", more[3]), all),
+        ("Naive", format!("naive+https://u:p@{LOCAL}:{}?sni=front.test&insecure=1#n", more[4]), tcp),
+        ("Clash's VLESS", format!("proxies:\n  - {{name: a, type: vless, server: {LOCAL}, port: {}, uuid: {id}, network: ws, tls: true, servername: front.test, skip-cert-verify: true, ws-opts: {{path: /w, headers: {{Host: front.test}}}}}}\n", ports[2]), all),
+        ("Clash's Hysteria 2", format!("proxies:\n  - {{name: a, type: hysteria2, server: {LOCAL}, port: {}, password: pass, obfs: salamander, obfs-password: ob, sni: front.test, skip-cert-verify: true}}\n", more[0]), all),
+        ("Xray's JSON", json!({"outbounds": [{"protocol": "trojan", "tag": "x", "settings": {"servers": [{"address": LOCAL, "port": ports[12], "password": "pass w/rd"}]}, "streamSettings": {"network": "raw", "security": "tls", "tlsSettings": {"serverName": "front.test", "allowInsecure": true}}}]}).to_string(), all),
+    ].into_iter().filter(|(what, ..)| only.is_empty() || *what == only) {
+        for _ in 0..if only.is_empty() { 1 } else { 60 } {
+            carries(read(&text, what), LOCAL, at, sizes, what).await;
+        }
+    }
+    let port = free();
+    let _ssh = Kill(std::process::Command::new(servers() + "/ssh").args([format!("{LOCAL}:{port}"), "1000000000".into()]).spawn().expect("target/servers/ssh"));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    carries(read(&format!("ssh://u:p@{LOCAL}:{port}#s"), "SSH"), LOCAL, at, tcp, "SSH").await;
+    // the files of WireGuard, and of AmneziaWG with all that its versions 1.5 and 2 hide it by
+    for (what, server, client) in [
+        ("WireGuard's file", "", ""),
+        ("AmneziaWG's file", "jc=4\njmin=40\njmax=70\ns1=15\ns2=20\ns3=9\ns4=7\nh1=100-200\nh2=300-400\nh3=500-600\nh4=700-4294967295\n",
+            "Jc = 4\nJmin = 40\nJmax = 70\nS1 = 15\nS2 = 20\nS3 = 9\nS4 = 7\nH1 = 100-200\nH2 = 300-400\nH3 = 500-600\nH4 = 700-4294967295\nI1 = <b 0xc901><r 1200>\nI2 = <rc 7><t>\n"),
+    ] {
+        let port = free();
+        let config = format!("private_key={}\nlisten_port={port}\n{server}public_key={}\nallowed_ip=10.0.0.2/32\n", hex(A.0), hex(B.1));
+        let mut server = std::process::Command::new(servers() + "/awg").args(["awg0", "10.0.0.1/24"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().expect("target/servers/awg");
+        std::io::Write::write_all(&mut server.stdin.take().unwrap(), config.as_bytes()).unwrap();
+        let _server = Kill(server);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let file = format!("[Interface]\nPrivateKey = {}\nAddress = 10.0.0.2/32\nDNS = 1.1.1.1\n{client}\n[Peer]\nPublicKey = {}\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = {LOCAL}:{port}\nPersistentKeepalive = 25\n", B.0, A.1);
+        carries(read(&file, what), "10.0.0.1", at, &[4, 1200], what).await;
+    }
+}
+
+/// The one entry of what was pasted.
+fn read(text: &str, what: &str) -> Value {
+    let read = crate::import::parse(text).unwrap_or_else(|e| panic!("{what}: {e}"));
+    let mut all: Vec<Value> = ["outbounds", "endpoints"].iter().flat_map(|l| read[l].as_array().cloned().unwrap_or_default()).collect();
+    assert_eq!(all.len(), 1, "{what}: {read}");
+    all.remove(0)
+}
+
+/// Psiphon's own server at `ip` with these protocols, each with its port, and the entry a client knows it by.
+async fn psiphond(ip: &str, protocols: &[&str]) -> (Kill, String) {
+    let (dir, program) = (std::env::temp_dir().join(format!("jiyu-psiphond-{}", free())), servers() + "/psiphond");
+    std::fs::create_dir_all(&dir).unwrap();
+    // with the ticket it knows its clients by a passthrough, as the real ones do
+    let ticket = protocols[0].contains("TICKET").then_some(("PASSTHROUGH", "1"));
+    let made = std::process::Command::new(&program).arg("generate").arg(&dir).arg(ip).args(protocols).env("LOG_LEVEL", "error").envs(ticket).status();
+    assert!(made.expect("target/servers/psiphond").success());
+    let file = dir.join("psiphond.config");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    (config["AllowBogons"], config["RunPacketTunnel"]) = (true.into(), false.into());
+    std::fs::write(&file, config.to_string()).unwrap();
+    let null = std::process::Stdio::null;
+    let server = Kill(std::process::Command::new(&program).arg("run").arg(&dir).stdout(null()).stderr(null()).spawn().unwrap());
+    (server, std::fs::read_to_string(dir.join("entry")).unwrap().trim().into())
+}
+
+/// Every protocol of Psiphon's against its own server: straight to it, and through a CDN before which a filter lets few names
+/// pass, whose edges close a connection after some requests, as real ones do.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "target/servers"]
+async fn psiphon() {
+    let at = echo_on("0.0.0.0:0").await.0;
+    let direct = ["SSH:2001", "OSSH:2002", "TLS-OSSH:2003", "SHADOWSOCKS-OSSH:2004", "UNFRONTED-MEEK-OSSH:2005", "QUIC-OSSH:2006"];
+    let (_direct, known) = psiphond("10.99.0.11", &direct).await;
+    let (_https, https) = psiphond("10.99.0.13", &["UNFRONTED-MEEK-HTTPS-OSSH:443"]).await;
+    let (_ticket, ticket) = psiphond("10.99.0.14", &["UNFRONTED-MEEK-SESSION-TICKET-OSSH:443"]).await;
+    let (_fronted, fronted) = psiphond("10.99.0.15", &["FRONTED-MEEK-OSSH:443", "FRONTED-MEEK-HTTP-OSSH:80", "FRONTED-MEEK-QUIC-OSSH:8443"]).await;
+    let text = |entry: &str| String::from_utf8((0..entry.len()).step_by(2).map(|i| u8::from_str_radix(&entry[i..i + 2], 16).unwrap()).collect()).unwrap();
+    // the server is behind any edge, for QUIC too
+    let mut entry = text(&fronted);
+    let json = entry.split_off(entry.find('{').unwrap());
+    let mut json: Value = serde_json::from_str(&json).unwrap();
+    json["capabilities"].as_array_mut().unwrap().push("FRONTED-MEEK-QUIC".into());
+    let front = json["meekFrontingHost"].as_str().or(json["meekFrontingHosts"][0].as_str()).unwrap().to_string();
+    let fronted: String = (entry + &json.to_string()).bytes().map(|b| format!("{b:02x}")).collect();
+    let cdn = std::process::Command::new(servers() + "/cdn").args(["https://10.99.0.15:443", &front, "store.steampowered.com,!www.speedtest.net", "10.99.0.20", "10.99.0.25"]).env("LAST", "40").spawn();
+    let _cdn = Kill(cdn.expect("target/servers/cdn"));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let straight = direct.map(|p| (p.split(':').next().unwrap(), &known));
+    let others = [("UNFRONTED-MEEK-HTTPS-OSSH", &https), ("UNFRONTED-MEEK-SESSION-TICKET-OSSH", &ticket), ("FRONTED-MEEK-CDN-OSSH", &fronted), ("FRONTED-MEEK-CDN-HTTP-OSSH", &fronted), ("FRONTED-MEEK-CDN-QUIC-OSSH", &fronted)];
+    for (protocol, entry) in straight.into_iter().chain(others) {
+        let dir = std::env::temp_dir().join(format!("jiyu-psiphon-{}", free()));
+        std::fs::create_dir_all(dir.join("psiphon")).unwrap();
+        std::fs::write(dir.join("psiphon/servers"), entry).unwrap();
+        let ip = crate::psiphon::server_entries(entry)[0].ip.clone();
+        // most of the range's addresses are no edge
+        let settings = json!({"builtin-profile": "psiphon", "unblocker": {"psiphon": {"protocol": protocol, "server": ip, "edges": "10.99.0.16/28"}}});
+        let chain = Chain::open(&Plan::single(&settings, ""), crate::dns::Ways::plain(), &dir, crate::chain::quiet()).await.unwrap_or_else(|e| panic!("{protocol}: {e}"));
+        let on: std::net::IpAddr = "10.99.0.1".parse().unwrap();
+        greeting(&chain.exit, on, protocol).await;
+        streams(&chain.exit, SocketAddr::new(on, at.port()), protocol).await;
+        // a name goes to the server as it is
+        assert!(chain.exit.parts().is_some() && chain.exit.tcp_only());
+        println!("{protocol}: fine");
     }
 }

@@ -5,7 +5,7 @@
 //! KILL_SWITCH=1 to ask for the kill switch.
 //! Or one step at a time, for the engine tests (service/tests/wg.sh): `probe start` (SETTINGS and
 //! CONFIG as JSON, OWNER_PID), `probe streams` (the API's numbers, connections and log), `probe stop`;
-//! `probe delay` is the app's URL test of SETTINGS and CONFIG, with no service (JIYU_PSIPHON: Psiphon's program).
+//! `probe delay` is the app's URL test of SETTINGS and CONFIG, with no service.
 
 use std::time::{Duration, Instant};
 use tonic::metadata::{Ascii, MetadataValue};
@@ -106,8 +106,7 @@ async fn main() {
         let env = |name: &str| std::env::var(name).unwrap_or_default();
         let settings = serde_json::from_str(&env("SETTINGS")).expect("SETTINGS");
         let data = std::path::PathBuf::from(env("DATA"));
-        let module = jiyu_net::go::Module { program: env("JIYU_PSIPHON").into(), data: data.clone(), past: None };
-        return match jiyu_net::url_test::delay(&settings, &env("CONFIG"), &data, Some(module.psiphon(&settings))).await {
+        return match jiyu_net::url_test::delay(&settings, &env("CONFIG"), &data).await {
             Ok(delay) => println!("delay ms: {}", delay.as_millis()),
             Err(e) => {
                 println!("no delay: {e}");
