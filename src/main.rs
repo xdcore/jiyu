@@ -1139,6 +1139,7 @@ fn show_settings(ui: &AppWindow, s: &store::Settings) {
     ui.set_proton_protocol_labels(ModelRc::new(VecModel::from(proton::PROTOCOLS.iter().map(|p| SharedString::from(p.1)).collect::<Vec<_>>())));
     ui.set_proton_protocol(proton::PROTOCOLS.iter().position(|p| p.0 == proton::shown_protocol(&s.proton.protocol)).unwrap_or(0) as i32);
     ui.set_proton_server_name(s.proton.server_name.as_str().into());
+    ui.set_proton_fewer_acks(s.proton.fewer_acks);
     ui.set_proton_route(profile::ROUTES.iter().position(|r| r.0 == s.proton.fetch_route).unwrap_or(0) as i32);
     ui.set_argo_network(ARGO_NETWORKS.iter().position(|&n| n == s.argo.network).unwrap_or(0) as i32);
     ui.set_argo_protocol(if s.argo.protocol == "B" { 1 } else { 0 });
@@ -2105,16 +2106,17 @@ fn read_proton(ui: &AppWindow, s: &mut store::Settings) {
     }
     s.proton.protocol = protocol.into();
     s.proton.server_name = ui.get_proton_server_name().trim().to_lowercase();
+    s.proton.fewer_acks = ui.get_proton_fewer_acks();
     s.proton.fetch_route = profile::ROUTES.get(ui.get_proton_route() as usize).map_or("", |r| r.0).into();
 }
 
 fn proton_callbacks(ui: &AppWindow, settings: &Arc<Mutex<store::Settings>>, state: &ProtonState) {
     let all = || (ui.as_weak(), settings.clone(), state.clone());
-    // a signed-in account with no list yet: fetched once when the page opens
+    // a signed-in account with no list yet, or one without the servers' loads: fetched when the page opens
     ui.on_proton_open({
         let (weak, settings, state) = all();
         move || {
-            let want = { let st = state.lock().unwrap(); st.account.signed_in() && st.servers.is_empty() && !st.busy };
+            let want = { let st = state.lock().unwrap(); st.account.signed_in() && (st.servers.is_empty() || !st.loads_known) && !st.busy };
             if want {
                 proton_spawn(&weak, &state, &settings, |st, s| Box::pin(proton::load_servers(st, s)));
             }
@@ -2304,6 +2306,7 @@ fn refresh_proton(ui: &AppWindow, state: &ProtonState, settings: &Arc<Mutex<stor
             server: r.server.into(),
             title: r.title.into(),
             detail: r.detail.into(),
+            load: r.load,
             state: r.state.into(),
             result: r.result.into(),
             picked: r.picked,

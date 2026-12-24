@@ -87,6 +87,8 @@ DATA = b"\x04\x00\x00\x00"
 
 def tunsafe(conn, wg_port):
     udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    # room for 1024 packets, as Proton's server (QueueOutboundSize), which the kernel doubles
+    udp.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1152)
     udp.connect(("127.0.0.1", wg_port))
 
     def down():

@@ -42,16 +42,12 @@ async fn select_addresses(link: &mut Packets, mtu: u16, allow_v6: bool, budget: 
 
 impl Warp {
     pub(crate) async fn open(settings: Value, data: &Path, masque: bool, network_v6: bool) -> Result<Self, String> {
-        let mtu = if settings["builtin-profile"] == "proton" {
-            warp_link::mtu(&settings, &Value::Null, 1280)?
-        } else {
-            warp_link::warp_mtu(&settings)?
-        };
         let mut store = Store::open(data.join("warp.json"));
         let mut link = open(&settings, masque, &mut store).await?;
         if !link.addresses.iter().any(|(addr, _)| addr.is_ipv4()) {
             return Err("The VPN provider did not assign an IPv4 address.".into());
         }
+        let mtu = mtu(&settings, &link, warp_link::LEAST)?;
         select_addresses(&mut link, mtu, network_v6, Duration::from_millis(2500)).await;
         Ok(Self { settings, store, masque, link, mtu })
     }
@@ -219,7 +215,7 @@ impl Warp {
         }
     }
 
-    // True only when Android must replace a dual-stack TUN with an IPv4-only TUN.
+    // True only when Android must replace the TUN: a dual-stack one with an IPv4-only one, or one of another MTU.
     async fn reconnect(&mut self) -> Result<bool, String> {
         let fixed = self.masque.then(|| self.settings["unblocker"]["warp"]["masque"]["reconnect-delay"].as_u64())
             .flatten().filter(|&s| s > 0).map(Duration::from_secs);
@@ -228,13 +224,14 @@ impl Warp {
             warp_link::rest(wait).await;
             if let Ok(mut link) = open(&self.settings, self.masque, &mut self.store).await {
                 let dual = self.addresses().iter().any(|(ip, _)| ip.is_ipv6());
-                select_addresses(&mut link, self.mtu, dual, Duration::from_millis(2500)).await;
+                let mtu = mtu(&self.settings, &link, self.mtu)?;
+                select_addresses(&mut link, mtu, dual, Duration::from_millis(2500)).await;
                 let lost_v6 = dual && !link.addresses.iter().any(|(ip, _)| ip.is_ipv6());
                 if !link.addresses.iter().eq(self.link.addresses.iter().filter(|(ip, _)| !lost_v6 || ip.is_ipv4())) {
                     return Err("WARP: tunnel addresses changed. Reconnect to use the new addresses.".into());
                 }
                 self.link = link;
-                return Ok(lost_v6);
+                return Ok(std::mem::replace(&mut self.mtu, mtu) != mtu || lost_v6);
             }
             wait = fixed.unwrap_or((wait * 2).min(Duration::from_secs(30)));
         }
@@ -243,6 +240,12 @@ impl Warp {
 
 fn next_dns_port(port: u16) -> u16 {
     if port == 49151 { 32768 } else { port + 1 }
+}
+
+/// The user's MTU, else what was measured for `link`, else `or`.
+fn mtu(settings: &Value, link: &Packets, or: u16) -> Result<u16, String> {
+    let own = if settings["builtin-profile"] == "proton" { &Value::Null } else { &settings["unblocker"]["warp"] };
+    warp_link::mtu(settings, own, link.mtu.unwrap_or(or))
 }
 
 async fn open(settings: &Value, masque: bool, store: &mut Store) -> Result<Packets, String> {
@@ -266,7 +269,7 @@ mod tests {
             let (send, mut sent) = mpsc::channel(8);
             let (_down, receive) = mpsc::channel(8);
             let v4 = ("10.2.0.2".parse().unwrap(), 32);
-            let mut link = Packets { addresses: vec![v4, ("2001:db8::2".parse().unwrap(), 128)], send, receive };
+            let mut link = Packets { addresses: vec![v4, ("2001:db8::2".parse().unwrap(), 128)], send, receive, mtu: None };
             select_addresses(&mut link, mtu, network_v6, Duration::from_secs(1)).await;
             assert_eq!(link.addresses, [v4]);
             assert!(sent.try_recv().is_err());
@@ -278,7 +281,7 @@ mod tests {
         let (send, mut sent) = mpsc::channel(8);
         let (_down, receive) = mpsc::channel(8);
         let v4 = ("10.2.0.2".parse().unwrap(), 32);
-        let mut link = Packets { addresses: vec![v4, ("2001:db8::2".parse().unwrap(), 128)], send, receive };
+        let mut link = Packets { addresses: vec![v4, ("2001:db8::2".parse().unwrap(), 128)], send, receive, mtu: None };
         select_addresses(&mut link, 1420, true, Duration::from_millis(100)).await;
         assert_eq!(link.addresses, [v4]);
         let mut targets = std::collections::HashSet::new();
@@ -301,7 +304,7 @@ mod tests {
         let _listener = far.listen(443).unwrap();
         let mut link = Packets {
             addresses: vec![("10.2.0.2".parse().unwrap(), 32), ("2001:db8::2".parse().unwrap(), 128)],
-            send, receive,
+            send, receive, mtu: None,
         };
         select_addresses(&mut link, 1280, true, Duration::from_secs(1)).await;
         assert_eq!(link.addresses.len(), 2);
@@ -315,7 +318,7 @@ mod tests {
         let (downlink, receive) = mpsc::channel(jiyu_net::stack::PACKET_QUEUE);
         let mut warp = Warp {
             settings: Value::Null, store: Store::open("unused-warp-test.json".into()), masque: false, mtu: 1280,
-            link: Packets { addresses: vec![("172.16.0.2".parse().unwrap(), 32)], send, receive },
+            link: Packets { addresses: vec![("172.16.0.2".parse().unwrap(), 32)], send, receive, mtu: None },
         };
         let client = warp.addresses()[0].0;
         let dns = "1.1.1.1".parse().unwrap();
@@ -348,7 +351,7 @@ mod tests {
         let remote = routing.remote_dns.at().await.unwrap();
         let mut warp = Warp {
             settings: Value::Null, store: Store::open("unused-warp-test.json".into()), masque: false, mtu: 1280,
-            link: Packets { addresses: vec![(client, 32)], send, receive },
+            link: Packets { addresses: vec![(client, 32)], send, receive, mtu: None },
         };
         let tun = OwnedFd::from(tun.into_std().unwrap());
         let task = tokio::spawn(async move {

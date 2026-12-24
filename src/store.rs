@@ -102,13 +102,15 @@ pub struct Proton {
     pub tls_port: u16,
     /// Stealth's SNI; "" Proton's name for each server
     pub server_name: String,
+    /// TCP and Stealth: a download's acknowledgements leave a slow line's upload free
+    pub fewer_acks: bool,
     /// how Proton's API is reached, a profile::ROUTES key
     pub fetch_route: String,
 }
 
 impl Default for Proton {
     fn default() -> Self {
-        Proton { protocol: "auto".into(), udp_port: 0, tcp_port: 0, tls_port: 0, server_name: String::new(), fetch_route: String::new() }
+        Proton { protocol: "auto".into(), udp_port: 0, tcp_port: 0, tls_port: 0, server_name: String::new(), fewer_acks: true, fetch_route: String::new() }
     }
 }
 

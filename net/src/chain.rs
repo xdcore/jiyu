@@ -188,13 +188,16 @@ struct IpLink {
     queries: mpsc::Sender<(SocketAddr, Vec<u8>, mpsc::Sender<Vec<u8>>)>,
 }
 impl IpLink {
-    /// The leg of the link `open` makes over `hop`, and makes again whenever it is over.
-    async fn kept<F>(mtu: u16, hop: &Hop, s: &Value, open: impl Fn(Hop, Arc<Value>) -> F + Send + 'static) -> Result<Leg, String>
+    /// The leg of the link `open` makes over `hop`, and makes again whenever it is over; `own`: what may have an MTU of its own.
+    /// shortcut: the MTU measured for the first link stays; one for each when chains are kept from one network to another
+    async fn kept<F>(own: &Value, hop: &Hop, s: &Value, open: impl Fn(Hop, Arc<Value>) -> F + Send + 'static) -> Result<Leg, String>
     where
         F: Future<Output = Result<warp_link::Link, String>> + Send + 'static,
     {
-        let (hop, s) = (hop.clone(), Arc::new(s.clone()));
-        Ok(Leg::Ip(Self::new(warp_link::kept(move || open(hop.clone(), s.clone())).await?, mtu)))
+        let (hop, settings) = (hop.clone(), Arc::new(s.clone()));
+        let link = warp_link::kept(move || open(hop.clone(), settings.clone())).await?;
+        let mtu = warp_link::mtu(s, own, link.mtu.unwrap_or(warp_link::LEAST))?;
+        Ok(Leg::Ip(Self::new(link, mtu)))
     }
 
     fn new(mut link: Packets, mtu: u16) -> Self {
@@ -649,13 +652,17 @@ impl Chain {
                             Kind::OpenVpn => {
                                 let noise = if inner { None } else { crate::noise::from_settings(&s)? };
                                 let (link, mtu) = openvpn::open(entry, first.clone(), servers.clone(), noise).await?;
+                                // the user's, but never more than the server takes
+                                let mtu = mtu.min(warp_link::mtu(&s, &Value::Null, mtu)?);
                                 Leg::Ip(IpLink::new(link, mtu))
                             }
                             Kind::Ip => {
                                 let store = data.join(if warps { "warp-inner.json" } else { "warp.json" });
                                 warps |= entry["type"] != "wireguard";
                                 let place = warp_link::Place { hop: first.clone(), settings: Arc::new(s.clone()), servers: servers.clone(), store, nested: inner, log: log.clone() };
-                                Leg::Ip(IpLink::new(warp_link::endpoint(entry, place).await?, warp_link::endpoint_mtu(entry, &s)?))
+                                let link = warp_link::endpoint(entry, place).await?;
+                                let mtu = warp_link::mtu(&s, entry, link.mtu.unwrap_or(warp_link::LEAST))?;
+                                Leg::Ip(IpLink::new(link, mtu))
                             }
                             Kind::Psiphon => {
                                 let place = psiphon::Place { hop: first.clone(), servers: servers.clone(), data: folder.clone(), nested: inner, log: log.clone() };
@@ -719,13 +726,13 @@ impl Chain {
                     };
                     let (path, masque) = (data.join(file), key == "warp_masque");
                     let inner = nested && plan.first != "fragment";
-                    IpLink::kept(warp_link::warp_mtu(&s)?, &first, &s, move |hop, s| {
+                    IpLink::kept(&s["unblocker"]["warp"], &first, &s, move |hop, s| {
                         let mut store = warp_link::Store::open(path.clone());
                         async move { warp_link::via(&s, masque, &mut store, &hop, inner).await }
                     }).await?
                 }
                 "proton" => {
-                    IpLink::kept(warp_link::mtu(&s, &Value::Null, 1280)?, &first, &s, |hop, s| async move {
+                    IpLink::kept(&Value::Null, &first, &s, |hop, s| async move {
                         warp_link::proton_via(&s, &hop).await
                     }).await?
                 }

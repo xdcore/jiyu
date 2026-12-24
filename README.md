@@ -18,7 +18,9 @@ goes by the settings of its page, DNSTT's by the tunnel picked on its own.
 
 In `service/src/wg/` and the crate `net/`, which Android shares:
 
-- WireGuard, WARP (WireGuard, or MASQUE over HTTP/2 and HTTP/3), Proton (UDP, TCP, Stealth)
+- WireGuard, WARP (WireGuard, or MASQUE over HTTP/2 and HTTP/3), Proton (UDP, TCP, Stealth). Fewer ACKs, on in Settings > Proton,
+  makes downloads by TCP and Stealth faster on a line with little upload. With Global MTU on Auto each connect finds the longest packet
+  the network carries, from 1420 down
 - VLESS after Xray: the Vision flow, REALITY (with ML-DSA-65), its own encryption (ML-KEM-768), XHTTP in every
   mode over HTTP/1.1, 2 and 3
 - VMess, Trojan and VLESS over TCP, WebSocket (early data as Xray's or sing-box's), HTTPUpgrade, gRPC and XHTTP, in

@@ -186,9 +186,17 @@ pub fn mtu(settings: &Value, profile: &Value, default: u16) -> Result<u16, Strin
     })
 }
 
-pub fn warp_mtu(settings: &Value) -> Result<u16, String> {
-    mtu(settings, &settings["unblocker"]["warp"], 1280)
+/// Whether nobody chose one: it is measured (crate::packet::echoes).
+pub fn auto_mtu(settings: &Value, profile: &Value) -> bool {
+    mtu(settings, profile, 0) == Ok(0)
 }
+
+pub fn warp_mtu(settings: &Value) -> Result<u16, String> {
+    mtu(settings, &settings["unblocker"]["warp"], LEAST)
+}
+
+/// An MTU every way takes, till a longer one is measured, and the least IPv6 works with.
+pub const LEAST: u16 = 1280;
 
 const DNS: IpAddr = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
 
@@ -197,6 +205,8 @@ pub struct Packets {
     pub addresses: Vec<(IpAddr, u8)>,
     pub send: Sender<Vec<u8>>,
     pub receive: Receiver<Vec<u8>>,
+    /// the longest packet found to get through; none where it was not looked for or no site answered
+    pub mtu: Option<u16>,
 }
 
 /// The ends of a tunnel's packets that stay while one link takes over from another: what is to go, and what came.
@@ -205,13 +215,14 @@ type Ends = (Receiver<Vec<u8>>, Sender<Vec<u8>>);
 /// A link that is up. `carry` takes the packets until it is over, and gives their ends back.
 pub(crate) struct Link {
     addresses: Vec<(IpAddr, u8)>,
+    mtu: Option<u16>,
     carry: Box<dyn FnOnce(Ends) -> Pin<Box<dyn Future<Output = Ends> + Send>> + Send>,
 }
 
 impl Link {
     /// Its packets, which end with it.
     fn packets(self) -> Packets {
-        let (packets, ends) = Packets::new(self.addresses);
+        let (packets, ends) = Packets::new(self.addresses, self.mtu);
         tokio::spawn(async move { drop((self.carry)(ends).await) });
         packets
     }
@@ -224,7 +235,7 @@ where
     F: Future<Output = Result<Link, String>> + Send + 'static,
 {
     let link = open().await?;
-    let (packets, ends) = Packets::new(link.addresses.clone());
+    let (packets, ends) = Packets::new(link.addresses.clone(), link.mtu);
     let addresses = link.addresses.clone();
     tokio::spawn(keep(open, Some(link), addresses, ends, None));
     Ok(packets)
@@ -283,10 +294,10 @@ pub async fn rest(time: Duration) {
 }
 
 impl Packets {
-    fn new(addresses: Vec<(IpAddr, u8)>) -> (Self, Ends) {
+    fn new(addresses: Vec<(IpAddr, u8)>, mtu: Option<u16>) -> (Self, Ends) {
         let (send, up) = tokio::sync::mpsc::channel(crate::stack::PACKET_QUEUE);
         let (down, receive) = tokio::sync::mpsc::channel(crate::stack::PACKET_QUEUE);
-        (Packets { addresses, send, receive }, (up, down))
+        (Packets { addresses, send, receive, mtu }, (up, down))
     }
 
     fn stack(self, mtu: u16) -> Stack {
@@ -297,8 +308,9 @@ impl Packets {
 /// A tunnel to WARP with a stack on it, for the settings `s` (the core's: its unblocker hop's "warp",
 /// its noise, fingerprint and TLS tricks): over MASQUE or WireGuard. Its device is `store`'s.
 pub async fn open(s: &Value, masque: bool, store: &mut Store) -> Result<Stack, String> {
-    let mtu = warp_mtu(s)?;
-    Ok(open_packets(s, masque, store).await?.stack(mtu))
+    let link = open_packets(s, masque, store).await?;
+    let mtu = mtu(s, &s["unblocker"]["warp"], link.mtu.unwrap_or(LEAST))?;
+    Ok(link.stack(mtu))
 }
 
 /// Opens the same link for a caller that already has an IP interface.
@@ -315,16 +327,18 @@ pub(crate) async fn via(s: &Value, masque: bool, store: &mut Store, hop: &Hop, n
         return open_masque(s, &w, &keys, &tricks, noise.as_ref(), hop, nested).await;
     }
     let device = store.device(&license, &tricks).await?;
-    warp_wireguard(w, &device, None, noise.as_ref(), store, hop, nested).await
+    let measure = !nested && auto_mtu(s, &w);
+    warp_wireguard(w, &device, None, measure, noise.as_ref(), store, hop, nested).await
 }
 
-async fn warp_wireguard(mut w: Value, device: &Device, awg: Option<Arc<Awg>>, noise: Option<&Noise>, store: &mut Store, hop: &Hop, nested: bool) -> Result<Link, String> {
+#[allow(clippy::too_many_arguments)]
+async fn warp_wireguard(mut w: Value, device: &Device, awg: Option<Arc<Awg>>, measure: bool, noise: Option<&Noise>, store: &mut Store, hop: &Hop, nested: bool) -> Result<Link, String> {
     if nested && source(&w) == "scan" {
         w["endpoint"] = "profile".into();
     }
     // shortcut: the scan is plain WireGuard's, which WARP's servers answer; AmneziaWG's junk could go before each probe
     let to = peer(&w, device, noise, store, &plain_udp).await?;
-    let keys = Keypair { private: device.private_key, public: device.peer_key, awg, ..Default::default() };
+    let keys = Keypair { private: device.private_key, public: device.peer_key, awg, measure, ..Default::default() };
     shaken(hop, to, &keys, device.addresses(), noise).await
 }
 
@@ -413,7 +427,7 @@ async fn link(e: &Value, s: &Value, store: &mut Store, hop: &Hop, nested: bool) 
     if mode != Some(true) {
         let opened = async {
             let device = store.linked(&e["profile"], &tricks).await?;
-            warp_wireguard(w.clone(), &device, awg, noise.as_ref(), store, hop, nested).await
+            warp_wireguard(w.clone(), &device, awg, !nested && auto_mtu(s, e), noise.as_ref(), store, hop, nested).await
         };
         match opened.await {
             Err(e) if mode.is_none() => why = format!("{e}; "),
@@ -483,7 +497,7 @@ pub(crate) async fn proton_via(settings:&Value,hop:&Hop)->Result<Link,String>{
             } else {
                 let tcp = (hop.dial())(address).await.map_err(|e| e.to_string())?;
                 let tls = peer.hello.map(|hello| (peer.server_name.as_str(), hello));
-                let (mut read, write) = crate::tunsafe::open(tcp, tls, &peer.tricks).await.map_err(|e| e.to_string())?;
+                let (mut read, write) = crate::tunsafe::open(tcp, tls, &peer.tricks, peer.fewer_acks).await.map_err(|e| e.to_string())?;
                 let (send, receive) = tokio::sync::mpsc::channel(32);
                 let task = tokio::spawn(async move {
                     let mut framer = crate::tunsafe::Receive::default();
@@ -491,11 +505,13 @@ pub(crate) async fn proton_via(settings:&Value,hop:&Hop)->Result<Link,String>{
                         if send.send(frame).await.is_err() { break }
                     }
                 });
-                Wire::Stream(StreamWire { receive, write, frame: Default::default(), task })
+                Wire::Stream(StreamWire { receive, write, frame: Default::default(), task, fewer_acks: peer.fewer_acks })
             };
             let addresses = vec![("10.2.0.2".parse().unwrap(), 32), ("2a07:b944::2:2".parse().unwrap(), 128)];
             let noise = if peer.transport == Transport::Udp { noise.as_ref() } else { None };
-            let keys = Keypair { private, public: peer.public_key, ..Default::default() };
+            // a stream takes any length: what goes in one packet is the server's side to say, whatever hop is before
+            let measure = (hop.here().is_some() || peer.transport != Transport::Udp) && auto_mtu(settings, &Value::Null);
+            let keys = Keypair { private, public: peer.public_key, measure, ..Default::default() };
             wireguard(link, &keys, addresses, noise, SHAKE).await
         };
         match tokio::time::timeout(Duration::from_secs(7), attempt).await {
@@ -648,10 +664,6 @@ pub(crate) fn check(e: &Value) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn endpoint_mtu(e: &Value, s: &Value) -> Result<u16, String> {
-    mtu(s, e, 1280)
-}
-
 /// The packets of a profile's WireGuard, AmneziaWG, WARP or MASQUE endpoint, its links made again whenever they are over.
 pub(crate) async fn endpoint(e: &Value, place: Place) -> Result<Packets, String> {
     if e["type"] != "wireguard" {
@@ -661,7 +673,11 @@ pub(crate) async fn endpoint(e: &Value, place: Place) -> Result<Packets, String>
             async move { link(&e, &place.settings, &mut Store::open(place.store.clone()), &place.hop, place.nested).await }
         }).await;
     }
-    let config = Arc::new(WireGuard::read(e)?);
+    let mut config = WireGuard::read(e)?;
+    if let [one] = &mut config.peers[..] {
+        one.keys.measure = !place.nested && auto_mtu(&place.settings, e);
+    }
+    let config = Arc::new(config);
     let open = |peer: usize| {
         let (config, place) = (config.clone(), place.clone());
         move || {
@@ -672,11 +688,11 @@ pub(crate) async fn endpoint(e: &Value, place: Place) -> Result<Packets, String>
     if let [Peer { allowed, .. }] = &config.peers[..] && allowed.iter().any(|a| a.1 == 0 && a.0.is_ipv4()) {
         return kept(open(0)).await;
     }
-    let (packets, (mut up, down)) = Packets::new(config.addresses.clone());
+    let (packets, (mut up, down)) = Packets::new(config.addresses.clone(), None);
     let (tell, mut told) = tokio::sync::mpsc::channel(config.peers.len());
     let mut ways = vec![];
     for i in 0..config.peers.len() {
-        let (mut link, ends) = Packets::new(vec![]);
+        let (mut link, ends) = Packets::new(vec![], None);
         tokio::spawn(keep(open(i), None, config.addresses.clone(), ends, Some(tell.clone())));
         ways.push(link.send);
         let (config, down) = (config.clone(), down.clone());
@@ -719,6 +735,7 @@ struct StreamWire {
     write: crate::tunsafe::Writer,
     frame: crate::tunsafe::Send,
     task: tokio::task::JoinHandle<()>,
+    fewer_acks: bool,
 }
 
 impl Drop for StreamWire {
@@ -761,6 +778,8 @@ struct Keypair {
     awg: Option<Arc<Awg>>,
     /// AmneziaWG's special packets are left out, as they were when the server answered last
     bare: AtomicBool,
+    /// the longest packet is looked for
+    measure: bool,
 }
 
 /// WireGuard's messages on a wire, or AmneziaWG's.
@@ -913,18 +932,124 @@ async fn wireguard(wire: Wire, keys: &Keypair, addresses: Vec<(IpAddr, u8)>, noi
     };
     tokio::time::timeout(within, shake).await.map_err(|_| "No answer to WireGuard's handshake.")??;
     messages.unanswered = 0;
+    let src = addresses.iter().find_map(|a| match a.0 { IpAddr::V4(v4) if keys.measure => Some(v4), _ => None });
+    let mtu = match src { Some(src) => measured(&mut tunn, &mut messages, src).await, None => None };
     let carry = move |(mut up, down): Ends| -> Pin<Box<dyn Future<Output = Ends> + Send>> {
         Box::pin(async move {
             carry(tunn, messages, rekey, &mut up, &down).await;
             (up, down)
         })
     };
-    Ok(Link { addresses, carry: Box::new(carry) })
+    Ok(Link { addresses, mtu, carry: Box::new(carry) })
+}
+
+/// The longest packet that goes through the new tunnel and comes back.
+async fn measured(tunn: &mut Tunn, messages: &mut Messages, src: Ipv4Addr) -> Option<u16> {
+    let (mut out, mut buf) = (vec![0u8; 65536 + 64], vec![0u8; 65536]);
+    for echo in crate::packet::echoes(src) {
+        // each time, as a router's word on the last one would be this one's error
+        if let Wire::Udp(socket) = &messages.wire { crate::packet::in_one_piece(socket, true) }
+        if let TunnResult::WriteToNetwork(b) = tunn.encapsulate(&echo, &mut out) {
+            // one longer than this device's own network takes is one lost
+            let _ = messages.send(b).await;
+        }
+    }
+    let mut found = crate::packet::Longest::new();
+    while let Ok(n) = tokio::time::timeout_at(found.until, messages.recv(&mut buf)).await {
+        let n = match n {
+            Ok(n) => n,
+            // a router's word on a long one
+            Err(e) if e.raw_os_error() == Some(libc::EMSGSIZE) => continue,
+            Err(_) => break,
+        };
+        if let TunnResult::WriteToTunnelV4(p, _) = tunn.decapsulate(None, &buf[..n], &mut out)
+            && let Some(size) = crate::packet::echoed(p) && !found.came(size) { break }
+    }
+    if let Wire::Udp(socket) = &messages.wire { crate::packet::in_one_piece(socket, false) }
+    found.most
+}
+
+/// `carry` on a stream (Proton's TCP and Stealth): it reads on while a write waits for the line.
+async fn carry_stream(mut tunn: Tunn, mut unanswered: u32, link: &mut StreamWire, up: &mut Receiver<Vec<u8>>, down: &Sender<Vec<u8>>) {
+    use crate::tunsafe::{SOME, Waiting};
+    use tokio::io::AsyncWriteExt;
+    let mut out = vec![0u8; 65536 + 64];
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    let (mut plain, mut waiting) = (Vec::with_capacity(64), Waiting::default());
+    // encrypted, in the stream's order, and how much of it is written
+    let (mut frames, mut written) = (Vec::<u8>::with_capacity(2 * SOME), 0);
+    let mut shaken = boottime();
+    loop {
+        if written == frames.len() {
+            frames.clear();
+            written = 0;
+            while frames.len() < SOME && let Some(packet) = waiting.next() {
+                if let TunnResult::WriteToNetwork(b) = tunn.encapsulate(&packet, &mut out) {
+                    // with no session it is an initiation
+                    unanswered += u32::from(b.first() == Some(&1));
+                    link.frame.frame_into(b, &mut frames);
+                }
+            }
+        }
+        let held = waiting.held;
+        tokio::select! {
+            count = up.recv_many(&mut plain, 64) => {
+                if count == 0 { return }
+                for packet in plain.drain(..) {
+                    waiting.put(packet, 0, link.fewer_acks);
+                }
+            }
+            n = link.write.write(&frames[written..]), if written < frames.len() => match n {
+                Ok(n) if n > 0 => written += n,
+                _ => return,
+            },
+            () = async { tokio::time::sleep_until(held.unwrap()).await }, if held.is_some() && frames.is_empty() => {}
+            packet = link.receive.recv() => {
+                let Some(packet) = packet else { return };
+                let mut r = tunn.decapsulate(None, &packet, &mut out);
+                if matches!(packet.first(), Some(1 | 2)) && matches!(r, TunnResult::WriteToNetwork(_)) {
+                    unanswered = 0;
+                    shaken = boottime();
+                }
+                loop {
+                    match r {
+                        TunnResult::WriteToNetwork(b) => {
+                            link.frame.frame_into(b, &mut frames);
+                            r = tunn.decapsulate(None, &[], &mut out);
+                        }
+                        TunnResult::WriteToTunnelV4(p, _) | TunnResult::WriteToTunnelV6(p, _) => {
+                            let _ = down.try_send(p.to_vec());
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+            }
+            _ = tick.tick() => {
+                if slept(&tunn, shaken) { return }
+                if let TunnResult::WriteToNetwork(b) = tunn.update_timers(&mut out) {
+                    if b.first() == Some(&1) {
+                        if unanswered >= TRIES { return }
+                        unanswered += 1;
+                    }
+                    link.frame.frame_into(b, &mut frames);
+                }
+            }
+        }
+    }
+}
+
+/// Whether the session's life passed in a sleep, which its own timers did not see: the server has dropped it.
+fn slept(tunn: &Tunn, shaken: Duration) -> bool {
+    boottime().saturating_sub(shaken) >= SESSION && tunn.stats().0.is_some_and(|age| age < SESSION)
 }
 
 /// The packets both ways, until the link is over: its socket failed, the server no longer answers, or the device slept
 /// through the session's life.
 async fn carry(mut tunn: Tunn, mut messages: Messages, rekey: Option<Duration>, up: &mut Receiver<Vec<u8>>, down: &Sender<Vec<u8>>) {
+    if let Wire::Stream(link) = &mut messages.wire {
+        return carry_stream(tunn, messages.unanswered, link, up, down).await;
+    }
     let (mut out, mut buf) = (vec![0u8; 65536 + 64], vec![0u8; 65536]);
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     let mut plain = Vec::with_capacity(BATCH);
@@ -972,8 +1097,7 @@ async fn carry(mut tunn: Tunn, mut messages: Messages, rekey: Option<Duration>, 
                 }
             }
             _ = tick.tick() => {
-                // the session's life passed in a sleep, which its own timers did not see: the server has dropped it
-                if boottime().saturating_sub(shaken) >= SESSION && tunn.stats().0.is_some_and(|age| age < SESSION) { return }
+                if slept(&tunn, shaken) { return }
                 let due = rekey.is_some_and(|after| tunn.stats().0.is_some_and(|age| age >= after));
                 if due && let TunnResult::WriteToNetwork(b) = tunn.format_handshake_initiation(&mut out, false)
                     && messages.send(b).await.is_err() { return }
@@ -1038,7 +1162,8 @@ async fn open_masque(s: &Value, w: &Value, keys: &Keys, tricks: &Tricks, noise: 
             (up, down)
         })
     };
-    Ok(Link { addresses: v4.into_iter().chain(v6).collect(), carry: Box::new(carry) })
+    // not measured: Cloudflare's edge takes WARP's own 1280 by MASQUE and no more
+    Ok(Link { addresses: v4.into_iter().chain(v6).collect(), mtu: None, carry: Box::new(carry) })
 }
 
 #[cfg(test)]

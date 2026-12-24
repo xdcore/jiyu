@@ -176,6 +176,8 @@ pub struct Row {
     pub server: String,
     pub title: String,
     pub detail: String,
+    /// how busy a server is, 0 to 100; -1 not known, or not a server's row
+    pub load: i32,
     /// the last test's: "" none, "testing", "ok" or "failed"
     pub state: &'static str,
     /// the protocols that answered
@@ -298,6 +300,7 @@ impl State {
             "tcp-port": p.tcp_port,
             "tls-port": p.tls_port,
             "server-name": p.server_name,
+            "fewer-acks": p.fewer_acks,
             "private-key": a.wireguard_key,
         })
     }
@@ -343,6 +346,7 @@ impl State {
                 server: String::new(),
                 title: format!("{country}  ({})", servers.len()),
                 detail: String::new(),
+                load: -1,
                 state: "",
                 result: String::new(),
                 picked: false,
@@ -368,9 +372,6 @@ impl State {
         if !server.city.is_empty() {
             detail.push(server.city.clone());
         }
-        if self.loads_known {
-            detail.push(format!("Load {}%", server.load));
-        }
         detail.push(format!("{} servers", all.len()));
         if !tags.is_empty() {
             detail.push(tags.join(" · "));
@@ -390,6 +391,7 @@ impl State {
             server: server.id.clone(),
             title: server.name.clone(),
             detail: detail.join(" · "),
+            load: if self.loads_known && server.status != 0 { server.load } else { -1 },
             state,
             result: if state == "ok" { result.unwrap().protocols.join(" ") } else { String::new() },
             picked,
@@ -404,6 +406,7 @@ impl State {
                 server: server.id.clone(),
                 title: if p.domain.is_empty() { p.entry_ip.clone() } else { p.domain.clone() },
                 detail: if p.label.is_empty() { address(p, protocol).into() } else { format!("{} · {}", address(p, protocol), p.label) },
+                load: -1,
                 state: "",
                 result: String::new(),
                 picked: connected == Some(p.id.as_str()),
@@ -789,6 +792,9 @@ mod tests {
         assert_eq!(kinds, [("country", "DE"), ("server", "1"), ("country", "NL")]);
         assert_eq!(rows[1].detail, "2 servers · P2P");
         assert!(rows[1].picked && rows[1].expandable && !rows[1].expanded);
+        assert!(rows.iter().all(|r| r.load == -1), "not known yet");
+        (st.loads_known, st.servers[0].status, st.servers[0].load) = (true, 1, 46);
+        assert_eq!(st.rows("auto", "", false).iter().map(|r| r.load).collect::<Vec<_>>(), [-1, 46, -1]);
         st.toggled.insert("server:1".into());
         st.toggled.insert("country:NL".into());
         let rows = st.rows("auto", "", false);

@@ -153,6 +153,7 @@ pub(crate) fn show(ui: &AppWindow, value: &Value) {
     ui.set_proton_protocol(value["proton-ui"]["protocol"].as_i64().unwrap_or_default().clamp(0, 3) as i32);
     ui.set_proton_port(value["proton-ui"]["port-index"].as_i64().unwrap_or_default().clamp(0, 64) as i32);
     ui.set_proton_server_name(text(&value["proton-ui"]["sni"]));
+    ui.set_proton_fewer_acks(value["proton-ui"]["fewer-acks"] != false);
     ui.set_proton_route(position(PROTON_FETCH, &value["proton-fetch"]["mode"], 0));
     ui.set_android_argo_route_labels(labels(ROUTES.map(|r| r.1)));
     ui.set_route_labels(labels(ROUTES.map(|r| r.1)));
@@ -322,6 +323,7 @@ pub(crate) fn snapshot(ui: &AppWindow) -> Value {
             "protocol": ui.get_proton_protocol(),
             "port-index": ui.get_proton_port(),
             "sni": ui.get_proton_server_name().trim(),
+            "fewer-acks": ui.get_proton_fewer_acks(),
         },
         "proton-fetch": { "mode": selected(PROTON_FETCH, ui.get_proton_route()) },
         "warp-mode": warp_mode,

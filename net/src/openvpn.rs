@@ -531,7 +531,7 @@ pub(crate) async fn open(vpn: &Value, hop: Hop, dns: [Arc<dns::Client>; 2], nois
             }
         }
     });
-    Ok((Packets { addresses, send, receive }, mtu))
+    Ok((Packets { addresses, send, receive, mtu: None }, mtu))
 }
 
 #[cfg(test)]

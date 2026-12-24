@@ -2,6 +2,7 @@
 //! connection) and the UDP replies it writes itself (its DNS answers).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::time::Duration;
 
 pub const TCP: u8 = 6;
 pub const UDP: u8 = 17;
@@ -185,6 +186,75 @@ pub fn forged(sample: &[u8], change: Change, data: &[u8]) -> Option<Vec<u8>> {
     Some(packet)
 }
 
+/// The longest packet a tunnel is tried with: 1500 without WireGuard's 80 over IPv6.
+pub const LONGEST: u16 = 1420;
+/// Marks our echoes among the user's own pings
+const ECHO: [u8; 2] = *b"Jy";
+
+/// Pings from `src` through a tunnel to find the longest packet it carries here, the longest first: each length to two sites,
+/// as one may be lost or not answer. Down to what every tunnel is given anyway, 1280.
+pub fn echoes(src: Ipv4Addr) -> impl Iterator<Item = Vec<u8>> {
+    (1281..=LONGEST).rev().step_by(20).flat_map(move |size| {
+        [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)].map(|to| {
+            let mut ip = vec![0x45, 0, 0, 0, 0, 0, 0x40, 0, 64, 1, 0, 0]; // not to be fragmented
+            ip[2..4].copy_from_slice(&size.to_be_bytes());
+            ip.extend(src.octets());
+            ip.extend(to.octets());
+            let sum = fold(checksum(0, &ip));
+            ip[10..12].copy_from_slice(&sum.to_be_bytes());
+            ip.extend([8, 0, 0, 0, ECHO[0], ECHO[1], 0, 0]);
+            ip.resize(usize::from(size), 0);
+            let sum = fold(checksum(0, &ip[20..]));
+            ip[22..24].copy_from_slice(&sum.to_be_bytes());
+            ip
+        })
+    })
+}
+
+/// The length of one of `echoes` that came back.
+pub fn echoed(packet: &[u8]) -> Option<u16> {
+    (packet.len() >= 28 && packet[0] == 0x45 && packet[9] == 1 && packet[20] == 0 && packet[24..26] == ECHO).then_some(packet.len() as u16)
+}
+
+/// The longest of the `echoes` sent just now, whose lengths come till then; none where no site answers.
+pub struct Longest {
+    pub most: Option<u16>,
+    pub until: tokio::time::Instant,
+}
+
+impl Longest {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        Longest { most: None, until: tokio::time::Instant::now() + Duration::from_secs(1) }
+    }
+
+    /// One came back; whether it is worth to wait for another.
+    pub fn came(&mut self, size: u16) -> bool {
+        if self.most.is_none() {
+            // they left together: the others are here soon or were lost
+            self.until = self.until.min(tokio::time::Instant::now() + Duration::from_millis(300));
+        }
+        self.most = self.most.max(Some(size));
+        size < LONGEST
+    }
+}
+
+/// While `on`, datagrams too long for the way are lost, not sent in pieces: so `echoes` tell what goes in one.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn in_one_piece(socket: &tokio::net::UdpSocket, on: bool) {
+    use std::os::fd::AsRawFd;
+    let v4 = socket.local_addr().is_ok_and(|a| a.is_ipv4());
+    let (level, name) = if v4 { (libc::IPPROTO_IP, libc::IP_MTU_DISCOVER) } else { (libc::IPPROTO_IPV6, libc::IPV6_MTU_DISCOVER) };
+    // the same two numbers for IPv6
+    let value = if on { libc::IP_PMTUDISC_PROBE } else { libc::IP_PMTUDISC_WANT };
+    // SAFETY: setsockopt with an int
+    unsafe { libc::setsockopt(socket.as_raw_fd(), level, name, (&raw const value).cast(), 4) };
+    // "too long", said by a router of an echo, is no error of the tunnel's
+    let _ = socket.take_error();
+}
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub fn in_one_piece(_: &tokio::net::UdpSocket, _: bool) {}
+
 /// A UDP packet from src to dst with data, both of one family.
 pub fn udp(src: IpAddr, src_port: u16, dst: IpAddr, dst_port: u16, data: &[u8]) -> Option<Vec<u8>> {
     let udp_len = 8 + data.len();
@@ -234,6 +304,24 @@ pub fn udp(src: IpAddr, src_port: u16, dst: IpAddr, dst_port: u16, data: &[u8]) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn echoes_tell_the_longest_packet() {
+        let src = "10.2.0.2".parse().unwrap();
+        let sizes: Vec<_> = echoes(src).map(|p| p.len()).collect();
+        assert_eq!((sizes.len(), sizes[0], sizes[13]), (14, 1420, 1300));
+        for mut p in echoes(src) {
+            assert_eq!((fold(checksum(0, &p[..20])), fold(checksum(0, &p[20..]))), (0, 0));
+            assert_eq!(echoed(&p), None, "a question");
+            p[20] = 0;
+            assert_eq!(echoed(&p), Some(p.len() as u16));
+        }
+        let mut found = Longest::new();
+        assert!(found.came(1360) && found.came(1380) && found.came(1300));
+        assert_eq!(found.most, Some(1380));
+        assert!(found.until <= tokio::time::Instant::now() + Duration::from_millis(300));
+        assert!(!found.came(LONGEST), "nothing longer to wait for");
+    }
 
     #[test]
     fn a_forged_packet_is_the_kernels_but_for_the_change() {

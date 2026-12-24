@@ -74,6 +74,8 @@ export struct ProtonRow {
     server: string,
     title: string,
     detail: string,
+    // how busy a server is, 0 to 100; -1 not known
+    load: int,
     state: string,
     result: string,
     picked: bool,
@@ -167,6 +169,7 @@ export global Theme {
     out property <color> accent2: #1e90e8;
     out property <color> danger: #ff5c7a;
     out property <color> ok: #34d399;
+    out property <color> warn: #fbbf24;
 }
 
 // Hiddify's own icons, as its menu and settings list show them: Material Icons (rounded) on a 24 grid,
@@ -1165,6 +1168,61 @@ component PsiphonRow inherits Rectangle {
 }
 
 // A line of Settings > Proton's server list: a country's header, a server, or one of its physical servers.
+// How busy a server is: a ring that fills from the top as the load nears 100, and its colour; the number while the pointer is on it,
+// or from a tap to the next.
+component LoadRing inherits HorizontalLayout {
+    in property <int> load;
+    property <bool> told;
+    property <color> hue: root.load < 70 ? Theme.ok : root.load < 90 ? Theme.warn : Theme.danger;
+    // an arc of the whole circle would end where it begins, and be none
+    property <angle> turn: min(root.load, 99.9) * 3.6deg;
+    accessible-role: text;
+    accessible-label: "Load " + root.load + "%";
+    if ta.has-hover || root.told: Text {
+        text: root.load + "%";
+        color: root.hue;
+        // beside the ring, however wide the row
+        horizontal-stretch: 0;
+        horizontal-alignment: right;
+        font-size: 13px;
+        font-weight: 700;
+        vertical-alignment: center;
+    }
+    Rectangle {
+        // the size of a finger's reach, not of the ring
+        width: 30px;
+        height: 30px;
+        Rectangle {
+            width: 18px;
+            height: 18px;
+            border-radius: 9px;
+            border-width: 3px;
+            border-color: Theme.muted.with-alpha(0.35);
+        }
+        if root.load > 0: Path {
+            width: 18px;
+            height: 18px;
+            viewbox-width: 18;
+            viewbox-height: 18;
+            stroke: root.hue;
+            stroke-width: 3px;
+            fill: transparent;
+            MoveTo { x: 9; y: 1.5; }
+            ArcTo {
+                x: 9 + 7.5 * sin(root.turn);
+                y: 9 - 7.5 * cos(root.turn);
+                radius-x: 7.5;
+                radius-y: 7.5;
+                sweep: true;
+                large-arc: root.load > 50;
+            }
+        }
+        ta := TouchArea {
+            clicked => { root.told = !root.told; }
+        }
+    }
+}
+
 component ProtonListRow inherits Rectangle {
     in property <ProtonRow> item;
     in property <bool> testing;
@@ -1211,6 +1269,10 @@ component ProtonListRow inherits Rectangle {
                 font-size: 13px;
                 font-weight: 700;
             }
+        }
+        if root.item.load >= 0: VerticalLayout {
+            alignment: center;
+            LoadRing { load: root.item.load; }
         }
         if root.item.kind != "physical": VerticalLayout {
             alignment: center;
@@ -1521,6 +1583,7 @@ export component AppWindow inherits Window {
     in property <string> proton-port-note;
     // Stealth's SNI, shown with protocol Auto or Stealth; "" is Proton's name for each server
     in-out property <string> proton-server-name;
+    in-out property <bool> proton-fewer-acks;
     // index of the platform's fetch route labels
     in-out property <int> proton-route;
     in property <string> proton-route-note;
@@ -3027,6 +3090,9 @@ export component AppWindow inherits Window {
                             danger: true;
                             text: "1000 to 1500, or empty for automatic";
                         }
+                        if root.inbound-mtu == "": Note {
+                            text: "At each connect, WireGuard, WARP (but by MASQUE, always 1280) and Proton are tested from 1420 down for the longest packet this network carries";
+                        }
                     }
                 }
                 if root.section == 6: Card {
@@ -3738,6 +3804,17 @@ export component AppWindow inherits Window {
                             text <=> root.proton-server-name;
                             hint-text: "Auto: Proton's name for each server";
                             edited => { root.settings-changed(); }
+                        }
+                    }
+                    if root.proton-protocol != 1: VerticalLayout {
+                        spacing: 6px;
+                        SwitchRow {
+                            text: "Fewer ACKs";
+                            checked <=> root.proton-fewer-acks;
+                            toggled => { root.settings-changed(); }
+                        }
+                        Note {
+                            text: "For TCP and Stealth: a download's acknowledgements go together, so on a line with little upload, such as ADSL, it is much faster";
                         }
                     }
                     if !root.android-ui: Field {

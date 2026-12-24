@@ -52,6 +52,7 @@ $S ip addr add 10.99.0.1/24 dev v1
 $S ip link set v1 up
 $S ip addr add 203.0.113.80/32 dev lo
 $S ip addr add 203.0.113.53/32 dev lo
+$S ip addr add 1.1.1.1/32 dev lo # answers the MTU's test
 $S ip link add wg0 type wireguard
 $S $WG set wg0 private-key "$work/server.key" listen-port 51820 peer "$($WG pubkey <"$work/client.key")" allowed-ips 10.8.0.2/32,10.2.0.2/32,2a07:b944::2:2/128
 $S ip addr add 10.8.0.1/24 dev wg0
@@ -143,8 +144,20 @@ check "Traffic: the program, its pid and the name" "grep -q 'connection: curl pi
 check "Traffic: a blocked lookup" "grep -q 'blocked.test block' '$work/streams.log'"
 check "totals" "grep -q 'total up [1-9]' '$work/streams.log'"
 whole "files of 100 MB, three at once, down and up, whole" 203.0.113.80 3 3
+check "Auto MTU: the longest there is, on the TUN" "grep -q 'MTU: 1420 is' '$work/service.log' && ip link show tun-jiyu | grep -q 'mtu 1420'"
 numbers
 echo "service rss connected kB: $(rss)"
+$probe stop
+ip link set v0 mtu 1400; $S ip link set v1 mtu 1400
+$probe start
+handshake 5 || true; sleep 1.5
+check "Auto MTU: on a way of 1400 bytes" "grep -q 'MTU: 1340 is' '$work/service.log' && ip link show tun-jiyu | grep -q 'mtu 1340'"
+check "web through it" '[ "$(curl -s -m 5 http://203.0.113.80:8080/hello)" = hello ]'
+$probe stop
+ip link set v0 mtu 1500; $S ip link set v1 mtu 1500
+SETTINGS="$(echo "$SETTINGS" | sed 's/^{/{"wireguard-mtu":1380,/')" $probe start
+handshake 5 || true; sleep 1.5
+check "a chosen MTU stays" "ip link show tun-jiyu | grep -q 'mtu 1380'"
 $probe stop
 sleep 0.3
 check "the TUN gone" '! ip link show tun-jiyu'
@@ -163,10 +176,11 @@ if [ -z "${ONLY:-}" ]; then
   check "IPv6 into the TUN: Proton's tunnel has it" 'ip -6 route get 2001:db8::1 | grep -q "dev tun-jiyu"'
   whole "files of 100 MB over IPv6, down and up, whole" "[2001:db8:80::80]" 1 1
   echo "download MB/s over TCP: $(speed down)"
+  echo "upload MB/s over TCP: $(speed up)"
   $probe stop
 
   echo "--- Proton's Stealth (TunSafe in Chrome's TLS)"
-  export SETTINGS="{\"enable-tun\":true,\"chain-status\":\"off\",\"remote-dns-address\":\"udp://203.0.113.53\",\"tls-fingerprint\":\"chrome\",\"builtin-profile\":\"proton\",\"proton\":{\"private-key\":\"$client_key\",\"protocol\":\"wireguard-tls\",\"tls-port\":8443,\"servers\":[{\"public-key\":\"$server_pub\",\"udp-ip\":\"10.99.0.1\",\"tls-ip\":\"10.99.0.1\"}]}}"
+  export SETTINGS="{\"enable-tun\":true,\"chain-status\":\"off\",\"remote-dns-address\":\"udp://203.0.113.53\",\"tls-fingerprint\":\"chrome\",\"builtin-profile\":\"proton\",\"proton\":{\"private-key\":\"$client_key\",\"protocol\":\"wireguard-tls\",\"fewer-acks\":true,\"tls-port\":8443,\"servers\":[{\"public-key\":\"$server_pub\",\"udp-ip\":\"10.99.0.1\",\"tls-ip\":\"10.99.0.1\"}]}}"
   $probe start
   check "web through Stealth" '[ "$(curl -s -m 5 http://203.0.113.80:8080/hello)" = hello ]'
   check "on the Rust engine, Chrome's TLS" "grep -q 'over TLS (hellochrome_155)' '$work/service.log'"
@@ -174,7 +188,8 @@ if [ -z "${ONLY:-}" ]; then
   check "TLS 1.3" "grep -q '^tls TLSv1.3' '$work/tls-relay.log'"
   check "upload as type 2 in TLS" "grep -q 'type 2' '$work/tls-relay.log'"
   whole "files of 100 MB through Stealth, down and up, whole" 203.0.113.80 1 1
-  echo "download MB/s over Stealth: $(speed down)"
+  echo "download MB/s over Stealth, fewer ACKs: $(speed down)"
+  echo "upload MB/s over Stealth: $(speed up)"
   $probe stop
 
   echo "--- Stealth as Firefox (Auto) with the TLS tricks' fragments"

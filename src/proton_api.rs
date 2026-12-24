@@ -133,9 +133,9 @@ impl Client {
         ];
         if !self.device.is_empty() {
             headers = vec![
-                ("x-pm-appversion", "android-vpn@5.22.3.0+apk".into()),
+                ("x-pm-appversion", "android-vpn@5.22.38.0+apk".into()),
                 ("x-pm-locale", "en".into()),
-                ("user-agent", format!("ProtonVPN/5.22.3.0 ({})", self.device)),
+                ("user-agent", format!("ProtonVPN/5.22.38.0 ({})", self.device)),
                 ("accept", "application/vnd.protonmail.v1+json".into()),
             ];
         }
@@ -343,7 +343,7 @@ impl Client {
         if !loads_known && !status_id.is_empty() {
             // ServerLoadsUpdater: the loads come in a file of their own
             if let Ok(file) = self.call_raw("GET", &format!("vpn/v2/status/{status_id}/binary"), None, &[], true).await {
-                loads_known = apply_status(&mut logicals, &file);
+                loads_known = apply_status(&mut logicals, &file, &location);
             }
         }
         let wireguard = field(field(&config, "DefaultPorts"), "WireGuard");
@@ -442,27 +442,35 @@ fn once_each(ports: Vec<i32>) -> Vec<i32> {
     once
 }
 
-/// Each server's status, load and score from the binary status file (the core's protonApplyStatus): a
-/// 4-byte header, then 6 bytes a server at its StatusReference.Index. A file that does not fit changes nothing.
-fn apply_status(servers: &mut [Value], file: &[u8]) -> bool {
-    if file.len() < 4 || (file.len() - 4) % 6 != 0 || servers.is_empty() {
-        return false;
-    }
-    let records = (file.len() - 4) / 6;
-    let record = |s: &Value| -> Option<[u8; 6]> {
-        let i = field(field(s, "StatusReference"), "Index").as_u64()? as usize;
-        (i < records).then(|| file[4 + 6 * i..10 + 6 * i].try_into().unwrap())
+/// Each server's status, load and score from the binary status file, as Proton's own library (ProtonVPN/proton-vpn-binary-status):
+/// a version, then for each server, at its StatusReference.Index, bits (1 up, 2 shown, 4 fit for Fastest), its load and how full it is.
+/// The score, lower is better, is that or how far the server is from `here` (vpn/v1/location), whichever is worse, and its penalties.
+/// A server the file does not have right is one under maintenance.
+fn apply_status(servers: &mut [Value], file: &[u8], here: &Value) -> bool {
+    let Some(records) = file.strip_prefix(&[1, 0, 0, 0]).filter(|r| !r.is_empty() && r.len() % 6 == 0) else { return false };
+    let place = |v: &Value, lat: &str, long: &str| Some((field(v, lat).as_f64()?.to_radians(), field(v, long).as_f64()?.to_radians()));
+    let km = |a: (f64, f64), b: (f64, f64)| {
+        let h = ((b.0 - a.0) / 2.0).sin().powi(2) + a.0.cos() * b.0.cos() * ((b.1 - a.1) / 2.0).sin().powi(2);
+        2.0 * 6371.0 * h.sqrt().min(1.0).asin()
     };
-    if !servers.iter().all(|s| record(s).is_some_and(|r| r[0] <= 1 && r[1] <= 100)) {
-        return false;
-    }
+    let home = place(here, "Lat", "Long");
+    let mut known = false;
     for s in servers.iter_mut() {
-        let r = record(s).unwrap();
-        s["Status"] = r[0].into();
-        s["Load"] = r[1].into();
-        s["Score"] = f64::from(f32::from_le_bytes(r[2..6].try_into().unwrap())).into();
+        let reference = field(s, "StatusReference").clone();
+        let record = field(&reference, "Index").as_u64().and_then(|i| records.chunks_exact(6).nth(i as usize));
+        let full = record.map_or(0.0, |r| f64::from(f32::from_le_bytes(r[2..].try_into().unwrap())));
+        let (bits, load) = record.filter(|r| r[1] <= 100 && (0.0..=1.0).contains(&full)).map_or((0, 0), |r| (r[0], r[1]));
+        known |= bits != 0;
+        let far = home.zip(place(field(s, "EntryLocation"), "Latitude", "Longitude")).zip(place(field(s, "ExitLocation"), "Latitude", "Longitude"))
+            .map_or(0.0, |((home, entry), exit)| 1.0 - 73.8 / (km(home, entry) + km(entry, exit)).max(1.0));
+        let abroad = text(s, "ExitCountry") != text(here, "Country");
+        let mut score = full.max(far).clamp(0.0, 1.0) + field(&reference, "Penalty").as_f64().unwrap_or(0.0);
+        for (so, penalty) in [(bits & 7 != 7, 1000.0), (abroad || full >= 0.99, 1.0), (abroad && int(&reference, "Cost") == 1, 3.0)] {
+            score += if so { penalty } else { 0.0 };
+        }
+        (s["Status"], s["Load"], s["Score"]) = ((bits & 1).into(), load.into(), score.into());
     }
-    true
+    known
 }
 
 /// The X25519 key of an Ed25519 seed (X25519KeyGenerator.FromEd25519SecretKey).
@@ -598,15 +606,25 @@ mod tests {
 
     #[test]
     fn the_status_file_sets_loads_or_nothing() {
-        let mut servers = vec![serde_json::json!({"StatusReference": {"Index": 1}}), serde_json::json!({"StatusReference": {"Index": 0}})];
-        let mut file = vec![0u8; 4];
-        file.extend([1, 40, 0, 0, 0x80, 0x3f]); // index 0: online, 40%, score 1.0
-        file.extend([0, 7, 0, 0, 0, 0x40]); // index 1: maintenance, 7%, score 2.0
-        assert!(apply_status(&mut servers, &file));
-        assert_eq!((int(&servers[0], "Status"), int(&servers[0], "Load"), servers[0]["Score"].as_f64()), (0, 7, Some(2.0)));
-        assert_eq!((int(&servers[1], "Status"), int(&servers[1], "Load")), (1, 40));
-        file[5] = 101;
-        assert!(!apply_status(&mut servers.clone(), &file), "a load above 100: not this file");
+        let server = |index: u32, country: &str, lat: f64, long: f64| serde_json::json!({"StatusReference": {"Index": index, "Penalty": 1, "Cost": 0},
+            "ExitCountry": country, "EntryLocation": {"Latitude": lat, "Longitude": long}, "ExitLocation": {"Latitude": lat, "Longitude": long}});
+        // in Amsterdam: Frankfurt, Tokyo, one under maintenance, one with a load above 100, one the file does not have
+        let here = serde_json::json!({"Lat": 52.37, "Long": 4.89, "Country": "NL"});
+        let mut servers = vec![server(1, "DE", 50.11, 8.68), server(0, "JP", 35.68, 139.69), server(2, "DE", 50.11, 8.68), server(3, "DE", 50.11, 8.68), server(9, "DE", 50.11, 8.68)];
+        let mut file = vec![1, 0, 0, 0];
+        for (bits, load, full) in [(7, 5, 0.1f32), (7, 46, 0.5), (0, 7, 0.1), (7, 101, 0.1)] {
+            file.extend([bits, load]);
+            file.extend(full.to_le_bytes());
+        }
+        assert!(apply_status(&mut servers, &file, &here));
+        let of = |name: &str| servers.iter().map(|s| int(s, name)).collect::<Vec<_>>();
+        assert_eq!((of("Status"), of("Load")), (vec![1, 1, 0, 0, 0], vec![46, 5, 7, 0, 0]));
+        let scores: Vec<f64> = servers.iter().map(|s| s["Score"].as_f64().unwrap()).collect();
+        // 364 km: 1 - 73.8 / 364, worse than half full, with both penalties of 1
+        assert!((scores[0] - 2.797).abs() < 0.002 && scores[0] < scores[1] && scores[1] < 3.0 && scores[2..].iter().all(|&s| s > 1000.0), "{scores:?}");
+        for bad in [&file[..file.len() - 1], &file[..4], &[&[2, 0, 0, 0][..], &file[4..]].concat()] {
+            assert!(!apply_status(&mut servers.clone(), bad, &here), "not this file");
+        }
     }
 
     /// `cargo test -p jiyu -- --ignored`: Proton's real modulus and signature through the SRP, for a

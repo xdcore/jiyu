@@ -33,6 +33,8 @@ pub struct Peer {
     pub hello: Option<&'static crate::tls::Hello>,
     /// the TLS tricks' fragments on a TCP or TLS way
     pub tricks: crate::fragment::Tricks,
+    /// on TCP and Stealth: fewer and earlier acknowledgements, for a line with little upload (crate::tunsafe::open)
+    pub fewer_acks: bool,
 }
 
 /// Proton's UDP ports (the Windows app's, 443 left out)
@@ -111,7 +113,7 @@ pub fn ways(s: &Value) -> Result<Vec<(usize, Peer)>, String> {
                 };
                 let hello = (*transport == Transport::Tls).then_some(hello);
                 let tricks = if *transport == Transport::Udp { Default::default() } else { tricks.clone() };
-                peers.push((index, Peer { host: ip.to_string(), port, public_key: public, transport: *transport, server_name, hello, tricks }));
+                peers.push((index, Peer { host: ip.to_string(), port, public_key: public, transport: *transport, server_name, hello, tricks, fewer_acks: p["fewer-acks"] == true }));
             }
         }
     }
@@ -304,7 +306,7 @@ async fn way(peer: &Peer, private: &[u8; 32], noise: Option<&crate::noise::Noise
     } else {
         let tcp = tokio::net::TcpStream::connect(address).await.map_err(|e| format!("not reached: {e}"))?;
         let tls = peer.hello.map(|h| (peer.server_name.as_str(), h));
-        let (mut read, write) = crate::tunsafe::open(tcp, tls, &peer.tricks).await.map_err(|e| e.to_string())?;
+        let (mut read, write) = crate::tunsafe::open(tcp, tls, &peer.tricks, false).await.map_err(|e| e.to_string())?;
         let reading = tokio::spawn(async move {
             let mut frames = crate::tunsafe::Receive::default();
             while let Ok(packet) = frames.packet(&mut read).await {

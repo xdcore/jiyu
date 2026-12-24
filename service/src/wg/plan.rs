@@ -26,6 +26,8 @@ pub struct Plan {
     /// WARP's client id in bytes 1 to 3 of every WireGuard message
     pub reserved: Option<[u8; 3]>,
     pub mtu: u16,
+    /// nobody chose the MTU: the longest that goes through is looked for, `mtu` till then
+    pub auto_mtu: bool,
     pub noise: Option<Noise>,
     pub remote_dns: Server,
     pub direct_dns: Server,
@@ -223,6 +225,7 @@ fn empty_plan() -> Plan {
         keepalive: None,
         reserved: None,
         mtu: 0,
+        auto_mtu: false,
         noise: None,
         remote_dns: Server::parse("").expect("the default"),
         direct_dns: Server::parse("").expect("the default"),
@@ -247,7 +250,7 @@ fn empty_plan() -> Plan {
 /// The plan of what takes the apps' connections instead of their packets: no tunnel, so no server.
 fn connections(proxy: Option<Proxy>) -> Result<Plan, String> {
     // the peer is a placeholder no packet goes to
-    let peer = Peer { host: "127.0.0.1".into(), port: 0, public_key: [0; 32], transport: Transport::Tcp, server_name: String::new(), hello: None, tricks: Default::default() };
+    let peer = Peer { host: "127.0.0.1".into(), port: 0, public_key: [0; 32], transport: Transport::Tcp, server_name: String::new(), hello: None, tricks: Default::default(), fewer_acks: false };
     let address = (MHR_ADDRESS.0.parse::<IpAddr>().map_err(|e| e.to_string())?, MHR_ADDRESS.1);
     Ok(Plan { peers: vec![peer], addresses: vec![address], mtu: LOCAL_MTU, proxy, ..empty_plan() })
 }
@@ -297,12 +300,13 @@ fn wireguard_config(e: &Value, settings: &Value) -> Result<Plan, String> {
     Ok(Plan {
         private_key: key(str_of(e, "private_key"))?,
         addresses,
-        peers: vec![Peer { host, port, public_key: key(public)?, transport: Transport::Udp, server_name: String::new(), hello: None, tricks: Default::default() }],
+        peers: vec![Peer { host, port, public_key: key(public)?, transport: Transport::Udp, server_name: String::new(), hello: None, tricks: Default::default(), fewer_acks: false }],
         preshared: if psk.is_empty() { None } else { Some(key(psk)?) },
         keepalive: p.get("persistent_keepalive_interval").and_then(Value::as_u64).filter(|&k| k > 0).map(|k| k as u16),
         reserved,
         // Imported links use zero for Auto. Raw endpoints without the field keep the core default.
         mtu: warp_link::mtu(settings, e, if e["mtu"] == 0 { 1280 } else { DEFAULT_MTU })?,
+        auto_mtu: warp_link::auto_mtu(settings, e),
         ..empty_plan()
     })
 }
@@ -314,9 +318,9 @@ fn warp(s: &Value) -> Result<Plan, String> {
     let w = s.get("unblocker").and_then(|u| u.get("warp")).cloned().unwrap_or(Value::Null);
     let mtu = warp_link::warp_mtu(s)?;
     // a peer to be found: UDP, so the noise is kept
-    let peer = Peer { host: String::new(), port: 0, public_key: [0; 32], transport: Transport::Udp, server_name: String::new(), hello: None, tricks: Default::default() };
+    let peer = Peer { host: String::new(), port: 0, public_key: [0; 32], transport: Transport::Udp, server_name: String::new(), hello: None, tricks: Default::default(), fewer_acks: false };
     let tricks = jiyu_net::fragment::Tricks::from_settings(s, false)?;
-    Ok(Plan { peers: vec![peer], keepalive: Some(jiyu_net::warp::KEEPALIVE), mtu, warp: Some(w), tricks, ..empty_plan() })
+    Ok(Plan { peers: vec![peer], keepalive: Some(jiyu_net::warp::KEEPALIVE), mtu, auto_mtu: warp_link::auto_mtu(s, &w), warp: Some(w), tricks, ..empty_plan() })
 }
 
 /// WARP's profile over MASQUE (the core's warp endpoint in MASQUE mode): HTTP/2, HTTP/3 or both at once,
@@ -328,7 +332,7 @@ fn warp_masque(s: &Value) -> Result<Plan, String> {
     let mtu = warp_link::warp_mtu(s)?;
     // the edges are the device's, dialed by the tunnel: no WireGuard peer
     let edge = jiyu_net::masque::h2_edge();
-    let peer = Peer { host: edge.ip().to_string(), port: edge.port(), public_key: [0; 32], transport: Transport::Tcp, server_name: String::new(), hello: None, tricks: Default::default() };
+    let peer = Peer { host: edge.ip().to_string(), port: edge.port(), public_key: [0; 32], transport: Transport::Tcp, server_name: String::new(), hello: None, tricks: Default::default(), fewer_acks: false };
     let tricks = jiyu_net::fragment::Tricks::from_settings(s, false)?;
     Ok(Plan { peers: vec![peer], mtu, warp: Some(w), masque: Some(masque), tricks, ..empty_plan() })
 }
@@ -359,6 +363,7 @@ fn proton(s: &Value) -> Result<Plan, String> {
         peers,
         proton: true,
         mtu: warp_link::mtu(s, &Value::Null, DEFAULT_MTU)?,
+        auto_mtu: warp_link::auto_mtu(s, &Value::Null),
         keepalive: Some(25),
         ..empty_plan()
     })
@@ -391,6 +396,7 @@ mod tests {
         assert_eq!(p.peers.len(), 1);
         assert_eq!(p.reserved, Some([1, 2, 3]));
         assert_eq!(p.mtu, 1408);
+        assert!(p.auto_mtu, "till the longest is found");
         assert!(p.noise.is_some());
         assert_eq!(p.remote_dns, Server::parse("1.1.1.1").unwrap());
     }
@@ -657,6 +663,7 @@ mod tests {
         s["wireguard-mtu"] = json!(1420);
         let mut config = wg(json!({"address":"203.0.113.5","port":51820,"public_key":KEY}));
         assert_eq!(plan(&start(s.clone(), config.clone())).unwrap().mtu, 1420);
+        assert!(!plan(&start(s.clone(), config.clone())).unwrap().auto_mtu, "one chosen is not looked for");
         config["endpoints"][0]["mtu"] = json!(0);
         assert_eq!(plan(&start(s.clone(), config.clone())).unwrap().mtu, 1420);
         config["endpoints"][0]["mtu"] = json!(1360);

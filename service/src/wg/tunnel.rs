@@ -113,7 +113,8 @@ impl Stats {
 enum Link {
     Udp(tokio::net::UdpSocket),
     /// TCP or TLS: a stream dialed at the first packet
-    Stream(tokio::sync::Mutex<Option<(tunsafe::Writer, tunsafe::Send)>>),
+    /// (its frames are made in the Vec)
+    Stream(tokio::sync::Mutex<Option<(tunsafe::Writer, tunsafe::Send, Vec<u8>)>>),
 }
 
 /// What the TUN gave since the last send: the tunnel's messages (MASQUE: packets), one after another.
@@ -247,11 +248,20 @@ struct Shared {
     server_name: String,
     hello: Option<&'static jiyu_net::tls::Hello>,
     tricks: jiyu_net::fragment::Tricks,
+    fewer_acks: bool,
+    /// Proton's TCP and Stealth: the TUN's packets on their way to `send_waiting`
+    waiting: Option<(Mutex<tunsafe::Waiting>, tokio::sync::Notify)>,
     link: tokio::sync::RwLock<Arc<Link>>,
     /// the socket's sends of many messages as one work
     gso: AtomicBool,
     // the link's generation: a reader of an older one stops
     generation: AtomicU64,
+    /// the MTU is looked for (`measure`), for each generation once, by the lengths of the echoes that came back
+    auto_mtu: bool,
+    measured: AtomicU64,
+    /// the tunnel's own IPv4 address
+    address: Option<std::net::Ipv4Addr>,
+    echoes: Mutex<Option<tokio::sync::mpsc::UnboundedSender<u16>>>,
     noise: Option<Noise>,
     reserved: Option<[u8; 3]>,
     v6: net::V6,
@@ -750,17 +760,17 @@ impl Shared {
             Link::Stream(writer) => {
                 let mut writer = writer.lock().await;
                 if writer.is_none() {
-                    *writer = Some((self.dial_tcp().await?, tunsafe::Send::default()));
+                    *writer = Some((self.dial_tcp().await?, tunsafe::Send::default(), Vec::new()));
                 }
-                let (stream, framer) = writer.as_mut().unwrap();
-                let mut frames = Vec::with_capacity(messages.iter().map(|m| m.len() + 2).sum());
+                let (stream, framer, frames) = writer.as_mut().unwrap();
+                frames.clear();
                 for message in messages {
                     if message.len() > (1 << 14) - 1 {
                         return Err(std::io::Error::other("a packet too long for TunSafe's frame"));
                     }
-                    framer.frame_into(&data[message.clone()], &mut frames);
+                    framer.frame_into(&data[message.clone()], frames);
                 }
-                let result = stream.write_all(&frames).await;
+                let result = stream.write_all(frames).await;
                 if result.is_err() {
                     *writer = None; // dialed again at the next packet
                 }
@@ -840,11 +850,45 @@ impl Shared {
                     Err(e) => return Some(e),
                 }
             };
+            let mut taken = 0;
             while let Some(n) = next {
+                taken += n;
                 if n >= VIRTIO {
-                    self.outgoing(&mut buf[..n], &mut batch);
+                    if let Some((waiting, _)) = &self.waiting {
+                        waiting.lock().unwrap().put(buf[..n].to_vec(), VIRTIO, self.fewer_acks);
+                    } else {
+                        self.outgoing(&mut buf[..n], &mut batch);
+                    }
                 }
-                next = if batch.used < DEPARTURES { tun.read_now(&mut buf) } else { None };
+                next = if taken < DEPARTURES { tun.read_now(&mut buf) } else { None };
+            }
+            match &self.waiting {
+                Some((_, more)) => more.notify_one(),
+                None => self.dispatch(&mut batch).await,
+            }
+        }
+    }
+
+    /// Sends what waits for a stream, a little at a time, so that what is small never waits behind an upload for long.
+    async fn send_waiting(self: Arc<Self>) {
+        let Some((waiting, more)) = &self.waiting else { return };
+        let (mut batch, mut stop) = (Departures::default(), self.stop.clone());
+        loop {
+            let (next, held) = {
+                let mut waiting = waiting.lock().unwrap();
+                (waiting.next(), waiting.held)
+            };
+            if let Some(mut raw) = next {
+                self.outgoing(&mut raw, &mut batch);
+                if batch.used < tunsafe::SOME { continue }
+            }
+            if batch.messages.is_empty() && batch.handshake.is_none() {
+                tokio::select! {
+                    _ = stop.changed() => return,
+                    _ = more.notified() => {}
+                    _ = tokio::time::sleep_until(held.unwrap_or_else(tokio::time::Instant::now)), if held.is_some() => {}
+                }
+                continue;
             }
             self.dispatch(&mut batch).await;
         }
@@ -902,7 +946,7 @@ impl Shared {
     /// The stream link's writer, with its reader: TCP, or a browser's TLS on it for Stealth.
     async fn dial_tcp(self: &Arc<Self>) -> std::io::Result<tunsafe::Writer> {
         let tls = self.hello.map(|h| (self.server_name.as_str(), h));
-        let (mut read, write) = tunsafe::open(marked_tcp(self.peer).await?, tls, &self.tricks).await?;
+        let (mut read, write) = tunsafe::open(marked_tcp(self.peer).await?, tls, &self.tricks, self.fewer_acks).await?;
         let shared = self.clone();
         let generation = self.generation.load(Ordering::SeqCst);
         let mut stop = self.stop.clone();
@@ -966,6 +1010,57 @@ impl Shared {
         true
     }
 
+    /// Finds the longest packet that gets through here and gives the TUN that MTU; where no site answers it stays.
+    async fn measure(self: Arc<Self>, src: std::net::Ipv4Addr) {
+        let link = self.link.read().await.clone();
+        let one_piece = |on| if let Link::Udp(socket) = &*link { packet::in_one_piece(socket, on) };
+        let (tell, mut told) = tokio::sync::mpsc::unbounded_channel();
+        *self.echoes.lock().unwrap() = Some(tell);
+        let mut batch = Departures::default();
+        for echo in packet::echoes(src) {
+            // each time, as a router's word on the last one would be this one's error
+            one_piece(true);
+            // as the TUN's own, but one by one: a long one is lost alone
+            self.outgoing(&mut [&[0; VIRTIO][..], &echo].concat(), &mut batch);
+            self.depart(&mut batch).await;
+        }
+        // no app's: not for the Traffic page (a ping of the user's is back there with its next packet)
+        self.stats.flows.lock().unwrap().retain(|flow, _| flow.protocol != 1);
+        let mut found = packet::Longest::new();
+        while let Ok(Some(size)) = tokio::time::timeout_at(found.until, told.recv()).await {
+            if !found.came(size) { break }
+        }
+        one_piece(false);
+        // "too long" is no word on it
+        self.gso.store(true, Ordering::Relaxed);
+        *self.echoes.lock().unwrap() = None;
+        let Some(most) = found.most else { return self.say(2, "MTU: no answer to the test; it stays".into()) };
+        let set = tokio::task::spawn_blocking(move || net::run("ip", &["link", "set", "dev", TUN, "mtu", &most.to_string()])).await;
+        match set {
+            Ok(Err(e)) => self.say(3, format!("MTU {most}: {e}")),
+            _ => self.say(2, format!("MTU: {most} is the longest that gets through here")),
+        }
+    }
+
+    /// `measure`, when nobody chose the MTU, once for each generation: a new one may be on another network.
+    fn look_for_mtu(self: &Arc<Self>) {
+        let generation = self.generation.load(Ordering::SeqCst);
+        if self.auto_mtu && self.measured.swap(generation, Ordering::SeqCst) != generation
+            && let Some(src) = self.address
+        {
+            tokio::spawn(self.clone().measure(src));
+        }
+    }
+
+    /// An echo of `measure`'s that came back, which is not the apps'.
+    fn echoed(&self, packet: &[u8]) -> bool {
+        let Some(size) = packet::echoed(packet) else { return false };
+        if let Some(tell) = &*self.echoes.lock().unwrap() {
+            let _ = tell.send(size);
+        }
+        true
+    }
+
     fn spawn_udp_reader(self: Arc<Self>) {
         let generation = self.generation.load(Ordering::SeqCst);
         tokio::spawn(async move {
@@ -1025,7 +1120,9 @@ impl Shared {
                             // the packet is at the buffer's start
                             TunnResult::WriteToTunnelV4(b, _) | TunnResult::WriteToTunnelV6(b, _) => {
                                 let length = b.len();
-                                room.add(length);
+                                if !self.echoed(b) {
+                                    room.add(length);
+                                }
                                 break;
                             }
                             TunnResult::Err(_) | TunnResult::Done => break,
@@ -1040,6 +1137,7 @@ impl Shared {
             if !self.connected.swap(true, Ordering::SeqCst) {
                 self.say(2, format!("WireGuard: connected to {} in {} ms", self.peer, self.began.elapsed().as_millis()));
             }
+            self.look_for_mtu();
         }
         for message in to_network {
             self.send_wg(message).await;
@@ -1528,9 +1626,15 @@ impl Running {
             server_name: peer.server_name.clone(),
             hello: peer.hello,
             tricks: peer.tricks.clone(),
+            fewer_acks: peer.fewer_acks,
+            waiting: (wireguard && peer.transport != Transport::Udp).then(Default::default),
             link: tokio::sync::RwLock::new(Arc::new(link)),
             gso: AtomicBool::new(true),
             generation: AtomicU64::new(0),
+            auto_mtu: plan.auto_mtu,
+            measured: AtomicU64::new(u64::MAX),
+            address: tun_v4,
+            echoes: Mutex::default(),
             noise: plan.noise.clone(),
             reserved: plan.reserved,
             v6,
@@ -1731,6 +1835,9 @@ impl Running {
                     let _ = ended_tx.send(true);
                 }
             }));
+        }
+        if shared.waiting.is_some() {
+            tasks.push(tokio::spawn(shared.clone().send_waiting()));
         }
         // WireGuard's timers: keepalives, handshake retries and rekeys; the flows' ends
         {

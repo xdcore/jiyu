@@ -405,7 +405,7 @@ impl Bank {
 
 /// Where a resolver goes in the bank, the lowest first: the tunnels take them from the top.
 fn rank(r: &Resolver) -> (bool, u32) {
-    // TODO(human): what makes a resolver better for a tunnel? Large answers first, then speed, until you say otherwise
+    // what makes a resolver better for a tunnel: large answers first, then speed, until the owner says otherwise
     (!r.large, r.ms)
 }
 

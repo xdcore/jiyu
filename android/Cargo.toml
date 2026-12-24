@@ -1,6 +1,6 @@
 [package]
 name = "jiyu-android"
-version = "9.9.39"
+version = "9.9.41"
 edition = "2024"
 publish = false
 
