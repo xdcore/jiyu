@@ -27,6 +27,10 @@ pub fn bind(ui: &AppWindow, settings: impl Fn() -> Value + 'static) {
         let (weak, running) = (ui.as_weak(), running.clone());
         move || {
             let ui = weak.unwrap();
+            // a connect looks for addresses at a pace of its own: both at once are too many for a home router
+            if ui.get_state() == "connecting" {
+                return note(&ui, "Wait until the connect is over.", true);
+            }
             let (stop, stopped) = oneshot::channel();
             *running.borrow_mut() = Some(stop);
             ui.set_psiphon_scanning(true);
@@ -48,7 +52,7 @@ fn merged(before: &str, found: &[(IpAddr, Duration)]) -> String {
     let mut found = found.to_vec();
     found.sort_by_key(|f| f.1);
     let new = found.iter().map(|(ip, took)| format!("{ip}  # {} ms", took.as_millis()));
-    let is_new = |line: &str| line.split_whitespace().next().is_some_and(|first| found.iter().any(|(ip, _)| ip.to_string() == first));
+    let is_new = |line: &str| found.iter().any(|(ip, _)| Some(ip.to_string().as_str()) == line.split('#').next().map(str::trim));
     new.chain(before.lines().filter(|l| !l.trim().is_empty() && !is_new(l)).map(String::from)).collect::<Vec<_>>().join("\n")
 }
 
@@ -59,7 +63,8 @@ fn run(settings: &Value, cdn: usize, before: &str, stopped: oneshot::Receiver<()
     let told = |ip, took: Option<Duration>| {
         let (looked, found, last) = &mut *state.borrow_mut();
         match took {
-            Some(took) => {
+            // the ranges overlap: one may come up again
+            Some(took) if found.iter().all(|f: &(IpAddr, Duration)| f.0 != ip) => {
                 found.push((ip, took));
                 let list = merged(before, found);
                 let _ = weak.upgrade_in_event_loop(move |ui| {
@@ -70,6 +75,7 @@ fn run(settings: &Value, cdn: usize, before: &str, stopped: oneshot::Receiver<()
                     enough.notify_one();
                 }
             }
+            Some(_) => {}
             None => *looked += 1,
         }
         if took.is_some() || last.elapsed() > Duration::from_secs(1) {

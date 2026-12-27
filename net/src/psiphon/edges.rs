@@ -296,7 +296,10 @@ impl Finder {
             let name = if known.is_empty() { names.pick(&all) } else { known.clone() };
             way.edge = Some((ip, name.clone()));
             match tokio::time::timeout(ONE, made(way.clone())).await.unwrap_or_else(|e| Err(e.into())) {
-                Ok(made) => return Ok(made),
+                Ok(made) => {
+                    names.worked(&name);
+                    return Ok(made);
+                }
                 Err(e) => {
                     self.count(&way, &e);
                     // an edge that does not serve them, under whatever name; of the user's own there may be no other

@@ -119,7 +119,11 @@ impl Route {
         let hello = crate::tls::hello("chrome");
         let way = match self {
             Route::Direct(tricks) => Way::Direct { hello, tricks },
-            Route::Live(dial) => Way::Live { dial, hello },
+            Route::Live(dial) => {
+                // gone since: its dial would go past the VPN now
+                live()?;
+                Way::Live { dial, hello }
+            }
             Route::Warp(stack) => Way::Over { stack, hello },
             Route::Tunnel(chain, settings) => Way::Through { exit: &chain.exit, settings, hello },
             Route::Mhr(relay) => Way::Mhr(relay),

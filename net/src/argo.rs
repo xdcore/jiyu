@@ -496,7 +496,8 @@ impl Options {
             Err(e) => e,
         };
         let fetched = async { crate::ech::fetched(&crate::fetch::Route::open(&self.core, &self.fetch, warp).await?).await };
-        fetched.await.map(Some).map_err(|e| format!("{why}. Nor did Argo's download route: {e}"))
+        let fetched = tokio::time::timeout(Duration::from_secs(30), fetched).await.unwrap_or_else(|_| Err("no answer in 30 s".into()));
+        fetched.map(Some).map_err(|e| format!("{why}. Nor did Argo's download route: {e}"))
     }
 
     /// Whether only root's process can connect.

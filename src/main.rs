@@ -736,6 +736,7 @@ fn main() -> Result<(), slint::PlatformError> {
             };
             // a test's tunnel may be of the same account, or key, as the connection's
             ui.invoke_ping_stop();
+            ui.invoke_psiphon_scan_stop();
             set_state(&ui, "connecting", "Connecting…");
             let (weak, core, watchers, traffic, proton_state, logs) =
                 (weak.clone(), core.clone(), watchers.clone(), traffic.clone(), proton_state.clone(), logs.clone());
@@ -1616,6 +1617,11 @@ fn psiphon_callbacks(ui: &AppWindow, settings: &Arc<Mutex<store::Settings>>, sta
             {
                 let mut s = settings.lock().unwrap();
                 s.psiphon.server = ip.to_string();
+                // its country is open by itself now
+                let mut st = state.lock().unwrap();
+                if let Some(code) = st.servers.get(ip.as_str()).map(|s| s.region.clone()) {
+                    st.toggled.remove(&code);
+                }
                 if let Err(e) = store::save_settings(&s) {
                     ui.set_message(format!("Could not save settings: {e}").into());
                 }

@@ -277,6 +277,7 @@ public final class JiyuVpn extends VpnService {
     private void onReady() {
         main.post(() -> {
             if (destroyed || shutdown == null) return;
+            error.set("");
             setState(this, "Connected");
             connectedNotification = notification("Connected");
             shownTraffic = null;

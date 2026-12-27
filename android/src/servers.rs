@@ -368,7 +368,12 @@ pub(crate) fn bind(ui: &AppWindow, data: &Path) -> (Lists, slint::Timer) {
     ui.on_argo_pick({ let weak = ui.as_weak(); move |id| {
         if let Some(ui) = weak.upgrade() { ui.set_argo_picked(id); ui.invoke_settings_changed(); }
     }});
-    ui.on_psiphon_pin({ let weak = ui.as_weak(); move |id| {
+    ui.on_psiphon_pin({ let (weak, lists) = (ui.as_weak(), lists.clone()); move |id| {
+        {
+            // its country is open by itself now
+            let state = &mut *lists.state.borrow_mut();
+            if let Some(server) = state.psiphon.iter().find(|s| s.ip == id.as_str()) { state.toggled.remove(&server.region); }
+        }
         if let Some(ui) = weak.upgrade() { ui.set_psiphon_pinned(id); ui.invoke_settings_changed(); }
     }});
     ui.on_psiphon_clear({ let (weak, lists) = (ui.as_weak(), lists.clone()); move || {

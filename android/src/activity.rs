@@ -206,7 +206,7 @@ impl Library {
         }
         let old = picked.as_ref().filter(|(s, _)| *s == source).map(|(_, v)| &v["tag"]);
         self.selected = self.entries.len() + list.iter().position(|v| Some(&v["tag"]) == old).unwrap_or(0);
-        if beside && (self.show_builtins || old.is_none()) {
+        if beside && (self.show_builtins || source.is_empty() || old.is_none()) {
             self.selected = self.entries.iter().position(|e| Some(e) == picked.as_ref()).unwrap_or(self.selected);
             ui.set_message("Added: disconnect to pick it.".into());
         }
@@ -577,6 +577,7 @@ fn android_main(app: AndroidApp) {
                 };
                 // a test's tunnel may be of the same account, or key, as the connection's
                 ui.invoke_ping_stop();
+            ui.invoke_psiphon_scan_stop();
                 let connect = {
                     let (app, title, key) = (app.clone(), library.borrow().title(), key(&request));
                     move |settings: Value| android(&app, "start", &started(&settings, &title, &key))
