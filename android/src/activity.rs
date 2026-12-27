@@ -1,4 +1,4 @@
-use crate::{builtin, form, mhr, pings, profiles, proton, resolvers, servers, settings, tunnels};
+use crate::{builtin, edges, form, mhr, pings, profiles, proton, resolvers, servers, settings, tunnels};
 use crate::{traffic, traffic_format::{size, speed}};
 use slint::Model;
 use jni::{JavaVM, JValue, jni_sig, jni_str, objects::{JObject, JString}};
@@ -197,13 +197,19 @@ impl Library {
         self.save(ui);
     }
 
-    fn update(&mut self, ui: &AppWindow, source: String, route: &str, list: Vec<Value>) {
-        let old = self.entries.get(self.selected).filter(|(s, _)| *s == source).map(|(_, v)| v["tag"].clone());
+    /// `beside`: what is picked is connected, and stays so.
+    fn update(&mut self, ui: &AppWindow, source: String, route: &str, list: Vec<Value>, beside: bool) {
+        let picked = self.entries.get(self.selected).cloned();
         if !source.is_empty() {
             self.entries.retain(|(s, _)| *s != source);
             self.take_route(&source, route);
         }
-        self.selected = self.entries.len() + list.iter().position(|v| Some(&v["tag"]) == old.as_ref()).unwrap_or(0);
+        let old = picked.as_ref().filter(|(s, _)| *s == source).map(|(_, v)| &v["tag"]);
+        self.selected = self.entries.len() + list.iter().position(|v| Some(&v["tag"]) == old).unwrap_or(0);
+        if beside && (self.show_builtins || old.is_none()) {
+            self.selected = self.entries.iter().position(|e| Some(e) == picked.as_ref()).unwrap_or(self.selected);
+            ui.set_message("Added: disconnect to pick it.".into());
+        }
         self.entries.extend(list.into_iter().map(|item| (source.clone(), item)));
         self.show(ui);
         self.save(ui);
@@ -272,11 +278,12 @@ fn android_main(app: AndroidApp) {
     // `edits`: the link of the subscription it takes the place of, and its name
     let folder = data.clone();
     let import = move |ui: &AppWindow, input: String, route: String, edits: Option<(String, String)>| {
-        if ui.get_profile_busy() || ui.get_state() != "off" { return }
+        if ui.get_profile_busy() { return }
         if input.trim().is_empty() {
             import_message(ui, "Paste a subscription link, share links or a config.");
             return;
         }
+        if let Some(why) = settings::fetch_refused(ui, &route).filter(|_| profiles::is_link(&input)) { return import_message(ui, why) }
         let mut settings = settings::snapshot(ui);
         let mode = settings::fetch_mode(&settings, &route);
         if let Err(e) = tunnels::for_route(&mut settings, &mode, &folder) { return import_message(ui, &e) }
@@ -477,6 +484,14 @@ fn android_main(app: AndroidApp) {
         move || if let Some(ui) = weak.upgrade() { ui.invoke_settings_changed() }
     });
     resolvers::bind(&ui, &data);
+    edges::bind(&ui, {
+        let (weak, data) = (ui.as_weak(), data.to_path_buf());
+        move || {
+            let mut settings = weak.upgrade().map(|ui| settings::snapshot(&ui)).unwrap_or_default();
+            crate::psiphon::with_list(&mut settings, &data);
+            settings
+        }
+    });
     tunnels::bind(&ui, &data);
     ui.on_dnstt_pick_file({
         let app = app.clone();
@@ -594,10 +609,11 @@ fn android_main(app: AndroidApp) {
                     import_message(&ui, "");
                     ui.set_adding(false);
                     let mut store = library.borrow_mut();
+                    let beside = edits.is_none() && ui.get_state() != "off";
                     if let Some((old, name)) = edits {
                         store.rename(&ui, &old, &url, &name);
                     }
-                    store.update(&ui, url, &route, list);
+                    store.update(&ui, url, &route, list, beside);
                 }
                 Err(e) => import_message(&ui, &e),
             }
@@ -618,6 +634,10 @@ fn android_main(app: AndroidApp) {
                 let config = config.map_or_else(String::new, |(_, settings)| started(settings, &library.borrow().title(), key));
                 let _ = android(&app, "remember", &format!("{key}\n{config}"));
             }
+        }
+        // back from Android's settings, or on the page as it opens
+        if (ui.get_page(), ui.get_section()) == (1, 6) {
+            ui.set_inbound_locked(android(&app, "kill-switch", "").is_ok_and(|value| value == "yes"));
         }
         if let Ok(reply) = android(&app, "poll", "") {
             if let Some((status, error)) = reply.split_once('\n') {
@@ -669,6 +689,8 @@ fn working(ui: &AppWindow) -> String {
     let test = |what: &str, progress: slint::SharedString| format!("Testing {what} {progress}").trim_end().to_string();
     if ui.get_dnstt_scanning() {
         ui.get_dnstt_note().into()
+    } else if ui.get_psiphon_scanning() {
+        format!("Scanning a CDN: {}", ui.get_psiphon_scan_note())
     } else if ui.get_argo_testing() {
         test("Argo's servers", ui.get_argo_progress())
     } else if ui.get_psiphon_testing() {
@@ -820,6 +842,10 @@ fn bind_mhr(ui: &AppWindow, app: &AndroidApp, data: &std::path::Path) {
                 Err(error) => ui.set_mhr_ca_note(error.into()),
             }
         }
+    });
+    ui.on_kill_switch_settings({
+        let app = app.clone();
+        move || { let _ = android(&app, "vpn-settings", ""); }
     });
     ui.on_mhr_ca_install({
         let app = app.clone();

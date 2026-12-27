@@ -4208,7 +4208,7 @@ dependencies = [
 
 [[package]]
 name = "jiyu"
-version = "9.9.41"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "btls-sys",
@@ -4232,11 +4232,12 @@ dependencies = [
  "tonic-prost",
  "tonic-prost-build",
  "url",
+ "zbus",
 ]
 
 [[package]]
 name = "jiyu-android"
-version = "9.9.41"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "btls-sys",
@@ -4255,7 +4256,7 @@ dependencies = [
 
 [[package]]
 name = "jiyu-net"
-version = "9.9.41"
+version = "1.0.0"
 dependencies = [
  "aes 0.8.4",
  "async-trait",
@@ -4322,7 +4323,7 @@ dependencies = [
 
 [[package]]
 name = "jiyu-service"
-version = "9.9.41"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "boringtun",

@@ -61,6 +61,12 @@ mod tor;
 #[path = "../../src/resolvers.rs"]
 mod resolvers;
 #[cfg(target_os = "android")]
+#[path = "../../src/edges.rs"]
+mod edges;
+#[cfg(target_os = "android")]
+#[path = "../../src/countries.rs"]
+mod countries;
+#[cfg(target_os = "android")]
 #[path = "../../src/tunnels.rs"]
 mod tunnels;
 #[cfg(target_os = "android")]

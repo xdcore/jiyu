@@ -1120,7 +1120,7 @@ async fn open_masque(s: &Value, w: &Value, keys: &Keys, tricks: &Tricks, noise: 
         Ech::Config(c) => Some(c.clone()),
         Ech::Lookup(name) => {
             let [direct, _] = crate::dns::Client::both(s, &crate::dns::Ways::plain()).map_err(|e| format!("ECH: {e}"))?;
-            Some(direct.ech(name).await?)
+            Some(crate::ech::key(&[direct], name).await?.list())
         }
     };
     if nested && hop.tcp_only() {

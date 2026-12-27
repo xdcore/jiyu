@@ -15,7 +15,7 @@ async fn open(settings: &Value, entry: &Value, content: String) -> Result<String
         return Ok(entry.to_string());
     }
     let ways = match std::env::var_os("PAST_TUNNEL") {
-        Some(_) => dns::Ways { udp: argo::udp_past_tunnel(), tcp: argo::Reach::past_tunnel(settings).dial },
+        Some(_) => argo::past_tunnel(),
         None => dns::Ways::plain(),
     };
     let began = Instant::now();

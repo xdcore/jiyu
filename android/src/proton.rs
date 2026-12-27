@@ -1,4 +1,4 @@
-use crate::{proton_cache, activity::{AppWindow, ProtonRow, android}, proton_api::ApiRoute, settings};
+use crate::{proton_cache, activity::{AppWindow, ServerRow, android}, proton_api::ApiRoute, settings};
 use serde_json::{Value, json};
 use slint::{ComponentHandle, ModelRc, VecModel, android::AndroidApp};
 use std::{
@@ -207,10 +207,10 @@ impl Proton {
         for (country, mut group) in countries {
             let selected = group.iter().any(|s| text(s, "id") == picked);
             let expanded = !query.is_empty() || (selected ^ state.expanded.contains(&format!("country:{country}")));
-            rows.push(ProtonRow {
+            rows.push(ServerRow {
                 kind: "country".into(), id: country.into(), server: "".into(),
                 title: format!("{country}  ({})", group.len()).into(), detail: "".into(), load: -1,
-                state: "".into(), result: "".into(), picked: false, expandable: true, expanded,
+                state: "".into(), result: "".into(), error: "".into(), picked: false, expandable: true, expanded,
             });
             if !expanded { continue }
             group.sort_by_key(|s| text(s, "name"));
@@ -404,7 +404,7 @@ impl Proton {
     }
 }
 
-fn server_rows(state: &State, server: &Value, picked: &str, physical: &str) -> Vec<ProtonRow> {
+fn server_rows(state: &State, server: &Value, picked: &str, physical: &str) -> Vec<ServerRow> {
     let id = text(server, "id");
     let name = text(server, "name");
     let city = text(server, "city");
@@ -418,20 +418,20 @@ fn server_rows(state: &State, server: &Value, picked: &str, physical: &str) -> V
         None => "",
     };
     let physicals = server["physical_servers"].as_array().map_or(&[][..], Vec::as_slice);
-    rows.push(ProtonRow {
+    rows.push(ServerRow {
         kind: "server".into(), id: id.into(), server: "".into(), title: name.into(),
         detail: if city.is_empty() { country.into() } else { format!("{city} · {country}").into() },
         load: if state.servers["loads_known"] == true && server["status"] != 0 { server["load"].as_i64().unwrap_or(-1) as i32 } else { -1 },
-        state: status.into(), result: "".into(), picked: id == picked && physical.is_empty(),
+        state: status.into(), result: "".into(), error: "".into(), picked: id == picked && physical.is_empty(),
         expandable: !physicals.is_empty(), expanded,
     });
     if expanded {
         for entry in physicals {
             let target = text(entry, "id");
-            rows.push(ProtonRow {
+            rows.push(ServerRow {
                 kind: "physical".into(), id: target.into(), server: id.into(),
                 title: text(entry, "domain").into(), detail: text(entry, "entry_ip").into(), load: -1,
-                state: "".into(), result: "".into(), picked: id == picked && physical == target,
+                state: "".into(), result: "".into(), error: "".into(), picked: id == picked && physical == target,
                 expandable: false, expanded: false,
             });
         }

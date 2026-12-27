@@ -755,7 +755,7 @@ pub async fn test(settings: &Value, reach: &crate::argo::Reach) -> Result<(u8, S
     let [first, second] = TEST_NAMES;
     let ip = match spoof.ip {
         Some(ip) => ip,
-        None => (reach.lookup)(second.into()).await?.into_iter().find_map(|ip| if let IpAddr::V4(ip) = ip { Some(ip) } else { None }).ok_or("Spoof: no address to test")?,
+        None => crate::dns::lookup(&reach.servers, second).await?.into_iter().find_map(|ip| if let IpAddr::V4(ip) = ip { Some(ip) } else { None }).ok_or("Spoof: no address to test")?,
     };
     let to = SocketAddr::from((ip, 443));
     let tcp = (reach.dial)(to).await.map_err(|e| format!("{ip} does not answer: {e}"))?;
@@ -950,12 +950,12 @@ mod tests {
     #[ignore = "the internet"]
     async fn live() {
         const EACH: usize = 12;
-        let reach = crate::argo::Reach::past_tunnel(&settings("ttl"));
+        let reach = crate::argo::Reach::past_tunnel(&settings("ttl")).unwrap();
         let found = test(&settings("ttl"), &reach).await;
         println!("{found:?}");
         let ways: Vec<String> = ways().into_iter().map(|w| if w == "ttl" { format!("ttl{}", found.as_ref().map_or(10, |f| f.0)) } else { w }).collect();
         let [blocked, open_one] = TEST_NAMES;
-        let to = SocketAddr::from(((reach.lookup)(open_one.into()).await.unwrap().into_iter().find(IpAddr::is_ipv4).unwrap(), 443));
+        let to = SocketAddr::from((crate::dns::lookup(&reach.servers, open_one).await.unwrap().into_iter().find(IpAddr::is_ipv4).unwrap(), 443));
         let jobs = (0..EACH).flat_map(|_| ways.iter().flat_map(|way| [(way, FAKE), (way, blocked)])).map(|(way, shown)| {
             let (reach, spoof) = (&reach, Spoof { name: shown.into(), ..(*Spoof::from_settings(&settings(way)).unwrap().unwrap()).clone() });
             async move { ((way, shown), open(reach, to, open_one, crate::tls::hello("chrome"), Some(spoof)).await) }
@@ -975,7 +975,7 @@ mod tests {
     #[ignore = "the internet"]
     async fn live_argo() {
         let remote = crate::argo::Remote::parse(&std::fs::read_to_string(std::env::var("ARGO_LIST").expect("ARGO_LIST")).unwrap()).unwrap();
-        let (ways, reach) = ([vec!["none".to_string()], ways()].concat(), crate::argo::Reach::past_tunnel(&settings("none")));
+        let (ways, reach) = ([vec!["none".to_string()], ways()].concat(), crate::argo::Reach::past_tunnel(&settings("none")).unwrap());
         let servers: Vec<_> = remote.servers("ir").into_iter().take(std::env::var("SERVERS").map_or(5, |n| n.parse().unwrap())).collect();
         let jobs = servers.iter().flat_map(|server| ways.iter().map(move |way| (way, server))).map(|(way, server)| {
             let (o, reach, remote) = (crate::argo::Options::from_settings(&settings(way)).unwrap(), &reach, &remote);

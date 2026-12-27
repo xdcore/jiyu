@@ -1,25 +1,62 @@
-//! A GET as the core's FetchUrl makes it, over a fetch route's way: straight or with the TLS tricks' fragments, through a tunnel opened
-//! for it (WARP's stack; Tor and the DNS tunnels as a chain is), or relayed by MHR. http and https, redirects followed as Go's client
-//! follows them (ten at most).
+//! A GET as the core's FetchUrl makes it, over a fetch route's way: straight or with the TLS tricks' fragments, through the connection
+//! that runs, through a tunnel opened for it (WARP's stack; Tor and the DNS tunnels as a chain is), or relayed by MHR. http and https,
+//! redirects followed as Go's client follows them (ten at most).
 
 use crate::chain::{Chain, Hop, Plan};
 use crate::https::Answer;
+use crate::inbound::Dial;
+use crate::relay::Target;
+use crate::url_test::Plain;
 use serde_json::Value;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Ask panels for share links. Advertising sing-box can drop VLESS over XHTTP before import.
 pub const SUBSCRIPTION_AGENT: &str = concat!("Jiyu/", env!("CARGO_PKG_VERSION"));
 
 /// The fetch routes, as the settings say them (WARP's also as its tunnel, `warp_masque`), and their names.
-pub const ROUTES: [(&str, &str); 6] = [("", "Direct"), ("fragment", "Fragment"), ("warp", "WARP"), ("tor", "Tor"), ("dnstt", "DNSTT"), ("mhr", "MHR")];
+pub const ROUTES: [(&str, &str); 7] = [("", "Direct"), ("proxy", "Proxy"), ("fragment", "Fragment"), ("warp", "WARP"), ("tor", "Tor"), ("dnstt", "DNSTT"), ("mhr", "MHR")];
 /// Where the settings have the config that the route `dnstt` runs: the app's, of the tunnel picked on its page.
 pub const TUNNEL: &str = "dnstt-config";
+
+/// How the connection that runs opens a stream; None: none runs.
+static LIVE: Mutex<Option<Dial>> = Mutex::new(None);
+
+/// The app says so of the connection it has, for the route `proxy`.
+pub fn set_live(dial: Option<Dial>) {
+    *LIVE.lock().unwrap() = dial;
+}
+
+pub fn live() -> Result<Dial, String> {
+    LIVE.lock().unwrap().clone().ok_or_else(|| "the VPN or proxy is off: connect first, or pick another route".into())
+}
+
+/// The streams of this process's own sockets, which a VPN on this system takes.
+pub fn sockets() -> Dial {
+    Arc::new(|host, port| Box::pin(async move { Ok(Box::new(crate::https::dial(&host, port).await.map_err(std::io::Error::other)?) as _) }))
+}
+
+/// The streams of the engine's proxy at `at` of the loopback, whose password that is.
+pub fn local_proxy(at: u16, password: Option<&str>) -> Result<Dial, String> {
+    let proxy = crate::socks::Client::new("5", if password.is_some() { "hiddify" } else { "" }, password.unwrap_or(""))?;
+    Ok(Arc::new(move |host, port| {
+        let proxy = proxy.clone();
+        Box::pin(async move {
+            let mut io = tokio::net::TcpStream::connect(("127.0.0.1", at)).await?;
+            let to = host.parse().map_or_else(|_| Target::Name(host, port), |ip: std::net::IpAddr| Target::Ip((ip, port).into()));
+            proxy.connect(&mut io, &to).await?;
+            Ok(Box::new(io) as _)
+        })
+    }))
+}
 
 /// How the request goes.
 pub enum Way<'a> {
     /// TCP from here, the TLS tricks' fragments on it (none: straight)
     Direct { hello: &'static crate::tls::Hello, tricks: &'a crate::fragment::Tricks },
+    /// through the connection that runs, as an app's request, the user's rules for it too
+    Live { dial: &'a Dial, hello: &'static crate::tls::Hello },
     /// through a tunnel's stack, its DNS asked for the name
     Over { stack: &'a crate::stack::Stack, hello: &'static crate::tls::Hello },
     /// out of a chain opened with these settings
@@ -31,13 +68,14 @@ pub enum Way<'a> {
 /// A fetch route of the core's settings, open.
 pub enum Route {
     Direct(crate::fragment::Tricks),
+    Live(Dial),
     Warp(crate::stack::Stack),
-    Tunnel(std::sync::Arc<Chain>, Value),
-    Mhr(std::sync::Arc<crate::mhr::Relay>),
+    Tunnel(Arc<Chain>, Value),
+    Mhr(Arc<crate::mhr::Relay>),
 }
 
 /// Boxed, as it comes back here: a chain with Argo in it asks a route for its list.
-fn tunnel<'a>(plan: &'a Plan, folder: &'a Path) -> std::pin::Pin<Box<dyn Future<Output = Result<std::sync::Arc<Chain>, String>> + Send + 'a>> {
+fn tunnel<'a>(plan: &'a Plan, folder: &'a Path) -> std::pin::Pin<Box<dyn Future<Output = Result<Arc<Chain>, String>> + Send + 'a>> {
     Box::pin(Chain::open(plan, crate::dns::Ways::plain(), folder, crate::chain::quiet()))
 }
 
@@ -46,6 +84,7 @@ impl Route {
     pub async fn open(core: &Value, mode: &str, warp: &Path) -> Result<Route, String> {
         Ok(match mode {
             "" | "direct" => Route::Direct(Default::default()),
+            "proxy" => Route::Live(live()?),
             "fragment" => Route::Direct(crate::fragment::Tricks::from_settings(core, true)?),
             "warp" | "warp_masque" => {
                 let mut store = crate::warp_link::Store::open(warp.to_path_buf());
@@ -65,12 +104,13 @@ impl Route {
         })
     }
 
-    /// `timeout`, and what a slow way takes beside: MHR scans for a front first, a DNS tunnel may carry 20 KB a second.
+    /// `timeout`, and what a slow way takes beside: MHR scans for a front first, a DNS tunnel may carry 20 KB a second, and the
+    /// connection that runs may be one.
     fn patience(&self, timeout: Duration) -> Duration {
         timeout + Duration::from_secs(match self {
             Route::Direct(_) | Route::Warp(_) => 0,
             Route::Mhr(_) => 40,
-            Route::Tunnel(..) => 90,
+            Route::Tunnel(..) | Route::Live(_) => 90,
         })
     }
 
@@ -79,6 +119,7 @@ impl Route {
         let hello = crate::tls::hello("chrome");
         let way = match self {
             Route::Direct(tricks) => Way::Direct { hello, tricks },
+            Route::Live(dial) => Way::Live { dial, hello },
             Route::Warp(stack) => Way::Over { stack, hello },
             Route::Tunnel(chain, settings) => Way::Through { exit: &chain.exit, settings, hello },
             Route::Mhr(relay) => Way::Mhr(relay),
@@ -103,6 +144,10 @@ impl Route {
                         None => crate::https::dial(&host, port).await?,
                     };
                     crate::https::exchange(tricks.wrap(tcp), &uri, &host, method, &headers, Some(request.body), hello).await
+                }
+                Route::Live(dial) => {
+                    let io = Plain(dial(host.clone(), port).await.map_err(|e| format!("{host}: {e}"))?);
+                    crate::https::exchange(io, &uri, &host, method, &headers, Some(request.body), hello).await
                 }
                 Route::Warp(stack) => {
                     let ip = stack.resolve(&host).await.map_err(|e| format!("DNS {host}: {e}"))?;
@@ -139,11 +184,15 @@ async fn once(way: &Way<'_>, url: &str, headers: &[(&str, String)], progress: cr
         return relayed(relay, request).await;
     }
     let (uri, https, host, port) = parts(url)?;
-    let (Way::Direct { hello, .. } | Way::Over { hello, .. } | Way::Through { hello, .. }) = way else { unreachable!("answered above") };
+    let (Way::Direct { hello, .. } | Way::Live { hello, .. } | Way::Over { hello, .. } | Way::Through { hello, .. }) = way else { unreachable!("answered above") };
     match way {
         Way::Direct { tricks, .. } => {
             let tcp = crate::https::dial(&host, port).await?;
             if https { answer(tricks.wrap(tcp), true, &uri, &host, headers, hello, progress).await } else { answer(tcp, false, &uri, &host, headers, hello, progress).await }
+        }
+        Way::Live { dial, .. } => {
+            let io = Plain(dial(host.clone(), port).await.map_err(|e| format!("{host}: {e}"))?);
+            answer(io, https, &uri, &host, headers, hello, progress).await
         }
         Way::Over { stack, .. } => {
             let ip = stack.resolve(&host).await.map_err(|e| e.to_string())?;
@@ -237,6 +286,30 @@ mod tests {
         let why = open(1).await.get(&url, &[], Duration::from_secs(5)).await.unwrap_err();
         assert!(why.contains("refused"), "{why}");
         assert!(Route::open(&Value::Null, "dnstt", &warp).await.is_err(), "no tunnel is picked");
+    }
+
+    #[tokio::test]
+    async fn proxy_goes_through_the_connection_that_runs() {
+        let (url, _) = crate::url_test::tests::site_and_proxy().await;
+        let ask = || async {
+            let route = Route::open(&Value::Null, "proxy", Path::new("")).await?;
+            route.get(&url, &[], Duration::from_secs(5)).await.map(|answer| answer.0)
+        };
+        assert!(ask().await.unwrap_err().contains("is off"));
+        set_live(Some(sockets()));
+        assert_eq!(ask().await, Ok(204));
+        // the engine's own listener, which asks for its password
+        let settings = serde_json::json!({"local-proxy-auth": true, "lan-sharing-password": "secret"});
+        let engine = crate::inbound::Listener::from_settings(&settings, false, false).unwrap().remove(0);
+        let port = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = port.local_addr().unwrap().port();
+        engine.serve(port, sockets(), Arc::new(|_, _| Box::pin(async { Err(std::io::Error::other("no UDP here")) })));
+        set_live(Some(local_proxy(at, Some("secret")).unwrap()));
+        assert_eq!(ask().await, Ok(204));
+        set_live(Some(local_proxy(at, None).unwrap()));
+        assert!(ask().await.unwrap_err().contains("wants a username"));
+        set_live(None);
+        assert!(ask().await.is_err());
     }
 
     /// `ROUTE=tor DATA=a folder` on the internet; `CORE=` settings, for the DNS tunnels' with `dnstt-config` in them.

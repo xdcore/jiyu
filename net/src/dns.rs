@@ -475,10 +475,13 @@ impl Client {
         if found.is_empty() { Err("the DNS gives no IPv6 address".into()) } else { Ok(found) }
     }
 
-    /// `name`'s ECH config, in its HTTPS record.
-    pub async fn ech(&self, name: &str) -> Result<Vec<u8>, String> {
-        let answer = self.ask(&crate::ech::query(name, 65, random_id())).await.map_err(|e| format!("ECH: {e}"))?;
-        crate::ech::from_answer(&answer).ok_or_else(|| format!("ECH: {name} has no ECH config in its HTTPS record"))
+    /// `name`'s ECH config, in its HTTPS record; None: there is none.
+    pub async fn ech(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
+        let answer = self.ask(&crate::ech::query(name, 65, random_id())).await?;
+        match (crate::ech::from_answer(&answer), answer[3] & 15) {
+            (None, code) if !matches!(code, 0 | 3) => Err(format!("{} refused the question (code {code})", self.server)),
+            (found, _) => Ok(found),
+        }
     }
 }
 
@@ -758,19 +761,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// Each way against the real 1.1.1.1 and others: `cargo test -p jiyu-net every_way -- --ignored --nocapture`
+    /// Each way against the real 1.1.1.1 and others, for an address and for Cloudflare's ECH key: `cargo test -p jiyu-net
+    /// every_way -- --ignored --nocapture`, `PAST_TUNNEL=1` past a running VPN
     #[tokio::test]
     #[ignore]
     async fn every_way_for_real() {
         let servers = ["1.1.1.1", "tcp://1.1.1.1", "tls://1.1.1.1", "https://1.1.1.1/dns-query", "h3://1.1.1.1/dns-query", "quic://dns.adguard-dns.com", "tls://dns.google", "local"];
         let ask = |text: &'static str| async move {
-            let dns = client(text.into(), Some(client("1.1.1.1".into(), None)));
+            let ways = if std::env::var_os("PAST_TUNNEL").is_some() { crate::argo::past_tunnel() } else { Ways::plain() };
+            let made = |text: &str, by| Client::new(Server::parse(text).unwrap(), ways.clone(), crate::tls::hello("chrome"), Tricks::default(), by);
+            let dns = made(text, Some(made("1.1.1.1", None)));
             let mut took = Vec::new();
             for _ in 0..3 {
                 let start = std::time::Instant::now();
                 took.push(dns.addresses("example.com").await.map(|_| start.elapsed().as_millis()));
             }
-            println!("{text}: {took:?}");
+            println!("{text}: {took:?}, ECH {:?}", crate::ech::shared(&[dns]).await.map(|key| key.list().len()));
         };
         futures_util::future::join_all(servers.map(ask)).await;
     }

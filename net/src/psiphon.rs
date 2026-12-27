@@ -9,6 +9,7 @@ mod tactics;
 mod udp;
 
 pub(crate) use edges::public;
+pub use edges::{CDNS, Cdn, scan};
 pub use entry::{LIST_URL, PROTOCOLS, REGIONS, Server, called, country, read_servers, server_entries, server_runs};
 
 use crate::chain::Hop;
@@ -214,6 +215,13 @@ struct Finder {
 }
 
 impl Finder {
+    fn new(place: Place, options: Options) -> Finder {
+        let mut pace = tokio::time::interval(edges::PACE);
+        // never a burst for the time that nothing was looked for
+        pace.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        Finder { place, options, failed: Mutex::default(), open: Mutex::default(), tactics: Mutex::default(), edges: Mutex::default(), posts: Mutex::default(), pace: pace.into(), looking: Default::default() }
+    }
+
     /// Takes note of what did not come up.
     fn count(&self, what: &dyn std::fmt::Display, e: &io::Error) {
         let mut failed = self.failed.lock().unwrap();
@@ -312,9 +320,9 @@ impl Finder {
             Some((ip, name)) => (SocketAddr::new(*ip, if plain { 80 } else { 443 }), name.clone()),
             None => (SocketAddr::new(s.ip.parse().map_err(other)?, s.port("meekserverport").ok_or_else(|| other("the server says no port for it"))?), self.name()),
         };
-        let fronts = [s.list("meekfrontinghosts"), vec![s.text("meekfrontinghost")]].concat();
+        let host = s.hosts().first().map(ToString::to_string).filter(|_| way.edge.is_some());
         let config = meek::Config {
-            host: if way.edge.is_some() { fronts[0].into() } else { name.clone() },
+            host: host.unwrap_or_else(|| name.clone()),
             key: s.text("meekobfuscatedkey").into(),
             public: s.text("meekcookieencryptionpublickey").into(),
             protocol: protocol.clone(),
@@ -466,7 +474,8 @@ impl Finder {
         let reached: Vec<_> = servers.iter().filter(|s| s.signed.is_some() && volunteers.iter().any(|p| s.runs(p))).cloned().collect();
         let all = [&straight[..], &fronted, &volunteers].concat();
         let kept = self.kept(&servers, &all);
-        kept.iter().filter_map(|w| w.edge.clone()).for_each(|edge| self.edges.lock().unwrap().push_back(edge));
+        // the brokers are looked for behind that CDN
+        kept.iter().filter(|w| w.server.cdn().name == CDNS[0].name).filter_map(|w| w.edge.clone()).for_each(|edge| self.edges.lock().unwrap().push_back(edge));
         // what worked last has no other before it
         let last = kept.first();
         let edges_first = straight.is_empty() || last.is_some_and(|w| w.edge.is_some());
@@ -595,7 +604,7 @@ impl Tunnel {
             // what its core in Go kept there, up to 9.9.37
             let _ = std::fs::remove_dir_all(folder.join("psiphon/ca.psiphon.PsiphonTunnel.tunnel-core"));
         }
-        let finder = Finder { place, options: Options::from_settings(settings, region)?, failed: Mutex::default(), open: Mutex::default(), tactics: Mutex::default(), edges: Mutex::default(), posts: Mutex::default(), pace: tokio::time::interval(edges::PACE).into(), looking: Default::default() };
+        let finder = Finder::new(place, Options::from_settings(settings, region)?);
         *finder.tactics.lock().unwrap() = tactics::Tactics::read(&finder.read(TACTICS));
         let finder = Arc::new(finder);
         finder.known()?;

@@ -82,6 +82,13 @@ impl Targets {
         Targets { ranges, total, skipped }
     }
 
+    pub(crate) fn has(&self, ip: Ipv4Addr) -> bool {
+        let ip = u32::from(ip);
+        let past = self.ranges.partition_point(|r| r.0 <= ip);
+        let Some(&(first, before)) = past.checked_sub(1).map(|i| &self.ranges[i]) else { return false };
+        u64::from(ip - first) < self.ranges.get(past).map_or(self.total, |r| r.1) - before
+    }
+
     pub(crate) fn at(&self, i: u64) -> Ipv4Addr {
         let (first, before) = self.ranges[self.ranges.partition_point(|r| r.1 <= i) - 1];
         Ipv4Addr::from((u64::from(first) + i - before) as u32)
@@ -538,7 +545,7 @@ mod tests {
         let targets = list.map_or_else(|_| Targets::iran(), |l| Targets::parse(&l));
         let scan = Scan { targets, count: 1000, passes: 1, most: 50, domain: DOMAIN.into(), known: vec![] };
         let (start, mut found) = (Instant::now(), Vec::new());
-        let udp = crate::argo::udp_past_tunnel();
+        let udp = crate::argo::past_tunnel().udp;
         let end = scan.run(&udp, |e| if let Event::Found(r) = e { found.push(r) }).await;
         found.sort_by_key(rank);
         println!("{end:?}: {} found of {} asked in {:?}, {} carry large answers; the best {:?}", found.len(), scan.total(), start.elapsed(),

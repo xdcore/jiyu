@@ -3,6 +3,7 @@
 //! that answers first, a sign-in there for the tunnel's UUID, then VMess over TLS with WebSocket (A) or
 //! gRPC (B), and the session's keepalives and goodbye through the tunnel.
 
+use crate::ech::Key;
 use crate::fragment::Tricks;
 use crate::mhr::Dial;
 use crate::tls::Hello;
@@ -18,7 +19,6 @@ use std::future::Future;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -348,25 +348,41 @@ impl std::fmt::Display for Refused {
     }
 }
 
-pub type Lookup = Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<Vec<IpAddr>, String>> + Send>> + Send + Sync>;
-
 /// How a process reaches Argo's servers: its sockets and its DNS.
 #[derive(Clone)]
 pub struct Reach {
     pub dial: Dial,
-    pub lookup: Lookup,
+    pub servers: [Arc<crate::dns::Client>; 2],
 }
 
 impl Reach {
-    /// An app's own sockets, past a tunnel that runs: bound to the network's interface (as the core's
-    /// tests), the names asked of the settings' DNS.
-    pub fn past_tunnel(core: &Value) -> Reach {
-        Reach::by(core, default_interface())
+    /// On an app's own sockets, past a tunnel that runs.
+    pub fn past_tunnel(core: &Value) -> Result<Reach, String> {
+        Reach::over(core, past_tunnel())
     }
 
-    fn by(core: &Value, interface: Option<String>) -> Reach {
-        let to = interface.clone();
-        let dial: Dial = Arc::new(move |address| {
+    /// On sockets of `ways`.
+    pub fn over(core: &Value, ways: crate::dns::Ways) -> Result<Reach, String> {
+        // the remote server first, as the core: the direct one, the network's own, may answer with a filter's
+        let [direct, remote] = crate::dns::Client::both(core, &ways)?;
+        Ok(Reach { dial: ways.tcp, servers: [remote, direct] })
+    }
+}
+
+/// An app's own sockets, past a tunnel that runs: bound to the network's interface (as the core's tests).
+pub fn past_tunnel() -> crate::dns::Ways {
+    let interface = default_interface();
+    let to = interface.clone();
+    crate::dns::Ways {
+        udp: Arc::new(move |server| {
+            let socket = (crate::dns::Ways::plain().udp)(server)?;
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if let Some(i) = &interface {
+                let _ = socket.bind_device(Some(i.as_bytes()));
+            }
+            Ok(socket)
+        }),
+        tcp: Arc::new(move |address| {
             let interface = to.clone();
             Box::pin(async move {
                 let socket = if address.is_ipv4() { tokio::net::TcpSocket::new_v4()? } else { tokio::net::TcpSocket::new_v6()? };
@@ -377,37 +393,8 @@ impl Reach {
                 let _ = socket.set_nodelay(true);
                 tokio::time::timeout(Duration::from_secs(5), socket.connect(address)).await.map_err(|_| std::io::Error::other("TCP connect timed out"))?
             })
-        });
-        Reach::over(core, crate::dns::Ways { udp: udp_by(interface), tcp: dial })
+        }),
     }
-
-    /// On sockets of `ways`.
-    pub fn over(core: &Value, ways: crate::dns::Ways) -> Reach {
-        // the remote server first, as the core: the direct one, the network's own, may answer with a filter's
-        let servers = crate::dns::Client::both(core, &ways).map(|[direct, remote]| [remote, direct]);
-        let dial = ways.tcp;
-        let lookup: Lookup = Arc::new(move |name| {
-            let servers = servers.clone();
-            Box::pin(async move { crate::dns::lookup(&servers?, &name).await })
-        });
-        Reach { dial, lookup }
-    }
-}
-
-/// An app's own UDP sockets, past a tunnel that runs.
-pub fn udp_past_tunnel() -> crate::dns::Udp {
-    udp_by(default_interface())
-}
-
-fn udp_by(interface: Option<String>) -> crate::dns::Udp {
-    Arc::new(move |server| {
-        let socket = (crate::dns::Ways::plain().udp)(server)?;
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        if let Some(i) = &interface {
-            let _ = socket.bind_device(Some(i.as_bytes()));
-        }
-        Ok(socket)
-    })
 }
 
 /// The interface of the main table's default route: a tunnel's is in a table of its own.
@@ -439,6 +426,8 @@ pub struct Options {
     fetch: String,
     hello: &'static Hello,
     tricks: Tricks,
+    /// the settings want ECH
+    ech: bool,
     /// the core's settings, for the fetch route
     core: Arc<Value>,
 }
@@ -454,9 +443,14 @@ impl Options {
     pub fn from_settings(s: &Value) -> Result<Options, String> {
         let a = &s["argo"];
         let text = |k: &str| a[k].as_str().unwrap_or("").to_string();
-        let mut tricks = Tricks::from_settings(s, false)?;
-        if a["spoof"] == true {
+        let ech = s["tls-tricks"]["enable-ech"] == true;
+        let with = s["tls-tricks"]["ech-with"].as_str().filter(|_| ech).unwrap_or("");
+        let mut tricks = Tricks::from_settings(s, with == "fragment")?;
+        if a["spoof"] == true || with == "spoof" {
             tricks.spoof = crate::spoof::Spoof::from_settings(s)?;
+            if with == "spoof" && tricks.spoof.is_none() {
+                return Err("ECH is combined with the spoof: turn that on in Settings > Spoof".into());
+            }
         }
         let o = Options {
             network: text("network"),
@@ -476,14 +470,33 @@ impl Options {
             fetch: a["fetch"]["mode"].as_str().unwrap_or("").into(),
             hello: crate::tls::hello(s["tls-fingerprint"].as_str().unwrap_or("")),
             tricks,
+            ech,
             core: Arc::new(s.clone()),
         };
+        if o.ech {
+            o.hello.takes_ech()?;
+        }
         match o.network.as_str() {
             "bridge" => parse_bridge(&o.bridge, "", BRIDGE_KEY).map(|_| ()).map_err(|e| format!("Argo: {e}"))?,
             "falcon" if o.domain.trim().is_empty() => return Err("Argo: set your domain in Settings > Argo".into()),
             _ => {}
         }
         Ok(o)
+    }
+
+    /// What its servers' names are hidden with, as they are all at Cloudflare.
+    async fn key(&self, reach: &Reach) -> Result<Option<Key>, String> {
+        if self.ech { crate::ech::shared(&reach.servers).await.map(Some) } else { Ok(None) }
+    }
+
+    /// The same, and where DNS does not give it over the fetch route: another connection's then, for this one.
+    async fn key_or_fetched(&self, reach: &Reach, warp: &Path) -> Result<Option<Key>, String> {
+        let why = match self.key(reach).await {
+            Ok(key) => return Ok(key),
+            Err(e) => e,
+        };
+        let fetched = async { crate::ech::fetched(&crate::fetch::Route::open(&self.core, &self.fetch, warp).await?).await };
+        fetched.await.map(Some).map_err(|e| format!("{why}. Nor did Argo's download route: {e}"))
     }
 
     /// Whether only root's process can connect.
@@ -549,11 +562,11 @@ where
 /// A WebSocket opened at the server's root under its own name, as the app looks for a server: the address
 /// of the first that upgrades. All its addresses at once: a filter can hold some of a CDN's and let
 /// the others through.
-async fn probe(o: &Options, reach: &Reach, server: &Conn) -> Result<IpAddr, String> {
+async fn probe(o: &Options, reach: &Reach, key: &Option<Key>, server: &Conn) -> Result<IpAddr, String> {
     let ask = async {
         let addresses = match server.ip.or_else(|| server.server.parse().ok()) {
             Some(ip) => vec![ip],
-            None => (reach.lookup)(server.server.clone()).await?,
+            None => crate::dns::lookup(&reach.servers, &server.server).await?,
         };
         let addresses: Vec<IpAddr> = addresses.into_iter().filter(IpAddr::is_ipv4).collect();
         if addresses.is_empty() {
@@ -561,7 +574,7 @@ async fn probe(o: &Options, reach: &Reach, server: &Conn) -> Result<IpAddr, Stri
         }
         let at_once = addresses.len();
         first(addresses, at_once, |ip| async move {
-            let tls = Tls { server_name: server.server.clone(), insecure: false, hello: o.hello, tricks: o.tricks.clone(), ech: None, reality: None, pins: vec![] };
+            let tls = Tls { server_name: server.server.clone(), insecure: false, hello: o.hello, tricks: o.tricks.clone(), ech: key.clone(), reality: None, pins: vec![] };
             let host = if server.port == 443 { server.server.clone() } else { format!("{}:{}", server.server, server.port) };
             let way = Outbound::new(vec![SocketAddr::new(ip, server.port)], Some(tls), Transport::WebSocket { path: "/".into(), host, headers: vec![], early: None }, reach.dial.clone());
             way.open().await.map(|_| ip).map_err(|e| e.to_string())
@@ -572,9 +585,9 @@ async fn probe(o: &Options, reach: &Reach, server: &Conn) -> Result<IpAddr, Stri
 }
 
 /// Signs in at the first of `servers` that answers.
-async fn sign_in(o: &Options, reach: &Reach, servers: Vec<Conn>) -> Result<Session, String> {
+async fn sign_in(o: &Options, reach: &Reach, key: &Option<Key>, servers: Vec<Conn>) -> Result<Session, String> {
     let mut conn = first(servers, PROBES, |mut server| async move {
-        match probe(o, reach, &server).await {
+        match probe(o, reach, key, &server).await {
             Ok(ip) => {
                 server.ip = Some(ip);
                 Ok(server)
@@ -587,8 +600,8 @@ async fn sign_in(o: &Options, reach: &Reach, servers: Vec<Conn>) -> Result<Sessi
     conn.prepare(o.grpc)?;
     let mut why = String::new();
     for _ in 0..SIGN_INS {
-        match tokio::time::timeout(SIGN_IN, authenticate(o, reach, &mut conn, AUTH_KEY, false)).await {
-            Ok(Ok(())) => return Session::new(o, reach, conn),
+        match tokio::time::timeout(SIGN_IN, authenticate(o, reach, key, &mut conn, AUTH_KEY, false)).await {
+            Ok(Ok(())) => return Session::new(o, reach, key, conn),
             Ok(Err(e)) => why = e,
             Err(_) => why = "no answer in 20 s".into(),
         }
@@ -597,13 +610,14 @@ async fn sign_in(o: &Options, reach: &Reach, servers: Vec<Conn>) -> Result<Sessi
 }
 
 /// The sign-in's exchange, in the tunnel's own TLS: its hello, its ALPN, its fragments.
-async fn authenticate(o: &Options, reach: &Reach, conn: &mut Conn, auth_key: &str, insecure: bool) -> Result<(), String> {
+async fn authenticate(o: &Options, reach: &Reach, key: &Option<Key>, conn: &mut Conn, auth_key: &str, insecure: bool) -> Result<(), String> {
     let auth = Auth::new(conn.grpc, auth_key)?;
     let ip = conn.ip.ok_or("the server's address is not known")?;
     let tcp = (reach.dial)(SocketAddr::new(ip, conn.port)).await.map_err(|e| e.to_string())?;
     let alpn: &[u8] = if conn.grpc { b"\x02h2" } else { b"\x08http/1.1" };
     let tcp = o.tricks.begin(tcp, o.hello).await.map_err(|e| e.to_string())?;
-    let tls = crate::tls::connect_alpn(tcp, &conn.host, o.hello, insecure, Some(alpn), None).await.map_err(|e| e.to_string())?;
+    let ech = key.as_ref().map(Key::list);
+    let tls = crate::tls::connect_alpn(tcp, &conn.host, o.hello, insecure, Some(alpn), ech.as_deref()).await.map_err(|e| e.to_string())?;
     let h2 = tls.ssl().selected_alpn_protocol() == Some(b"h2");
     let body = get(tls, h2, conn, &auth.header).await?;
     auth.open(std::str::from_utf8(&body).map_err(|e| e.to_string())?, conn)
@@ -628,9 +642,9 @@ pub struct Session {
 }
 
 impl Session {
-    fn new(o: &Options, reach: &Reach, conn: Conn) -> Result<Session, String> {
+    fn new(o: &Options, reach: &Reach, key: &Option<Key>, conn: Conn) -> Result<Session, String> {
         let ip = conn.ip.ok_or("the server's address is not known")?;
-        let tls = Tls { server_name: conn.host.clone(), insecure: false, hello: o.hello, tricks: o.tricks.clone(), ech: None, reality: None, pins: vec![] };
+        let tls = Tls { server_name: conn.host.clone(), insecure: false, hello: o.hello, tricks: o.tricks.clone(), ech: key.clone(), reality: None, pins: vec![] };
         let transport = if conn.grpc {
             Transport::Grpc { service: conn.grpc_service.clone() }
         } else {
@@ -748,7 +762,8 @@ pub struct Files {
 /// none yet, or when nothing in it worked.
 pub async fn connect(o: &Options, reach: &Reach, files: &Files) -> Result<Arc<Session>, String> {
     let all = async {
-        let try_list = async |remote: &Remote| sign_in(o, reach, o.servers(remote)?).await;
+        let key = o.key_or_fetched(reach, &files.warp).await?;
+        let try_list = async |remote: &Remote| sign_in(o, reach, &key, o.servers(remote)?).await;
         let (mut at_least, mut failed) = (1, None);
         if let Some(kept) = saved(o, &files.list) {
             match try_list(&kept).await {
@@ -782,10 +797,12 @@ pub async fn delay(o: &Options, reach: &Reach, remote: &Remote, server: &str, ur
     record.ip = o.ip;
     // its servers close port 80
     let url = if url.is_empty() { "https://1.1.1.1".into() } else { url.replacen("http://", "https://", 1) };
+    // shortcut: a test asks DNS alone, as each would open a fetch route of its own; share one key among them if DNS fails often
+    let key = o.key(reach).await.map_err(|e| format!("Argo: {e}"))?;
     let mut why = String::new();
     // one lost handshake is no dead server
     for _ in 0..2 {
-        let session = match sign_in(o, reach, vec![record.clone()]).await {
+        let session = match sign_in(o, reach, &key, vec![record.clone()]).await {
             Ok(session) => Arc::new(session),
             Err(e) => {
                 why = e;
@@ -812,6 +829,7 @@ pub async fn delay(o: &Options, reach: &Reach, remote: &Remote, server: &str, ur
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::pin::Pin;
     use btls::ec::{EcGroup, EcKey};
     use btls::nid::Nid;
     use btls::pkey::Private;
@@ -884,23 +902,18 @@ mod tests {
         let mut server = o.servers(&remote).unwrap().remove(0);
         server.prepare(false).unwrap();
         assert_eq!((&*server.server, &*server.host), ("falcon.test", "falcon.test"));
-        let reach = Reach {
-            lookup: Arc::new(|_| panic!("unexpected DNS lookup")),
-            dial: Arc::new(|addr| Box::pin(async move {
+        // no socket for DNS: an address that is set needs none
+        let ways = crate::dns::Ways {
+            udp: Arc::new(|_| Err(std::io::Error::other("DNS called"))),
+            tcp: Arc::new(|addr| Box::pin(async move {
                 assert_eq!(addr, "192.0.2.7:8443".parse::<SocketAddr>().unwrap());
                 Err(std::io::Error::other("stop before TLS"))
             })),
         };
-        assert!(probe(&o, &reach, &server).await.unwrap_err().contains("stop before TLS"));
+        let reach = Reach::over(&Value::Null, ways).unwrap();
+        assert!(probe(&o, &reach, &None, &server).await.unwrap_err().contains("stop before TLS"));
         let auto = settings("falcon", " ").unwrap();
-        let reach = Reach {
-            lookup: Arc::new(|name| Box::pin(async move {
-                assert_eq!(name, "falcon.test");
-                Err("DNS called".into())
-            })),
-            ..reach
-        };
-        assert_eq!(probe(&auto, &reach, &auto.servers(&remote).unwrap()[0]).await.unwrap_err(), "DNS called");
+        assert!(probe(&auto, &reach, &None, &auto.servers(&remote).unwrap()[0]).await.unwrap_err().contains("DNS called"));
         for bad in ["example.com", "::1", "192.0.2.7:443"] {
             assert!(settings("falcon", bad).is_err() && settings("public", bad).is_err());
         }
@@ -912,6 +925,32 @@ mod tests {
             let o = spoofed(on, ticked, ip);
             assert_eq!((o.tricks.spoof.is_some(), o.servers(&remote).unwrap()[0].ip), (on && ticked, goes.map(|ip| ip.parse().unwrap())));
         }
+    }
+
+    #[tokio::test]
+    async fn ech_alone_or_with_a_trick() {
+        use crate::fragment::Hello as Cut;
+        let settings = |fingerprint: &str, with: &str, spoof: bool| serde_json::json!({
+            "tls-fingerprint": fingerprint, "spoof": {"enabled": spoof, "domain": "let.through"}, "argo": {"network": "public"},
+            "tls-tricks": {"enable-ech": true, "ech-with": with, "fragment-size": "1-3"},
+        });
+        let cut = |o: &Options| (o.ech, o.tricks.hello != Cut::Off, o.tricks.spoof.is_some());
+        for (with, wanted) in [("", (true, false, false)), ("fragment", (true, true, false)), ("spoof", (true, false, true))] {
+            assert_eq!(cut(&Options::from_settings(&settings("hellochrome_120", with, true)).unwrap()), wanted, "{with}");
+        }
+        assert!(Options::from_settings(&settings("", "spoof", false)).unwrap_err().contains("Settings > Spoof"));
+        assert!(Options::from_settings(&settings("hellofirefox_105", "", false)).unwrap_err().contains("the fingerprint firefox 105 has none"));
+        // off, nothing of it counts
+        let mut off = settings("hellofirefox_105", "fragment", false);
+        off["tls-tricks"]["enable-ech"] = false.into();
+        assert_eq!(cut(&Options::from_settings(&off).unwrap()), (false, false, false));
+        // DNS that does not answer, and then a route that is off: both are said
+        let ways = crate::dns::Ways { udp: Arc::new(|_| Err(std::io::Error::other("no DNS here"))), tcp: crate::mhr::plain_dial() };
+        let mut s = settings("", "", false);
+        s["argo"]["fetch"]["mode"] = "nowhere".into();
+        let o = Options::from_settings(&s).unwrap();
+        let why = o.key_or_fetched(&Reach::over(&s, ways).unwrap(), Path::new("")).await.err().unwrap();
+        assert!(why.starts_with("ECH: DNS did not give its key: ") && why.contains("no DNS here") && why.ends_with("the fetch route nowhere"), "{why}");
     }
 
     #[test]
@@ -1011,13 +1050,13 @@ mod tests {
                 }
             }
         });
-        let reach = Reach { dial: crate::mhr::plain_dial(), lookup: Arc::new(|_| Box::pin(async { Err("not asked".into()) })) };
+        let reach = Reach::over(&Value::Null, crate::dns::Ways::plain()).unwrap();
         for grpc in [false, true] {
             let mut conn = Conn { server: "localhost".into(), port, ip: Some("127.0.0.1".parse().unwrap()), ..Default::default() };
             conn.prepare(grpc).unwrap();
-            authenticate(&options("public"), &reach, &mut conn, &auth_key, true).await.unwrap();
+            authenticate(&options("public"), &reach, &None, &mut conn, &auth_key, true).await.unwrap();
             assert_eq!((conn.token.as_str(), conn.host.as_str(), header(&conn.headers, "X")), ("tok", "localhost", "1"));
-            let session = Session::new(&options("public"), &reach, conn).unwrap();
+            let session = Session::new(&options("public"), &reach, &None, conn).unwrap();
             let wanted = if grpc {
                 Transport::Grpc { service: "svc".into() }
             } else {
@@ -1048,6 +1087,7 @@ mod tests {
     #[ignore]
     async fn argo_live() {
         let var = |k: &str, or: &str| std::env::var(k).unwrap_or(or.into());
+        let reach = |s: &Value| Reach::over(s, if std::env::var_os("PAST_TUNNEL").is_some() { past_tunnel() } else { crate::dns::Ways::plain() }).unwrap();
         let dir = std::env::temp_dir().join(format!("jiyu-argo-{}", std::process::id()));
         let files = Files { list: dir.join("argo_server_list"), warp: dir.join("warp.json") };
         for protocol in ["A", "B"] {
@@ -1059,12 +1099,12 @@ mod tests {
             // the Spoof page's values: the ttl mode, which needs no root
             if let Ok(spoof) = std::env::var("SPOOF") {
                 (s["spoof"], s["argo"]["spoof"]) = (serde_json::from_str(&spoof).unwrap(), true.into());
-let (ttl, says) = crate::spoof::test(&s, &Reach::by(&s, std::env::var("PAST_TUNNEL").ok().and_then(|_| default_interface()))).await.unwrap();
+                let (ttl, says) = crate::spoof::test(&s, &reach(&s)).await.unwrap();
                 println!("{protocol}: {says}");
                 s["spoof"]["ttl"] = ttl.to_string().into();
             }
             let o = Options::from_settings(&s).unwrap();
-            let reach = Reach::by(&s, std::env::var("PAST_TUNNEL").ok().and_then(|_| default_interface()));
+            let reach = reach(&s);
             let start = Instant::now();
             let session = connect(&o, &reach, &files).await.unwrap_or_else(|e| panic!("{protocol}: {e}"));
             println!("{protocol}: signed in after {} ms", start.elapsed().as_millis());
@@ -1085,7 +1125,7 @@ let (ttl, says) = crate::spoof::test(&s, &Reach::by(&s, std::env::var("PAST_TUNN
         // a server of the list tested, as the app's page does
         let remote = Remote::parse(&std::fs::read_to_string(&files.list).unwrap()).unwrap();
         let o = Options::from_settings(&serde_json::json!({"argo": {"network": "public"}, "region": var("REGION", "ir")})).unwrap();
-        let reach = Reach::by(&serde_json::json!({"remote-dns-address": "1.1.1.1"}), None);
+        let reach = Reach::over(&serde_json::json!({"remote-dns-address": "1.1.1.1"}), crate::dns::Ways::plain()).unwrap();
         let servers = remote.servers(&o.region);
         println!("{} servers; tests of three: {:?}", servers.len(), futures_util::future::join_all(servers.iter().take(3).map(|s| delay(&o, &reach, &remote, &s.server, "http://cp.cloudflare.com"))).await);
         tokio::time::sleep(Duration::from_secs(3)).await;

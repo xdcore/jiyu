@@ -15,7 +15,7 @@ async fn main() {
     let entries: Vec<&str> = ask["entries"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     std::fs::write(data.join("servers"), entries.join("\n")).unwrap();
     // PAST_TUNNEL=1: past a VPN that runs, as a connect goes
-    let past = || dns::Ways { udp: argo::udp_past_tunnel(), tcp: argo::Reach::past_tunnel(&settings).dial };
+    let past = || argo::past_tunnel();
     let ways = std::env::var_os("PAST_TUNNEL").map_or_else(dns::Ways::plain, |_| past());
     let place = psiphon::Place { hop: chain::Hop::direct(ways.clone()), servers: dns::Client::both(&settings, &ways).unwrap(), data: Some(data), nested: false, log: Arc::new(|_, says| if std::env::var_os("TRACE").is_some() { eprintln!("{says}") }) };
     let tunnel = psiphon::Tunnel::open(&settings, None, place).await.unwrap();

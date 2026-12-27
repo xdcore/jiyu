@@ -154,6 +154,14 @@ pub fn hello(name: &str) -> &'static Hello {
     find(name).or_else(|| find(auto)).expect("Auto's hello is in HELLOS")
 }
 
+impl Hello {
+    /// Err: the browser has no ECH, so no hello of its can carry one.
+    pub fn takes_ech(&self) -> Result<(), String> {
+        let name = self.name.trim_start_matches("hello").replace('_', " ");
+        self.ech.map(drop).ok_or(format!("ECH: the fingerprint {name} has none. Pick a newer one or Auto in Settings > uTLS, or turn ECH off"))
+    }
+}
+
 struct Brotli;
 struct Zlib;
 struct Zstd;
@@ -337,10 +345,19 @@ async fn handshake<S>(stream: S, server_name: &str, h: &Hello, verify: Verify, i
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
 {
-    let ssl = ssl(server_name, h, verify, identity, false, ech, None)?;
+    shake(ssl(server_name, h, verify, identity, false, ech, None)?, stream).await
+}
+
+async fn shake<S>(ssl: btls::ssl::Ssl, stream: S) -> io::Result<TlsStream<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
+{
     let mut tls = TlsStream::new(ssl, stream).map_err(other)?;
-    Pin::new(&mut tls).connect().await.map_err(other)?;
-    Ok(tls)
+    match Pin::new(&mut tls).connect().await {
+        Ok(()) => Ok(tls),
+        Err(e) if ech_rejected(&e) => Err(io::Error::other(EchRejected(tls.ssl().get_ech_retry_configs().map(<[u8]>::to_vec)))),
+        Err(e) => Err(other(e)),
+    }
 }
 
 /// A QUIC handshake's TLS as `hello` (crate::quic drives it): TLS 1.3 only, ALPN h3, no ALPS (h2's) or
@@ -369,7 +386,7 @@ pub fn quic_ssl_as(tls: &crate::v2ray::Tls, alpn: &[u8], named: bool) -> io::Res
         t if t.insecure => Verify::Nothing,
         _ => Verify::Roots,
     };
-    let made = ssl(&tls.server_name, tls.hello, verify, None, true, tls.ech.as_deref(), Some(alpn))?;
+    let made = ssl(&tls.server_name, tls.hello, verify, None, true, tls.ech.as_ref().map(crate::ech::Key::list).as_deref(), Some(alpn))?;
     if !named {
         // SAFETY: an SSL of ours; no name is sent, the certificate's is still checked
         unsafe { btls_sys::SSL_set_tlsext_host_name(made.as_ptr(), std::ptr::null()) };
@@ -384,7 +401,7 @@ pub(crate) fn proxy_ssl(tls: &crate::v2ray::Tls) -> io::Result<btls::ssl::Ssl> {
         t if t.insecure => Verify::Nothing,
         _ => Verify::Roots,
     };
-    ssl(&tls.server_name, tls.hello, verify, None, false, tls.ech.as_deref(), None)
+    ssl(&tls.server_name, tls.hello, verify, None, false, tls.ech.as_ref().map(crate::ech::Key::list).as_deref(), None)
 }
 
 /// connect's handshake offering only HTTP/1.1 in its ALPN: a server that would take h2 speaks 1.1.
@@ -402,10 +419,7 @@ pub async fn connect_alpn<S>(stream: S, server_name: &str, hello: &Hello, insecu
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
 {
-    let ssl = ssl(server_name, hello, if insecure { Verify::Nothing } else { Verify::Roots }, None, false, ech, alpn)?;
-    let mut tls = TlsStream::new(ssl, stream).map_err(other)?;
-    Pin::new(&mut tls).connect().await.map_err(other)?;
-    Ok(tls)
+    shake(ssl(server_name, hello, if insecure { Verify::Nothing } else { Verify::Roots }, None, false, ech, alpn)?, stream).await
 }
 
 /// One whose certificate is of `named`, whatever name the hello has.
@@ -413,9 +427,7 @@ pub(crate) async fn connect_named<S>(stream: S, server_name: &str, named: &str, 
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
 {
-    let mut tls = TlsStream::new(ssl(server_name, hello, Verify::Named(named.into()), None, false, None, alpn)?, stream).map_err(other)?;
-    Pin::new(&mut tls).connect().await.map_err(other)?;
-    Ok(tls)
+    shake(ssl(server_name, hello, Verify::Named(named.into()), None, false, None, alpn)?, stream).await
 }
 
 /// A handshake's TLS as `hello`, its certificate for the caller to check (crate::reality).
@@ -439,6 +451,23 @@ pub(crate) fn client_hello(server_name: &str, hello: &Hello) -> io::Result<Vec<u
     let n = tokio::io::AsyncReadExt::read(&mut far, &mut record).now_or_never().ok_or_else(|| other("no ClientHello"))??;
     record.truncate(n);
     Ok(record)
+}
+
+/// The server took no ECH from the config offered; with the configs it has now, where it told them.
+#[derive(Debug)]
+struct EchRejected(Option<Vec<u8>>);
+
+impl std::fmt::Display for EchRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ECH: the server refused it (ECH_REJECTED)")
+    }
+}
+
+impl std::error::Error for EchRejected {}
+
+/// The ECH configs that a server which refused the one offered has now: the caller tries again with them.
+pub(crate) fn ech_now(e: &io::Error) -> Option<&Vec<u8>> {
+    e.get_ref()?.downcast_ref::<EchRejected>()?.0.as_ref()
 }
 
 /// The server took no ECH from the config offered (BoringSSL's ECH_REJECTED): the caller tries without.

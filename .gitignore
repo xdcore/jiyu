@@ -4,3 +4,7 @@
 /net/src/psiphon/server_list
 /net/src/psiphon/tactics
 net/src/tor/built_in
+
+# Local only: SlipNet's key, and build/, the backups, the owner's notes and the tests' servers (see AGENTS.md)
+/.env
+/build/

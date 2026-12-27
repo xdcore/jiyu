@@ -55,10 +55,16 @@ pub fn parse(body: &str) -> Result<Vec<Value>, String> {
     Ok(list)
 }
 
+/// Whether it is a subscription's link, to be downloaded.
+pub fn is_link(input: &str) -> bool {
+    let input = input.trim();
+    !input.contains('\n') && (input.starts_with("https://") || input.starts_with("http://"))
+}
+
 /// `mode`: the fetch route a subscription is downloaded by, with these settings, ready for it, and the app's folder.
 pub async fn import(input: String, mode: &str, settings: Value, data: &Path) -> Result<(String, Vec<Value>), String> {
     let input = input.trim();
-    if !input.contains('\n') && (input.starts_with("https://") || input.starts_with("http://")) {
+    if is_link(input) {
         let headers = [("user-agent", fetch::SUBSCRIPTION_AGENT.to_owned()), ("accept", "*/*".into())];
         let name = fetch::ROUTES.iter().rev().find(|r| mode.starts_with(r.0)).map_or("Direct", |r| r.1);
         let route = fetch::Route::open(&settings, mode, &data.join("warp.json")).await.map_err(|e| format!("{name}: {e}"))?;

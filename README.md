@@ -11,8 +11,8 @@ Chocolate4U's rule-sets downloaded by the app), UDP noise and MHR settings. A pr
 one by one, as in v2rayNG: one is picked, edited on its own page (a field for each of its protocol's options, the
 transport's, TLS's and AmneziaWG's), and only it runs when connected.
 Subscriptions show their traffic and days left, and download with their own user agent (Linux) through
-Direct, Fragment, WARP, Tor, DNSTT or MHR. Argo's and Psiphon's server lists and Proton's API take the same routes: Tor's
-goes by the settings of its page, DNSTT's by the tunnel picked on its own.
+Direct, Proxy, Fragment, WARP, Tor, DNSTT or MHR. Argo's and Psiphon's server lists and Proton's API take the same routes: Tor's
+goes by the settings of its page, DNSTT's by the tunnel picked on its own, and Proxy through Jiyu's own connection, only while that is on.
 
 ## The engine
 
@@ -34,6 +34,7 @@ In `service/src/wg/` and the crate `net/`, which Android shares:
 - AmneziaWG 1 to 3 (without its I1 to I5 where a filter drops what they look like), WireGuard with several peers,
   `warp://` and `masque://` links, OpenVPN
 - one config through another (`detour`), as many as there are
+- Argo with ECH, Settings > Fragment: the filter sees `cloudflare-ech.com`; alone, or with the ClientHello cut or a spoof before it
 - Argo past an SNI spoof, Settings > Spoof: SEQ, TTL, timestamp, old ACK or no ACK flag on Linux, TTL on Android
 
 ### URL test
@@ -113,10 +114,11 @@ stack. Client certificates and keys are inline. Static-key mode and OpenVPN
 server profiles are unsupported.
 
 Psiphon (`net/src/psiphon.rs`) tries many servers and ways at once, 10 a second, and keeps the first that connects:
-SSH, OSSH, TLS-OSSH, Shadowsocks, QUIC and meek straight to a server, and meek through Akamai where the servers' own
+SSH, OSSH, TLS-OSSH, Shadowsocks, QUIC and meek straight to a server, and meek through Akamai, Fastly or Cloudflare where the servers' own
 addresses are blocked, through a volunteer's device (Conduit) or by an address where nothing is (Conjure). What its servers
 say of the network (tactics) decides which of them come first. For the CDN the edges come from DNS, by the names the servers' entries say, and the TLS says the name
-of another site there that the filter lets through; Settings > Psiphon takes an SNI and addresses of your own instead. UDP goes
+of another site there that the filter lets through; Settings > Psiphon takes an SNI and addresses of your own instead, and scans
+a CDN's official ranges for addresses that work under that SNI. UDP goes
 over a channel that its servers have for it (`net/src/psiphon/udp.rs`; seven of eight tried carried it), but for QUIC, which is
 refused so that apps take TCP at once.
 
@@ -217,7 +219,8 @@ open and quiet, then closed, twice: 38 then 20 MB, 21 then 17 MB (0.9.7.1: 84, 8
 
 ## Build and run
 
-Needs Rust (stable), `protoc`, and three public files that are not in git:
+Needs Rust (stable), `protoc` with its own `.proto` files and fontconfig's headers (Ubuntu's `protobuf-compiler`,
+`libprotobuf-dev` and `libfontconfig-dev`), and three public files that are not in git:
 
 - `net/src/psiphon/server_list`, Psiphon's servers: `curl -fL -o net/src/psiphon/server_list https://s3.amazonaws.com//psiphon/web/mjr4-p23r-puwl/server_list_compressed`
 - `net/src/psiphon/tactics`, what they say of a network: `psiphon/tactics.json` in the data folder of a Jiyu that has connected, as zlib
@@ -234,3 +237,10 @@ password); without it, Jiyu asks for the password at the first connect.
 cargo build --release
 ./target/release/jiyu
 ```
+
+GitHub builds the `.deb` and the APK too: **Actions > Build > Run workflow**, or a tag such as `v1.0.0`. Both are then under
+the run's Artifacts for 14 days (`.github/workflows/build.yml`).
+
+## Authors
+
+XD and Claude.

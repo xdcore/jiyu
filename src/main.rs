@@ -2,6 +2,8 @@ mod argo;
 mod captcha;
 mod configs;
 mod core;
+mod countries;
+mod edges;
 mod fetch;
 mod form;
 mod logs;
@@ -28,9 +30,12 @@ use traffic_format::{size, speed};
 use crate::core::hcommon::Empty;
 use crate::core::hcore::{ConnectionInfo, CoreStates, LogRequest};
 use crate::core::{Core, ServiceClient};
+use futures_util::StreamExt;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use tokio::task::JoinHandle;
@@ -83,15 +88,10 @@ fn main() -> Result<(), slint::PlatformError> {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio runtime");
     let _rt = rt.enter();
     // one Jiyu per user: a second start shows the first one's window and quits
-    let socket = dirs::runtime_dir().unwrap_or_else(std::env::temp_dir).join("jiyu.sock");
-    if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
-        return Ok(());
-    }
-    let _ = std::fs::remove_file(&socket); // left by a Jiyu that crashed
-    let listener = std::os::unix::net::UnixListener::bind(&socket).ok();
+    let Some(listener) = alone(&dirs::runtime_dir().unwrap_or_else(std::env::temp_dir).join("jiyu.sock")) else { return Ok(()) };
     let ui = AppWindow::new()?;
     ui.set_app_version(env!("CARGO_PKG_VERSION").into());
-    if let Some(listener) = listener {
+    if let Ok(listener) = listener {
         let weak = ui.as_weak();
         std::thread::spawn(move || {
             for _ in listener.incoming() {
@@ -104,25 +104,22 @@ fn main() -> Result<(), slint::PlatformError> {
     // the desktop entry's name: the dock groups the window under its icon (Wayland app id, X11 class);
     // it needs the platform AppWindow::new made, and is read when the window is shown
     slint::set_xdg_app_id("jiyu")?;
-    // closing the window only hides it: the tray keeps the event loop, and the tunnel, running until Quit
-    let tray = std::rc::Rc::new(Tray::new()?);
-    tray.show()?;
-    ui.on_state_changed({
-        let tray = tray.clone();
-        move |state| tray.set_state(state)
-    });
-    tray.on_dashboard({
+    // closing the window only hides it: the tray keeps the event loop, and the tunnel, running until Quit. Slint gives up on a
+    // tray that no panel takes, and at login the panel may come after Jiyu
+    tokio::spawn({
         let weak = ui.as_weak();
-        move || {
-            let _ = weak.unwrap().show();
+        async move {
+            match panel().await {
+                Ok(()) => {
+                    let _ = weak.upgrade_in_event_loop(|ui| {
+                        if let Err(e) = tray(&ui) {
+                            eprintln!("tray: {e}");
+                        }
+                    });
+                }
+                Err(e) => eprintln!("tray: {e}"),
+            }
         }
-    });
-    tray.on_toggle({
-        let weak = ui.as_weak();
-        move || weak.unwrap().invoke_toggle_connection()
-    });
-    tray.on_quit(|| {
-        let _ = slint::quit_event_loop();
     });
 
     let settings = Arc::new(Mutex::new(store::load_settings()));
@@ -233,6 +230,10 @@ fn main() -> Result<(), slint::PlatformError> {
         move || weak.unwrap().invoke_settings_changed()
     });
     resolvers::bind(&ui, &store::data_dir());
+    edges::bind(&ui, {
+        let settings = settings.clone();
+        move || serde_json::from_str(&psiphon::with_list(settings.lock().unwrap().clone()).core_json(false)).unwrap_or_default()
+    });
     tunnels::bind(&ui, &store::data_dir());
     ui.on_dnstt_export({
         let weak = ui.as_weak();
@@ -349,10 +350,10 @@ fn main() -> Result<(), slint::PlatformError> {
             let settings = settings.lock().unwrap().core_json(false);
             let weak = weak.clone();
             tokio::spawn(async move {
-                let result = match serde_json::from_str(&settings) {
-                    Ok(core) => jiyu_net::spoof::test(&core, &jiyu_net::argo::Reach::past_tunnel(&core)).await,
-                    Err(e) => Err(e.to_string()),
-                };
+                let result = async {
+                    let core = serde_json::from_str(&settings).map_err(|e| e.to_string())?;
+                    jiyu_net::spoof::test(&core, &jiyu_net::argo::Reach::past_tunnel(&core)?).await
+                }.await;
                 let _ = weak.upgrade_in_event_loop(move |ui| {
                     ui.set_spoof_testing(false);
                     ui.set_spoof_failed(result.is_err());
@@ -445,20 +446,26 @@ fn main() -> Result<(), slint::PlatformError> {
                     Err(e) => ui.set_add_error(e.into()),
                     Ok(new) => {
                         let mut p = profiles.lock().unwrap();
-                        match editing.filter(|&i| i < p.items.len()) {
+                        let name = new.name.clone();
+                        let at = match editing.filter(|&i| i < p.items.len()) {
                             Some(i) => {
                                 // the same config stays picked, as far as there is one
                                 let picked = p.items[i].picked;
                                 p.items[i] = store::Profile { picked, ..new };
-                                p.selected = i;
+                                i
                             }
                             None => {
                                 p.items.push(new);
-                                p.selected = p.items.len() - 1;
+                                p.items.len() - 1
                             }
+                        };
+                        // the profile added or edited is the one that connects; beside a connection its own stays picked
+                        if ui.get_state() == "off" {
+                            p.selected = at;
+                            p.builtin.clear();
+                        } else if at != p.selected || !p.builtin.is_empty() {
+                            ui.set_message(format!("Added {name}: disconnect to pick it.").into());
                         }
-                        // the profile added or edited is the one that connects
-                        p.builtin.clear();
                         if let Err(e) = store::save_profiles(&p) {
                             return ui.set_add_error(format!("Could not save: {e}").into());
                         }
@@ -747,7 +754,11 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
                 match result {
                     Ok(client) => {
-                        let _ = weak.upgrade_in_event_loop(|ui| set_state(&ui, "on", "Connected"));
+                        let live = target.settings.inbound.dial().ok();
+                        let _ = weak.upgrade_in_event_loop(|ui| {
+                            set_state(&ui, "on", "Connected");
+                            jiyu_net::fetch::set_live(live);
+                        });
                         *watchers.lock().unwrap() = watch(client, weak, traffic, logs);
                     }
                     Err(e) => {
@@ -767,6 +778,51 @@ fn main() -> Result<(), slint::PlatformError> {
     // the tunnel does not outlive the app
     stop_watching(&watchers);
     rt.block_on(core.disconnect());
+    Ok(())
+}
+
+/// The socket by which the next Jiyu finds this one; None: there is one already, which shows its window now.
+fn alone(socket: &Path) -> Option<std::io::Result<UnixListener>> {
+    // two may start at once: until this returns, the other waits
+    let _turn = std::fs::File::create(socket.with_extension("lock")).and_then(|f| f.lock().map(|()| f));
+    if UnixStream::connect(socket).is_ok() {
+        return None;
+    }
+    let _ = std::fs::remove_file(socket); // left by a Jiyu that crashed
+    Some(UnixListener::bind(socket))
+}
+
+/// Once there is a panel that takes tray icons.
+async fn panel() -> zbus::Result<()> {
+    const PANEL: &str = "org.kde.StatusNotifierWatcher";
+    let bus = zbus::Connection::session().await?;
+    let names = zbus::fdo::DBusProxy::new(&bus).await?;
+    let mut changes = names.receive_name_owner_changed_with_args(&[(0, PANEL)]).await?;
+    if !names.name_has_owner(PANEL.try_into()?).await? {
+        changes.next().await;
+    }
+    Ok(())
+}
+
+/// The icon in the panel, for as long as `ui` lives.
+fn tray(ui: &AppWindow) -> Result<(), slint::PlatformError> {
+    let tray = Tray::new()?;
+    tray.set_state(ui.get_state());
+    tray.on_dashboard({
+        let weak = ui.as_weak();
+        move || {
+            let _ = weak.unwrap().show();
+        }
+    });
+    tray.on_toggle({
+        let weak = ui.as_weak();
+        move || weak.unwrap().invoke_toggle_connection()
+    });
+    tray.on_quit(|| {
+        let _ = slint::quit_event_loop();
+    });
+    tray.show()?;
+    ui.on_state_changed(move |state| tray.set_state(state));
     Ok(())
 }
 
@@ -823,6 +879,8 @@ async fn ready(target: &mut Target, proton_state: &ProtonState) -> Result<(), St
 fn set_state(ui: &AppWindow, state: &str, text: &str) {
     ui.set_state(state.into());
     ui.set_status_text(text.into());
+    // a connect says anew what it made
+    jiyu_net::fetch::set_live(None);
     if state == "off" {
         ui.set_traffic(ModelRc::default());
         // the next connection does not open with this one's numbers
@@ -1213,6 +1271,9 @@ fn show_settings(ui: &AppWindow, s: &store::Settings) {
     let presets: Vec<SharedString> = tricks::PRESETS.iter().map(|&p| p.into()).collect();
     ui.set_tricks_presets(ModelRc::new(VecModel::from(presets)));
     ui.set_trick_hello(t.hello);
+    ui.set_trick_ech(t.ech);
+    ui.set_trick_ech_labels(ModelRc::new(VecModel::from_iter(jiyu_net::ech::WITH.iter().map(|w| SharedString::from(w.1)))));
+    ui.set_trick_ech_with(jiyu_net::ech::WITH.iter().position(|w| w.0 == t.ech_with).unwrap_or(0) as i32);
     ui.set_trick_method_index((t.method == "sni") as i32);
     ui.set_trick_size(t.size.as_str().into());
     ui.set_trick_sleep(t.sleep.as_str().into());
@@ -1313,6 +1374,8 @@ fn read_settings(ui: &AppWindow, s: &mut store::Settings) {
     // an invalid field keeps its old value; the SNI cut sets its own sleep, which the page then shows
     let t = &mut s.tls_tricks;
     t.hello = ui.get_trick_hello();
+    t.ech = ui.get_trick_ech();
+    t.ech_with = jiyu_net::ech::WITH.get(ui.get_trick_ech_with() as usize).map_or("", |w| w.0).into();
     let sleep = t.sleep.clone();
     tricks::set_method(t, if ui.get_trick_method_index() == 1 { "sni" } else { "" });
     if t.sleep != sleep {
@@ -1483,7 +1546,7 @@ fn psiphon_callbacks(ui: &AppWindow, settings: &Arc<Mutex<store::Settings>>, sta
     ui.on_psiphon_open({
         let (weak, settings, state) = all();
         move || {
-            let idle = { let s = state.lock().unwrap(); s.list.servers.is_empty() && !s.list.busy() };
+            let idle = { let s = state.lock().unwrap(); s.servers.is_empty() && !s.list.busy() };
             if idle {
                 psiphon_read(&weak, &settings, &state);
             }
@@ -1516,9 +1579,21 @@ fn psiphon_callbacks(ui: &AppWindow, settings: &Arc<Mutex<store::Settings>>, sta
             });
         }
     });
-    ui.on_psiphon_test_all({
+    ui.on_psiphon_test({
         let (weak, settings, state) = all();
-        move || psiphon_test(&weak, &settings, &state)
+        move |of| psiphon_test(&weak, &settings, &state, &of)
+    });
+    ui.on_psiphon_toggle({
+        let (weak, settings, state) = all();
+        move |country| {
+            {
+                let toggled = &mut state.lock().unwrap().toggled;
+                if !toggled.remove(country.as_str()) {
+                    toggled.insert(country.into());
+                }
+            }
+            refresh_psiphon(&weak.unwrap(), &state, &settings);
+        }
     });
     ui.on_psiphon_stop({
         let (weak, settings, state) = all();
@@ -1562,17 +1637,20 @@ fn psiphon_read(weak: &Weak<AppWindow>, settings: &Arc<Mutex<store::Settings>>, 
         {
             let mut s = state.lock().unwrap();
             match read {
-                Ok(Some((servers, got_at))) => s.set_servers(servers, got_at),
-                Ok(None) => {}
-                Err(e) => s.list.error = format!("Could not read the list: {e}"),
+                Ok(Some((servers, got_at))) => s.set_servers(servers, Some(got_at)),
+                Ok(None) => s.set_servers(psiphon::built_in(), None),
+                Err(e) => {
+                    s.set_servers(psiphon::built_in(), None);
+                    s.list.error = format!("Could not read the list: {e}");
+                }
             }
         }
         refresh_psiphon_later(&weak, &state, &settings);
     });
 }
 
-/// Tests the servers the page shows that run the protocol set.
-fn psiphon_test(weak: &Weak<AppWindow>, settings: &Arc<Mutex<store::Settings>>, state: &PsiphonState) {
+/// Tests the servers the page lists that run the protocol set; `of`: the one at that address, or that country's, "" all.
+fn psiphon_test(weak: &Weak<AppWindow>, settings: &Arc<Mutex<store::Settings>>, state: &PsiphonState, of: &str) {
     let now = settings.lock().unwrap().clone();
     let (run, servers) = {
         let mut st = state.lock().unwrap();
@@ -1580,11 +1658,12 @@ fn psiphon_test(weak: &Weak<AppWindow>, settings: &Arc<Mutex<store::Settings>>, 
             return;
         }
         let hide_failed = weak.upgrade().is_some_and(|ui| ui.get_psiphon_hide_failed());
+        let shown = shown_servers(&now.psiphon, false);
         let servers: Vec<psiphon::Server> = st
-            .rows(&now.psiphon.region, hide_failed, &now.psiphon.server)
-            .iter()
-            .filter_map(|ip| st.servers.get(ip))
-            .filter(|s| s.runs(&now.psiphon.protocol))
+            .servers
+            .values()
+            .filter(|s| shown.takes(s) && [&s.ip, &s.region].iter().any(|x| of.is_empty() || *x == of))
+            .filter(|s| !(hide_failed && of.is_empty() && matches!(st.test(&s.ip), countries::Test::Failed(_))))
             .cloned()
             .collect();
         if servers.is_empty() {
@@ -1614,38 +1693,15 @@ fn refresh_psiphon_later(weak: &Weak<AppWindow>, state: &PsiphonState, settings:
     let _ = weak.upgrade_in_event_loop(move |ui| refresh_psiphon(&ui, &state, &settings));
 }
 
+fn shown_servers(p: &store::Psiphon, hide_failed: bool) -> countries::Shown<'_> {
+    countries::Shown { region: &p.region, protocol: &p.protocol, pinned: &p.server, hide_failed }
+}
+
 /// Shows the Psiphon page's servers as they are now.
 fn refresh_psiphon(ui: &AppWindow, state: &PsiphonState, settings: &Arc<Mutex<store::Settings>>) {
     let p = settings.lock().unwrap().psiphon.clone();
     let st = state.lock().unwrap();
-    let ips = st.rows(&p.region, ui.get_psiphon_hide_failed(), &p.server);
-    let rows: Vec<PsiphonServerRow> = ips
-        .iter()
-        .map(|ip| {
-            let server = st.servers.get(ip);
-            let runs = server.is_some_and(|s| s.runs(&p.protocol));
-            let detail = server.map_or(String::new(), |s| {
-                let protocols = psiphon::called(&s.protocols.join(" · "));
-                let head = psiphon::country(&s.region);
-                if runs { format!("{head} · {protocols}") } else { format!("{head} · no {} · {protocols}", psiphon::called(&p.protocol)) }
-            });
-            let (state, result) = match st.list.tests.get(ip) {
-                _ if st.list.testing.contains(ip) => ("testing", String::new()),
-                Some(&ms) if ms >= 0 => ("ok", format!("{ms} ms")),
-                Some(_) => ("fail", "✗".into()),
-                None => ("", String::new()),
-            };
-            PsiphonServerRow {
-                ip: ip.as_str().into(),
-                detail: detail.into(),
-                state: state.into(),
-                result: result.into(),
-                error: st.errors.get(ip).map_or("", |e| e.as_str()).into(),
-                runs,
-            }
-        })
-        .collect();
-    let shown = rows.len();
+    let (rows, shown) = shown_servers(&p, ui.get_psiphon_hide_failed()).rows(st.servers.values(), &st.toggled, |ip| st.test(ip));
     ui.set_psiphon_servers(ModelRc::new(VecModel::from(rows)));
     ui.set_psiphon_pinned(p.server.as_str().into());
     let listed = st.servers.contains_key(&p.server);
@@ -1653,7 +1709,7 @@ fn refresh_psiphon(ui: &AppWindow, state: &PsiphonState, settings: &Arc<Mutex<st
     ui.set_psiphon_pin_note(if p.server.is_empty() || listed || st.servers.is_empty() {
         "".into()
     } else {
-        format!("{} is not in the list the app got: Psiphon may not find it.", p.server).into()
+        format!("{} is not in the list: Psiphon may not find it.", p.server).into()
     });
     let region = psiphon::REGIONS.iter().find(|r| r.0 == p.region).map_or("Auto", |r| r.1);
     ui.set_psiphon_count(if st.servers.is_empty() { "".into() } else { format!("{shown} of {} servers · {region}", st.servers.len()).into() });
@@ -2287,6 +2343,7 @@ fn refresh_proton(ui: &AppWindow, state: &ProtonState, settings: &Arc<Mutex<stor
         match p.fetch_route.as_str() {
             "fragment" => "Splits the TLS ClientHello, no tunnel.",
             "warp" => "A WARP tunnel for Proton's fetches only.",
+            "proxy" => "Through Jiyu's own connection, so only while it is on.",
             "tor" => "Tor for Proton's fetches only, by its own page's settings.",
             "dnstt" => "The DNS tunnel picked on DNSTT's page, for Proton's fetches only.",
             "mhr" => "Through MHR's Google front.",
@@ -2297,10 +2354,10 @@ fn refresh_proton(ui: &AppWindow, state: &ProtonState, settings: &Arc<Mutex<stor
     ui.set_proton_auto(st.account.server == proton::AUTO);
     ui.set_proton_testing(st.test_running);
     ui.set_proton_has_servers(!st.servers.is_empty());
-    let rows: Vec<ProtonRow> = st
+    let rows: Vec<ServerRow> = st
         .rows(protocol, &ui.get_proton_query(), ui.get_proton_hide_failed())
         .into_iter()
-        .map(|r| ProtonRow {
+        .map(|r| ServerRow {
             kind: r.kind.into(),
             id: r.id.into(),
             server: r.server.into(),
@@ -2309,6 +2366,7 @@ fn refresh_proton(ui: &AppWindow, state: &ProtonState, settings: &Arc<Mutex<stor
             load: r.load,
             state: r.state.into(),
             result: r.result.into(),
+            error: "".into(),
             picked: r.picked,
             expandable: r.expandable,
             expanded: r.expanded,
@@ -2327,6 +2385,20 @@ mod tests {
         assert_eq!(open_at("3"), (Some(3), None));
         assert_eq!(open_at(""), (None, None));
         assert_eq!(open_at("x:2"), (None, Some(2)));
+    }
+
+    #[test]
+    fn of_many_started_at_once_one_stays() {
+        let socket = std::env::temp_dir().join(format!("jiyu-alone-{}.sock", std::process::id()));
+        // from the second round on, beside a socket whose Jiyu is gone
+        for _ in 0..100 {
+            let started: Vec<_> = std::thread::scope(|s| {
+                let all: Vec<_> = (0..8).map(|_| s.spawn(|| alone(&socket))).collect();
+                all.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            assert_eq!(started.iter().flatten().filter(|l| l.is_ok()).count(), 1);
+        }
+        let _ = (std::fs::remove_file(&socket), std::fs::remove_file(socket.with_extension("lock")));
     }
 
     fn conn(process: &str, pid: u32, kind: &str, total: (i64, i64), speed: (i64, i64)) -> ConnectionInfo {

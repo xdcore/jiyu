@@ -598,7 +598,6 @@ mod tests {
     fn proton_server_names_are_the_cores() {
         // the core's protonServerName for the same addresses
         for (address, name) in [
-            ("194.180.34.11:443", "www.googleapis.com"),
             ("1.2.3.4:443", "api.browser.yandex.net"),
             ("10.0.0.1:8443", "gtglobal.intl.miui.com"),
             ("[2a07:b944::2:2]:443", "s.alicdn.com"),

@@ -1,8 +1,8 @@
 use crate::{
-    activity::{AppWindow, ArgoServerRow, PsiphonServerRow},
-    builtin, pings, psiphon, settings,
+    activity::{AppWindow, ArgoServerRow},
+    builtin, countries::{Shown, Test}, pings, psiphon, settings,
 };
-use jiyu_net::{argo::{self, Options, Remote}, psiphon::{Server, country}};
+use jiyu_net::{argo::{self, Options, Remote}, psiphon::Server};
 use serde_json::Value;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::{
@@ -55,6 +55,8 @@ struct Servers {
     argo: Option<ArgoList>,
     argo_rows: Rc<VecModel<ArgoServerRow>>,
     psiphon: Vec<Server>,
+    /// Psiphon's countries opened or closed against their default
+    toggled: HashSet<String>,
 }
 
 struct ArgoList {
@@ -142,21 +144,14 @@ impl Servers {
     fn show_psiphon(&self, ui: &AppWindow) {
         let pinned = ui.get_psiphon_pinned();
         let (region, protocol) = psiphon_filters(ui);
-        let mut servers: Vec<_> = self.psiphon.iter().filter(|s| region == "AUTO" || s.region == region).collect();
-        ui.set_psiphon_count(if servers.is_empty() { "".into() } else { format!("{} servers", servers.len()).into() });
-        servers.retain(|s| !ui.get_psiphon_hide_failed() || s.ip == pinned.as_str() || self.p.state(&s.ip) != "fail");
-        servers.sort_by(|a, b| self.p.rank(&a.ip).cmp(&self.p.rank(&b.ip)).then_with(|| a.ip.cmp(&b.ip)));
-        let rows: Vec<_> = servers.into_iter().map(|s| {
-            let result = self.p.tests.get(&s.ip);
-            PsiphonServerRow {
-                ip: s.ip.as_str().into(),
-                detail: format!("{} · {}", country(&s.region), jiyu_net::psiphon::called(&s.protocols.join(", "))).into(),
-                state: self.p.state(&s.ip).into(),
-                result: match result { Some(Ok(ms)) => format!("{ms} ms").into(), Some(Err(_)) => "✗".into(), None => "".into() },
-                error: result.and_then(|r| r.as_ref().err()).map_or("".into(), |e| e.as_str().into()),
-                runs: s.runs(protocol),
-            }
-        }).collect();
+        let shown = Shown { region, protocol, pinned: &pinned, hide_failed: ui.get_psiphon_hide_failed() };
+        let (rows, count) = shown.rows(&self.psiphon, &self.toggled, |ip| match self.p.tests.get(ip) {
+            _ if self.p.testing.contains(ip) => Test::Running,
+            Some(Ok(ms)) => Test::Ok(*ms),
+            Some(Err(why)) => Test::Failed(why.clone()),
+            None => Test::None,
+        });
+        ui.set_psiphon_count(if self.psiphon.is_empty() { "".into() } else { format!("{count} of {} servers", self.psiphon.len()).into() });
         ui.set_psiphon_servers(ModelRc::new(VecModel::from(rows)));
         ui.set_psiphon_auto(pinned.is_empty());
         ui.set_psiphon_list_status(if self.p.loading { "Getting the list…" } else { "Signed server list" }.into());
@@ -216,9 +211,12 @@ impl Lists {
     fn load(&self, ui: &AppWindow, kind: Kind, refresh: bool) {
         let mut state = self.state.borrow_mut();
         let page = kind.page(&mut state);
-        if page.busy() || (refresh && ui.get_state() != "off") { return }
+        if page.busy() { return }
+        let route = match kind { Kind::Argo => ui.get_argo_route(), Kind::Psiphon => ui.get_psiphon_route() };
+        let refused = settings::fetch_refused(ui, settings::route_key(route)).filter(|_| refresh);
+        page.error = refused.unwrap_or_default().into();
+        if refused.is_some() { return kind.show(&state, ui) }
         page.loading = true;
-        page.error.clear();
         kind.show(&state, ui);
         let (mut settings, data, updates) = (settings::snapshot(ui), self.data.clone(), self.updates.clone());
         set_dns(&mut settings, ui);
@@ -231,6 +229,7 @@ impl Lists {
         });
     }
 
+    /// `one`: a server alone, or a country's of Psiphon's.
     fn test(&self, ui: &AppWindow, kind: Kind, one: Option<String>) {
         let mut state = self.state.borrow_mut();
         let (a, p) = (&state.a, &state.p);
@@ -245,7 +244,8 @@ impl Lists {
             }
             Kind::Psiphon => {
                 let (region, protocol) = psiphon_filters(ui);
-                state.psiphon.iter().filter(|s| (region == "AUTO" || s.region == region) && s.runs(protocol))
+                let shown = Shown { region, protocol, pinned: "", hide_failed: false };
+                state.psiphon.iter().filter(|s| shown.takes(s) && one.as_ref().is_none_or(|one| [&s.ip, &s.region].contains(&one)))
                     .filter(|s| s.ip.parse::<std::net::IpAddr>().is_ok()).map(|s| s.ip.clone()).collect()
             }
         };
@@ -349,8 +349,13 @@ pub(crate) fn bind(ui: &AppWindow, data: &Path) -> (Lists, slint::Timer) {
     ui.on_argo_test_all({ let (weak, lists) = (ui.as_weak(), lists.clone()); move || {
         if let Some(ui) = weak.upgrade() { lists.test(&ui, Kind::Argo, None); }
     }});
-    ui.on_psiphon_test_all({ let (weak, lists) = (ui.as_weak(), lists.clone()); move || {
-        if let Some(ui) = weak.upgrade() { lists.test(&ui, Kind::Psiphon, None); }
+    ui.on_psiphon_test({ let (weak, lists) = (ui.as_weak(), lists.clone()); move |of| {
+        if let Some(ui) = weak.upgrade() { lists.test(&ui, Kind::Psiphon, Some(of.into()).filter(|of: &String| !of.is_empty())); }
+    }});
+    ui.on_psiphon_toggle({ let (weak, lists) = (ui.as_weak(), lists.clone()); move |country| {
+        let mut state = lists.state.borrow_mut();
+        if !state.toggled.remove(country.as_str()) { state.toggled.insert(country.into()); }
+        if let Some(ui) = weak.upgrade() { state.show_psiphon(&ui); }
     }});
     ui.on_argo_stop({ let lists = lists.clone(); move || lists.stop(Kind::Argo) });
     ui.on_psiphon_stop({ let lists = lists.clone(); move || lists.stop(Kind::Psiphon) });

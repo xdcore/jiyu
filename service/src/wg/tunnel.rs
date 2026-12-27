@@ -371,7 +371,7 @@ impl MasqueLink {
         let ech = match &options.ech {
             Ech::Off => None,
             Ech::Config(c) => Some(c.clone()),
-            Ech::Lookup(name) => Some(self.direct_dns.ech(name).await?),
+            Ech::Lookup(name) => Some(jiyu_net::ech::key(std::slice::from_ref(&self.direct_dns), name).await?.list()),
         };
         jiyu_net::masque::open(options, keys, self.plan.hello, &self.tricks, ech, self.noise.as_ref(), marked_tcp, marked_std_udp).await
     }

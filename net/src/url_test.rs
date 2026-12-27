@@ -128,7 +128,7 @@ async fn through(exit: &Hop, settings: &Value, url: &str, first: Duration) -> Re
 }
 
 /// A stream with a name for Debug, which the TLS under a request wants.
-struct Plain(Box<dyn crate::inbound::Stream>);
+pub(crate) struct Plain(pub Box<dyn crate::inbound::Stream>);
 
 impl std::fmt::Debug for Plain {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

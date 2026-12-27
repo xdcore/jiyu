@@ -56,14 +56,7 @@ pub(crate) async fn argo<Ready: FnOnce()>(
 
 pub(crate) fn argo_reach(settings: &Value) -> Result<Reach, String> {
     let [direct, remote] = crate::routing::dns_addresses(settings)?;
-    let servers = [remote, direct];
-    Ok(Reach {
-        dial: jiyu_net::mhr::plain_dial(),
-        lookup: Arc::new(move |name| {
-            let servers = servers.clone();
-            Box::pin(async move { jiyu_net::dns::lookup(&servers, &name).await })
-        }),
-    })
+    Ok(Reach { dial: jiyu_net::mhr::plain_dial(), servers: [remote, direct] })
 }
 
 pub(crate) fn argo_files(data: &Path) -> Files {

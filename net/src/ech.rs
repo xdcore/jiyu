@@ -1,7 +1,80 @@
 //! ECH configs for a TLS hello, as sing-box's ECH options: one given (base64, or PEM's ECH CONFIGS), or
-//! the one in a name's HTTPS record (its SvcParam ech), asked of a DNS server (crate::dns).
+//! the one in a name's HTTPS record (its SvcParam ech), asked of a DNS server (crate::dns). Argo's servers
+//! have it where the settings want it (Settings > Fragment).
 
+use crate::dns::Client;
 use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Where the key is that every edge of Cloudflare's takes, whatever site is asked of it, those too that have none in DNS. The
+/// second is the name such a hello shows, and a filter that drops it there drops the question too (the owner's network,
+/// 2026-12-27).
+const CLOUDFLARE: [&str; 2] = ["crypto.cloudflare.com", "cloudflare-ech.com"];
+
+/// An ECHConfigList that the connections to a server share: servers change theirs, and tell the new one to who comes with
+/// the old.
+#[derive(Clone)]
+pub struct Key(Arc<Mutex<Vec<u8>>>);
+
+impl Key {
+    pub fn new(list: Vec<u8>) -> Key {
+        Key(Arc::new(Mutex::new(list)))
+    }
+
+    pub fn list(&self) -> Vec<u8> {
+        self.0.lock().unwrap().clone()
+    }
+
+    pub(crate) fn renew(&self, list: Vec<u8>) {
+        *self.0.lock().unwrap() = list;
+    }
+}
+
+/// What an Argo hello with ECH is combined with, as a filter may drop the name it shows: `ech-with`, and its label.
+pub const WITH: [(&str, &str); 3] = [("", "Nothing"), ("fragment", "Fragment"), ("spoof", "Spoof")];
+
+/// The key in `name`'s record, from the first of `servers` that has it.
+pub async fn key(servers: &[Arc<Client>], name: &str) -> Result<Key, String> {
+    asked(servers, name).await?.ok_or_else(|| format!("ECH: {name} has no key for it in its HTTPS record"))
+}
+
+/// The key that all sites at Cloudflare share.
+pub async fn shared(servers: &[Arc<Client>]) -> Result<Key, String> {
+    let mut why = String::new();
+    for name in CLOUDFLARE {
+        match asked(servers, name).await {
+            Ok(Some(key)) => return Ok(key),
+            Ok(None) => why = format!("ECH: DNS did not give its key: the answer for {name} has none"),
+            Err(e) => why = e,
+        }
+    }
+    Err(why)
+}
+
+/// The same over a fetch route, as DNS over HTTPS: for a network whose DNS does not give it.
+pub async fn fetched(route: &crate::fetch::Route) -> Result<Key, String> {
+    use base64::Engine;
+    let question = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(query(CLOUDFLARE[0], 65, 0));
+    let (status, _, answer) = route.get(&format!("https://1.1.1.1/dns-query?dns={question}"), &[("accept", "application/dns-message".into())], Duration::from_secs(10)).await?;
+    from_answer(&answer).map(Key::new).ok_or_else(|| format!("HTTP {status} with no key"))
+}
+
+/// The key in `name`'s HTTPS record; None: the record has none. Err: no server answered.
+async fn asked(servers: &[Arc<Client>], name: &str) -> Result<Option<Key>, String> {
+    let (mut answered, mut why) = (false, String::new());
+    for (i, client) in servers.iter().enumerate() {
+        if servers[..i].iter().any(|c| c.server() == client.server()) {
+            continue;
+        }
+        match client.ech(name).await {
+            Ok(Some(list)) => return Ok(Some(Key::new(list))),
+            Ok(None) => answered = true,
+            Err(e) => why = e,
+        }
+    }
+    if answered { Ok(None) } else { Err(format!("ECH: DNS did not give its key: {why}")) }
+}
 
 /// An ECHConfigList from text: base64, PEM armor and whitespace allowed. None: not one.
 pub fn parse(text: &str) -> Option<Vec<u8>> {
@@ -119,6 +192,80 @@ mod tests {
         m.extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 7]);
         assert_eq!(a_records(&m), Some(vec!["192.0.2.7".parse().unwrap()]));
         assert_eq!(a_records(&m[..m.len() - 1]), None, "cut short");
+    }
+
+    /// An answer with an HTTPS record that has `ech`.
+    fn answer(question: &[u8], ech: &[u8]) -> Vec<u8> {
+        let mut a = question.to_vec();
+        (a[2], a[3], a[7]) = (0x81, 0x80, 1);
+        let data = [&[0, 1, 0, 0, 5, 0, ech.len() as u8][..], ech].concat();
+        a.extend_from_slice(&[0xc0, 12, 0, 65, 0, 1, 0, 0, 1, 0, 0, data.len() as u8]);
+        a.extend_from_slice(&data);
+        a
+    }
+
+    /// A DNS server on UDP, as the settings name it: own.test has a key, Cloudflare too, broken.test is refused.
+    async fn dns() -> serde_json::Value {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("udp://{}", socket.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut buf = [0; 512];
+            while let Ok((n, from)) = socket.recv_from(&mut buf).await {
+                let (question, has) = (&buf[..n], |name: &[u8]| buf[..n].windows(name.len()).any(|w| w == name));
+                let mut back = question.to_vec();
+                (back[2], back[3]) = (0x81, if has(b"broken") { 0x82 } else { 0x80 });
+                if has(b"own") {
+                    back = answer(question, b"own's");
+                } else if has(b"crypto") {
+                    back = answer(question, b"shared");
+                }
+                socket.send_to(&back, from).await.unwrap();
+            }
+        });
+        serde_json::json!({"direct-dns-address": at, "remote-dns-address": at})
+    }
+
+    #[tokio::test]
+    async fn the_key_or_which_of_the_two_is_wrong() {
+        let settings = dns().await;
+        let servers = Client::both(&settings, &crate::dns::Ways::plain()).unwrap();
+        assert_eq!(key(&servers, "own.test").await.map(|k| k.list()), Ok(b"own's".to_vec()));
+        assert!(key(&servers, "none.test").await.is_err_and(|e| e.starts_with("ECH: none.test has no key")));
+        assert!(key(&servers, "broken.test").await.is_err_and(|e| e.starts_with("ECH: DNS did not give its key")));
+        assert_eq!(shared(&servers).await.map(|k| k.list()), Ok(b"shared".to_vec()));
+    }
+
+    /// A server whose key is another than the one looked up tells it, and the connection is made with that.
+    #[tokio::test]
+    async fn a_new_key_is_taken_from_the_server() {
+        let ((old, unused), (now, keys)) = (crate::masque::tests::ech_keys("public.test"), crate::masque::tests::ech_keys("public.test"));
+        let (cert, private) = crate::relay::tests::identity();
+        let mut acceptor = btls::ssl::SslAcceptor::mozilla_intermediate_v5(btls::ssl::SslMethod::tls()).unwrap();
+        acceptor.set_certificate(&btls::x509::X509::from_pem(cert.as_bytes()).unwrap()).unwrap();
+        acceptor.set_private_key(&btls::pkey::PKey::private_key_from_pem(private.as_bytes()).unwrap()).unwrap();
+        // SAFETY: the context takes its own reference to the keys; the other's are not used by anything
+        unsafe {
+            btls_sys::SSL_ECH_KEYS_free(unused);
+            assert_eq!(btls_sys::SSL_CTX_set1_ech_keys(acceptor.as_ptr(), keys), 1);
+        }
+        let acceptor = acceptor.build();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let served = tokio::spawn(async move {
+            let mut refused = 0;
+            loop {
+                let mut tls = tokio_btls::SslStream::new(btls::ssl::Ssl::new(acceptor.context()).unwrap(), listener.accept().await.unwrap().0).unwrap();
+                if std::pin::Pin::new(&mut tls).accept().await.is_ok() && tls.ssl().ech_accepted() {
+                    return (refused, tls.ssl().servername(btls::ssl::NameType::HOST_NAME).map(String::from));
+                }
+                refused += 1;
+            }
+        });
+        let key = Key::new(old);
+        let tls = crate::v2ray::Tls { server_name: "hidden.test".into(), insecure: true, hello: crate::tls::hello("chrome"), tricks: Default::default(), ech: Some(key.clone()), reality: None, pins: vec![] };
+        let way = crate::v2ray::Outbound::new(vec![address], Some(tls), crate::v2ray::Transport::Tcp, crate::mhr::plain_dial());
+        assert!(way.open().await.is_ok());
+        assert_eq!((served.await.unwrap(), key.list()), ((1, Some("hidden.test".into())), now));
     }
 
     /// An answer as a resolver sends it: the question, a CNAME-free HTTPS record with alpn and ech.

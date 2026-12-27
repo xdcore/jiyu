@@ -54,21 +54,10 @@ export struct UtlsChoice {
     label: string,
 }
 
-// A Psiphon server of the Psiphon page: detail is its country and protocols, state "", "testing", "ok"
-// or "fail", result "123 ms" or "✗", error why its test failed; runs: it runs the protocol set.
-export struct PsiphonServerRow {
-    ip: string,
-    detail: string,
-    state: string,
-    result: string,
-    error: string,
-    runs: bool,
-}
-
-// A line of Settings > Proton's server list (src/proton.rs Row): a country, one of its servers, or one of a
-// server's physical servers; state is the last test's ("", "testing", "ok", "failed"), result the protocols
-// that answered.
-export struct ProtonRow {
+// A line of Proton's server list (src/proton.rs Row) or Psiphon's (src/countries.rs): a country, one of its servers, or one
+// of a server's physical servers; state is the last test's ("", "testing", "ok", "failed"), result the protocols that
+// answered or the time it took, error why it failed.
+export struct ServerRow {
     kind: string,
     id: string,
     server: string,
@@ -78,6 +67,7 @@ export struct ProtonRow {
     load: int,
     state: string,
     result: string,
+    error: string,
     picked: bool,
     expandable: bool,
     expanded: bool,
@@ -1100,73 +1090,6 @@ component ArgoRow inherits Rectangle {
     }
 }
 
-// A Psiphon server: its address, what it offers, its test result and a check while it is the pin.
-component PsiphonRow inherits Rectangle {
-    in property <string> ip;
-    in property <string> detail;
-    in property <string> state;
-    in property <string> result;
-    in property <string> error;
-    in property <bool> selected;
-    // it runs the protocol set: a server that does not is dimmed and cannot be picked
-    in property <bool> runs;
-    callback clicked();
-    height: max(48px, lay.preferred-height);
-    // its texts, not its opacity: see IconTile's dim
-    property <float> strength: root.runs || root.selected ? 1 : 0.5;
-    background: Theme.surface;
-    border-radius: 14px;
-    border-width: 1px;
-    border-color: root.selected || row.has-hover ? Theme.accent : Theme.border;
-    drop-shadow-color: root.selected ? Theme.accent.with-alpha(0.4) : transparent;
-    drop-shadow-blur: 14px;
-    row := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { if root.runs || root.selected { root.clicked(); } }
-    }
-    lay := HorizontalLayout {
-        padding: 9px;
-        padding-left: 14px;
-        spacing: 10px;
-        VerticalLayout {
-            horizontal-stretch: 1;
-            alignment: center;
-            spacing: 2px;
-            Text {
-                text: root.ip;
-                color: root.selected ? Theme.accent : Theme.text.with-alpha(root.strength);
-                font-weight: root.selected ? 700 : 400;
-                overflow: elide;
-            }
-            Text {
-                text: root.detail;
-                color: Theme.muted.with-alpha(root.strength);
-                font-size: 12px;
-                wrap: word-wrap;
-            }
-            if root.error != "": Text {
-                text: root.error;
-                color: Theme.danger;
-                font-size: 12px;
-                wrap: word-wrap;
-            }
-        }
-        VerticalLayout {
-            alignment: center;
-            Text {
-                text: root.state == "testing" ? "…" : root.result;
-                color: root.state == "ok" ? Theme.ok : root.state == "fail" ? Theme.danger : Theme.muted;
-                font-size: 13px;
-                font-weight: 700;
-            }
-        }
-        if root.selected: VerticalLayout {
-            alignment: center;
-            Check { }
-        }
-    }
-}
-
 // A line of Settings > Proton's server list: a country's header, a server, or one of its physical servers.
 // How busy a server is: a ring that fills from the top as the load nears 100, and its colour; the number while the pointer is on it,
 // or from a tap to the next.
@@ -1223,8 +1146,8 @@ component LoadRing inherits HorizontalLayout {
     }
 }
 
-component ProtonListRow inherits Rectangle {
-    in property <ProtonRow> item;
+component ServerListRow inherits Rectangle {
+    in property <ServerRow> item;
     in property <bool> testing;
     callback clicked();
     callback toggle();
@@ -1257,6 +1180,12 @@ component ProtonListRow inherits Rectangle {
             if root.item.detail != "": Text {
                 text: root.item.detail;
                 color: Theme.muted;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+            if root.item.error != "": Text {
+                text: root.item.error;
+                color: Theme.danger;
                 font-size: 12px;
                 wrap: word-wrap;
             }
@@ -1337,6 +1266,9 @@ export component AppWindow inherits Window {
     in property <[string]> android-argo-route-labels;
     in property <bool> profile-busy;
     private property <bool> profiles-editable: root.state == "off" && !root.profile-busy;
+    // while connected too, as a subscription may come by the route Proxy
+    private property <bool> profiles-fetchable: root.profiles-editable || (root.state == "on" && !root.profile-busy);
+    private property <string> route-note: "Proxy goes through Jiyu's own connection, so only while it is on.";
     private property <bool> android-builtin: root.android-ui && root.profile-builtin;
     private property <length> android-safe-top: root.android-ui ? root.safe-area-insets.top + 6px : 0px;
     private property <length> android-safe-bottom: root.android-ui ? root.safe-area-insets.bottom : 0px;
@@ -1476,7 +1408,7 @@ export component AppWindow inherits Window {
     // an address of Cloudflare's in place of the servers' own; the Spoof page has another, with the switch
     in-out property <string> argo-ip;
     in-out property <bool> argo-spoof;
-    property <bool> argo-spoofed: root.spoof-on && root.argo-spoof;
+    property <bool> argo-spoofed: root.spoof-on && (root.argo-spoof || (root.trick-ech && root.trick-ech-with == 2));
     in-out property <int> argo-route;
     in-out property <int> argo-region;
     in property <[string]> region-labels;
@@ -1514,8 +1446,16 @@ export component AppWindow inherits Window {
     in-out property <int> psiphon-route;
     in-out property <string> psiphon-edges;
     in-out property <string> psiphon-names;
+    // the scan of a CDN's addresses, into psiphon-edges
+    in property <[string]> psiphon-cdn-labels;
+    in-out property <int> psiphon-cdn;
+    in property <bool> psiphon-scanning;
+    in property <string> psiphon-scan-note;
+    in property <bool> psiphon-scan-failed;
+    callback psiphon-scan();
+    callback psiphon-scan-stop();
     // its servers: the region's of the list the app got; auto while none is pinned
-    in property <[PsiphonServerRow]> psiphon-servers;
+    in property <[ServerRow]> psiphon-servers;
     in property <bool> psiphon-auto: true;
     in property <string> psiphon-pinned;
     in property <string> psiphon-pin-note;
@@ -1529,7 +1469,9 @@ export component AppWindow inherits Window {
     in-out property <bool> psiphon-hide-failed;
     callback psiphon-open();
     callback psiphon-get-list();
-    callback psiphon-test-all();
+    // of a server's address, a country's code, or "" for all that are listed
+    callback psiphon-test(string);
+    callback psiphon-toggle(string);
     callback psiphon-stop();
     callback psiphon-clear();
     callback psiphon-pin(string);
@@ -1593,7 +1535,7 @@ export component AppWindow inherits Window {
     in property <bool> proton-has-servers;
     in-out property <bool> proton-hide-failed;
     in-out property <string> proton-query;
-    in property <[ProtonRow]> proton-rows;
+    in property <[ServerRow]> proton-rows;
     callback proton-open();
     callback proton-login(string, string);
     callback proton-guest();
@@ -1749,6 +1691,9 @@ export component AppWindow inherits Window {
     in-out property <bool> inbound-strict;
     in-out property <bool> inbound-terminate;
     in-out property <bool> inbound-kill;
+    // Android's own kill switch, which only its settings turn on
+    in property <bool> inbound-locked;
+    callback kill-switch-settings();
     in-out property <string> inbound-mtu;
     in-out property <string> inbound-mixed-port;
     in-out property <bool> inbound-mixed-on;
@@ -1791,6 +1736,12 @@ export component AppWindow inherits Window {
     callback spoof-test();
     pure callback trick-ok(string, string) -> bool;
     in-out property <bool> trick-hello;
+    in-out property <bool> trick-ech;
+    // one of the labels: nothing, Fragment, Spoof
+    in property <[string]> trick-ech-labels;
+    in-out property <int> trick-ech-with;
+    // something is cut by the method set
+    property <bool> trick-cuts: root.trick-hello || (root.trick-ech && root.trick-ech-with == 1);
     // 0 tiny records, 1 SNI cut
     in-out property <int> trick-method-index;
     in-out property <string> trick-size;
@@ -1964,9 +1915,9 @@ export component AppWindow inherits Window {
                         current-index <=> root.profile-index;
                         selected => { root.select-profile(self.current-index); }
                     }
-                    if !root.android-builtin: IconButton {
+                    if !root.android-builtin || root.state == "on": IconButton {
                         text: "+";
-                        enabled: root.profiles-editable;
+                        enabled: root.profiles-fetchable;
                         clicked => {
                             root.editing = -1;
                             root.dialog-name = "";
@@ -1987,7 +1938,7 @@ export component AppWindow inherits Window {
                         }
                     }
                     if !root.android-builtin || root.android-builtin-ready: dots := DotsButton {
-                        enabled: root.profiles.length > 0 && root.profiles-editable;
+                        enabled: root.profiles.length > 0 && (root.profiles-editable || (root.profiles-fetchable && root.profile-remote && !root.profile-builtin));
                         clicked => { menu.show(); }
                         menu := PopupWindow {
                             x: parent.width - self.width;
@@ -2011,7 +1962,7 @@ export component AppWindow inherits Window {
                                             root.argo-back-home = true;
                                         }
                                     }
-                                    if !root.profile-builtin && root.configs.length > 0: MenuRow {
+                                    if root.profiles-editable && !root.profile-builtin && root.configs.length > 0: MenuRow {
                                         text: "Edit config";
                                         clicked => { root.edit-config(root.picked); }
                                     }
@@ -2027,7 +1978,7 @@ export component AppWindow inherits Window {
                                         text: "Update";
                                         clicked => { root.update-profile(); }
                                     }
-                                    if !root.profile-builtin: MenuRow {
+                                    if root.profiles-editable && !root.profile-builtin: MenuRow {
                                         text: "Delete";
                                         danger: true;
                                         clicked => { root.confirm-delete = true; }
@@ -2553,7 +2504,7 @@ export component AppWindow inherits Window {
                 SectionRow {
                     title: "Fragment";
                     icon: Icons.fragment;
-                    description: "ClientHello and TCP segment fragment";
+                    description: "ClientHello and TCP segment fragment, ECH";
                     clicked => { root.section = 7; }
                 }
                 SectionRow {
@@ -3079,6 +3030,17 @@ export component AppWindow inherits Window {
                             text: root.inbound-vpn ? "From the first VPN connect until the app closes, blocks all traffic whenever the VPN is down (disconnect, server change, failure). The app's own traffic (tests, updates) stays allowed. Turn it off or close the app to get the network back" : "Needs VPN mode";
                         }
                     }
+                    if root.android-ui: Field {
+                        label: root.inbound-locked ? "Kill switch: on" : "Kill switch: off";
+                        Button {
+                            text: "Open Android's VPN settings";
+                            enabled: root.inbound-vpn || root.inbound-locked;
+                            clicked => { root.kill-switch-settings(); }
+                        }
+                        Note {
+                            text: !root.inbound-vpn ? "Needs VPN mode" : "Android's own, for Jiyu once it has connected: tap the gear beside Jiyu there, then turn on \"Always-on VPN\" and \"Block connections without VPN\". What does not go through Jiyu is blocked from then on, while Jiyu is disconnected too. Apps and sites that your rules send direct keep working while it is connected.";
+                        }
+                    }
                     Field {
                         label: "Global MTU";
                         HintLineEdit {
@@ -3240,14 +3202,14 @@ export component AppWindow inherits Window {
                         label: "Method";
                         ComboBox {
                             model: ["Tiny records", "SNI cut"];
-                            enabled: root.trick-hello;
+                            enabled: root.trick-cuts;
                             current-index <=> root.trick-method-index;
                             selected => { root.settings-changed(); }
                         }
                     }
                     TrickField {
                         label: "Fragment size";
-                        enabled: root.trick-hello && root.trick-method-index != 1;
+                        enabled: root.trick-cuts && root.trick-method-index != 1;
                         text <=> root.trick-size;
                         valid: root.trick-ok(root.trick-size, "range");
                         hint: "Not valid: a number or a range like 10-30";
@@ -3255,7 +3217,7 @@ export component AppWindow inherits Window {
                     }
                     TrickField {
                         label: "Fragment sleep";
-                        enabled: root.trick-hello;
+                        enabled: root.trick-cuts;
                         text <=> root.trick-sleep;
                         valid: root.trick-ok(root.trick-sleep, "range");
                         hint: "Not valid: a number or a range like 10-30";
@@ -3263,11 +3225,37 @@ export component AppWindow inherits Window {
                     }
                     TrickField {
                         label: "Max split (number of pieces, empty: no limit)";
-                        enabled: root.trick-hello && root.trick-method-index != 1;
+                        enabled: root.trick-cuts && root.trick-method-index != 1;
                         text <=> root.trick-max-split;
                         valid: root.trick-ok(root.trick-max-split, "split");
                         hint: "Empty for no limit, or a number from 1";
                         edited => { root.settings-changed(); }
+                    }
+                }
+                if root.section == 7: Card {
+                    title: "ECH";
+                    Note {
+                        text: "Encrypts the name of Argo's server in the ClientHello: the filter sees cloudflare-ech.com. For Argo alone, and with a fingerprint that has ECH: Chrome or Firefox from 120 on, or Auto (Settings > uTLS).";
+                    }
+                    SwitchRow {
+                        text: "Encrypt the server name";
+                        checked <=> root.trick-ech;
+                        toggled => { root.settings-changed(); }
+                    }
+                    Field {
+                        label: "Combine with";
+                        ComboBox {
+                            model: root.trick-ech-labels;
+                            enabled: root.trick-ech;
+                            current-index <=> root.trick-ech-with;
+                            selected => { root.settings-changed(); }
+                        }
+                        Note {
+                            text: root.trick-ech-with == 1 ? "Argo's ClientHello is cut by the method above, whether or not it is on for the rest. Tiny records of 1-3 get through where the SNI cut does not." : root.trick-ech-with == 2 ? "The filter is shown the name set in Settings > Spoof first." : "Some networks drop cloudflare-ech.com too: there, combine it with one of the others.";
+                        }
+                    }
+                    Note {
+                        text: "The key comes from your DNS servers, whichever way they are asked, or else over the download route of Argo's page.";
                     }
                 }
                 if root.section == 7: Card {
@@ -3501,7 +3489,7 @@ export component AppWindow inherits Window {
                             selected => { root.settings-changed(); }
                         }
                         Note {
-                            text: "How Argo's server list is got while you are not connected.";
+                            text: "How Argo's server list is got. " + root.route-note;
                         }
                     }
                     Field {
@@ -3887,7 +3875,7 @@ export component AppWindow inherits Window {
                     if root.proton-rows.length == 0 && !root.proton-busy: Note {
                         text: "No servers";
                     }
-                    for row in root.proton-rows: ProtonListRow {
+                    for row in root.proton-rows: ServerListRow {
                         item: row;
                         testing: root.proton-testing;
                         clicked => {
@@ -4521,7 +4509,7 @@ export component AppWindow inherits Window {
                 if root.section == 11: Card {
                     title: "DOMAIN FRONTING";
                     Note {
-                        text: "Where Psiphon's own servers are blocked, it reaches those behind Akamai through one of Akamai's many addresses, under the name of another site. A scanner finds both by itself; what you set here is used instead.";
+                        text: "Where Psiphon's own servers are blocked, it reaches those behind a CDN through one of the CDN's many addresses, under the name of another site. It finds both by itself; what you set here is used instead.";
                     }
                     Field {
                         label: "SNI (the name the filter sees)";
@@ -4531,20 +4519,54 @@ export component AppWindow inherits Window {
                             edited => { root.settings-changed(); }
                         }
                         Note {
-                            text: "For more than one, put commas between them. The Meek and TLS protocols that go straight to a server use it too.";
+                            text: "For more than one, put commas between them. The Meek and TLS protocols that go straight to a server use it too. Cloudflare takes no other site's name: there the hello has none.";
+                        }
+                    }
+                    Field {
+                        label: "Scan a CDN for IPs";
+                        HorizontalLayout {
+                            spacing: 8px;
+                            ComboBox {
+                                horizontal-stretch: 1;
+                                enabled: !root.psiphon-scanning;
+                                model: root.psiphon-cdn-labels;
+                                current-index <=> root.psiphon-cdn;
+                            }
+                            Button {
+                                text: root.psiphon-scanning ? "Stop" : "Start scan";
+                                primary: !root.psiphon-scanning;
+                                clicked => {
+                                    if root.psiphon-scanning { root.psiphon-scan-stop(); } else { root.psiphon-scan(); }
+                                }
+                            }
+                        }
+                        if root.psiphon-scan-note != "": Note {
+                            danger: root.psiphon-scan-failed;
+                            text: root.psiphon-scan-note;
+                        }
+                        Note {
+                            text: "Tries the CDN's official addresses, 40 a second, with a real tunnel under the SNI above, until 20 work. They go into the list below. Hardly any of Cloudflare's lead to Psiphon.";
                         }
                     }
                     Field {
                         label: "IPs to connect through";
                         HintTextEdit {
                             height: 110px;
+                            enabled: !root.psiphon-scanning;
                             text <=> root.psiphon-edges;
                             hint-text: "Automatic, or your list";
                             wrap: word-wrap;
                             edited => { root.settings-changed(); }
                         }
                         Note {
-                            text: "Akamai's IPv4 addresses and ranges, such as 2.16.16.0/24 or 2.16.16.150-160, on lines or apart by commas. All of them are tried, 40 a second, until one connects.";
+                            text: "A CDN's IPv4 addresses and ranges, such as 2.16.16.0/24 or 2.16.16.150-160, on lines or apart by commas. Auto and the protocols with CDN in their name try them all until one connects.";
+                        }
+                        if root.psiphon-edges != "" && !root.psiphon-scanning: Button {
+                            text: "Clear, back to automatic";
+                            clicked => {
+                                root.psiphon-edges = "";
+                                root.settings-changed();
+                            }
                         }
                     }
                 }
@@ -4587,7 +4609,7 @@ export component AppWindow inherits Window {
                             selected => { root.settings-changed(); }
                         }
                         Note {
-                            text: "How the list is got while you are not connected; when connected it comes through the connection.";
+                            text: "How the list is got. " + root.route-note;
                         }
                     }
                     if root.psiphon-error != "": Note {
@@ -4636,7 +4658,7 @@ export component AppWindow inherits Window {
                         if !root.psiphon-testing: Button {
                             text: "Test";
                             enabled: !root.psiphon-busy && root.psiphon-servers.length > 0;
-                            clicked => { root.psiphon-test-all(); }
+                            clicked => { root.psiphon-test(""); }
                         }
                         VerticalLayout {
                             alignment: center;
@@ -4669,15 +4691,14 @@ export component AppWindow inherits Window {
                     if root.psiphon-count == "" && !root.psiphon-busy: Note {
                         text: "No list yet: get it above. Until then Psiphon uses the list built into Jiyu.";
                     }
-                    for s in root.psiphon-servers: PsiphonRow {
-                        ip: s.ip;
-                        detail: s.detail;
-                        state: s.state;
-                        result: s.result;
-                        error: s.error;
-                        runs: s.runs;
-                        selected: !root.psiphon-auto && s.ip == root.psiphon-pinned;
-                        clicked => { root.psiphon-pin(s.ip); }
+                    for row in root.psiphon-servers: ServerListRow {
+                        item: row;
+                        testing: root.psiphon-busy;
+                        clicked => {
+                            if row.kind == "country" { root.psiphon-toggle(row.id); } else { root.psiphon-pin(row.id); }
+                        }
+                        toggle => { root.psiphon-toggle(row.id); }
+                        test => { root.psiphon-test(row.id); }
                     }
                 }
                 if root.section == 11: Note {
@@ -5113,7 +5134,7 @@ export component AppWindow inherits Window {
                 wrap: word-wrap;
             }
             if !root.android-ui || root.height > 440px: Text {
-                text: root.android-ui ? "For a subscription link: the way it is downloaded" : "For a subscription link: its user agent, and the way it is downloaded";
+                text: (root.android-ui ? "For a subscription link: the way it is downloaded. " : "For a subscription link: its user agent, and the way it is downloaded. ") + root.route-note;
                 color: Theme.muted;
                 font-size: 12px;
                 wrap: word-wrap;
@@ -5148,7 +5169,7 @@ export component AppWindow inherits Window {
                 Button {
                     text: "Save";
                     primary: true;
-                    enabled: !root.android-ui || (root.profiles-editable && root.dialog-content != "");
+                    enabled: !root.android-ui || (root.profiles-fetchable && root.dialog-content != "");
                     clicked => { root.add-profile(root.dialog-name, root.dialog-content); }
                 }
             }

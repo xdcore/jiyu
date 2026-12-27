@@ -17,7 +17,7 @@ async fn main() {
     let ask: Value = serde_json::from_reader(std::io::stdin()).unwrap();
     let data: std::path::PathBuf = ask["data"].as_str().unwrap().into();
     // PAST_TUNNEL=1: past a VPN that runs, as a connect goes
-    let past = || dns::Ways { udp: argo::udp_past_tunnel(), tcp: argo::Reach::past_tunnel(&ask).dial };
+    let past = || argo::past_tunnel();
     let ways = std::env::var_os("PAST_TUNNEL").map_or_else(dns::Ways::plain, |_| past());
     let place = tor::Place { hop: chain::Hop::direct(ways.clone()), servers: dns::Client::both(&ask, &ways).unwrap(), data, log: Arc::new(move |_, says| if std::env::var_os("TRACE").is_some() { eprintln!("{:6.1} {says}", began.elapsed().as_secs_f32()) }) };
     let tunnel = tor::Tunnel::open(&ask["tor"], &ask, place).await.unwrap();

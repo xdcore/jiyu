@@ -8,10 +8,10 @@ cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
 
 # SlipNet's key for its slipnet-enc:// links (net/src/tunnel_links.rs), kept out of git
-SLIPNET_KEY=$(sed -n 's/^slip-enc-key="\{0,1\}\([0-9a-fA-F]\{64\}\)"\{0,1\}[[:space:]]*$/\1/p' ../.env 2>/dev/null || true)
-[ -n "$SLIPNET_KEY" ] && export SLIPNET_KEY || echo "No slip-enc-key in ../.env: this build asks for the key of slipnet-enc:// links" >&2
+SLIPNET_KEY=$(sed -n 's/^slip-enc-key="\{0,1\}\([0-9a-fA-F]\{64\}\)"\{0,1\}[[:space:]]*$/\1/p' .env 2>/dev/null || true)
+[ -n "$SLIPNET_KEY" ] && export SLIPNET_KEY || echo "No slip-enc-key in .env: this build asks for the key of slipnet-enc:// links" >&2
 
-# Cargo takes three numbers: its 0.9.7-1 is 0.9.7.1
+# Cargo takes three numbers: its 0.9.7-1 is 0.9.7.1. The epoch before it, in the package alone: 1.0.0 came after 9.9.41
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1 | tr - .)
 name="jiyu_${version}_amd64"
 root="target/deb/$name"
@@ -36,9 +36,9 @@ windowing="libwayland-client0, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libx
 mkdir -p "$root/DEBIAN"
 cat >"$root/DEBIAN/control" <<EOF
 Package: jiyu
-Version: $version
+Version: 1:$version
 Architecture: amd64
-Maintainer: Jiyu personal build <noreply@localhost>
+Maintainer: XD and Claude <noreply@localhost>
 Depends: ${libs:+$libs, }$windowing, pkexec | policykit-1
 Recommends: xdg-utils, nftables, libwebkit2gtk-4.1-0
 Installed-Size: $(du -sk "$root/usr" "$root/opt" | awk '{s += $1} END {print s}')

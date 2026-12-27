@@ -87,7 +87,15 @@ TCP only, Psiphon UDP too, but for QUIC. Their remote DNS supports TCP, TLS and 
 plain DNS goes over TCP, and QUIC and HTTP/3 are rejected for remote DNS.
 Proton's account operations use the Rust client shared with Linux and Android
 device information from Java. The WireGuard UDP, TCP and Stealth links and
-chain orchestration run in Rust. Always-on startup remains unavailable.
+chain orchestration run in Rust.
+
+The kill switch is Android's own: "Always-on VPN" with "Block connections without
+VPN", in its VPN settings, which only the user can turn on; the Inbound page opens
+them and says whether it is on. Android then starts Jiyu at the first unlock, and
+Jiyu connects what was connected last and, behind the block, tries again until it
+does. Direct rules keep working: Jiyu carries those connections over sockets of its
+own, which the block leaves alone. An app given to `addDisallowedApplication`
+instead would lose the network, so only Jiyu itself is.
 
 Run `cargo test -p jiyu-android` on Linux. The packet test uses a datagram socket
 pair and a local Trojan peer. For a real import check, point `LINKS` at a private

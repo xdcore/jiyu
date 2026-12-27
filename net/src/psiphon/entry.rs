@@ -1,5 +1,6 @@
 //! Psiphon's servers: what the entries of its signed list say of each.
 
+use super::edges::{CDNS, Cdn};
 use btls::hash::MessageDigest;
 use btls::pkey::PKey;
 use btls::sign::Verifier;
@@ -7,12 +8,13 @@ use serde_json::{Map, Value};
 use std::io::Read;
 
 /// The regions Psiphon can exit in (Hiddify's PsiphonRegion), AUTO first.
-pub const REGIONS: [(&str, &str); 32] = [
+pub const REGIONS: [(&str, &str); 35] = [
     ("AUTO", "Auto"),
     ("AT", "Austria"),
     ("AU", "Australia"),
     ("BE", "Belgium"),
     ("BG", "Bulgaria"),
+    ("BR", "Brazil"),
     ("CA", "Canada"),
     ("CH", "Switzerland"),
     ("CZ", "Czech Republic"),
@@ -25,10 +27,12 @@ pub const REGIONS: [(&str, &str); 32] = [
     ("GB", "United Kingdom"),
     ("HR", "Croatia"),
     ("HU", "Hungary"),
+    ("ID", "Indonesia"),
     ("IE", "Ireland"),
     ("IN", "India"),
     ("IT", "Italy"),
     ("JP", "Japan"),
+    ("LT", "Lithuania"),
     ("LV", "Latvia"),
     ("NL", "Netherlands"),
     ("NO", "Norway"),
@@ -104,6 +108,22 @@ impl Server {
     /// The port a TCP test dials: protocol's when it runs it over TCP, else its first.
     pub fn tcp_port(&self, protocol: &str) -> Option<u16> {
         self.tcp_ports.iter().find(|p| p.0 == protocol).or(self.tcp_ports.first()).map(|p| p.1)
+    }
+
+    /// The CDN in front of it, where there is one.
+    pub fn cdn(&self) -> &'static Cdn {
+        // a new one is taken for the one that most are behind
+        CDNS.iter().find(|c| c.id == self.text("frontingproviderid")).unwrap_or(&CDNS[0])
+    }
+
+    /// Whether its CDN takes no other site's name in the hello, so that there is to be none.
+    pub(super) fn nameless(&self) -> bool {
+        self.entry.get("meekfrontingdisablesni") == Some(&Value::Bool(true))
+    }
+
+    /// What its CDN knows it by.
+    pub(super) fn hosts(&self) -> Vec<&str> {
+        self.list("meekfrontinghosts").into_iter().chain([self.text("meekfrontinghost")]).filter(|h| !h.is_empty()).collect()
     }
 
     pub(super) fn text(&self, name: &str) -> &str {

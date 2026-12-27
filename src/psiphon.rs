@@ -2,14 +2,15 @@
 //! from it and the one built in (jiyu_net::psiphon). Its servers are tested and one can be pinned (Settings > Psiphon).
 
 use crate::argo;
+use crate::countries::Test;
 use crate::store::{self, Settings};
 use base64::Engine;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-pub use jiyu_net::psiphon::{LIST_URL, PROTOCOLS, REGIONS, Server, called, country, read_servers};
+pub use jiyu_net::psiphon::{LIST_URL, PROTOCOLS, REGIONS, Server, built_in, called, read_servers};
 
 pub fn list_file() -> PathBuf {
     store::data_dir().join("psiphon_server_list")
@@ -52,37 +53,24 @@ pub struct State {
     pub list: argo::State,
     pub servers: HashMap<String, Server>,
     pub errors: HashMap<String, String>,
+    /// countries opened or closed against their default (crate::countries)
+    pub toggled: HashSet<String>,
 }
 
 impl State {
-    pub fn set_servers(&mut self, servers: Vec<Server>, got_at: SystemTime) {
-        self.list.servers = servers.iter().map(|s| s.ip.clone()).collect();
-        self.list.got_at = Some(got_at);
+    /// `got_at`: when the app got them; None of the list built in.
+    pub fn set_servers(&mut self, servers: Vec<Server>, got_at: Option<SystemTime>) {
+        self.list.got_at = got_at;
         self.servers = servers.into_iter().map(|s| (s.ip.clone(), s)).collect();
     }
 
-    /// The IPs the page lists: the region's (all with AUTO) and the pinned one, by country, those that
-    /// worked first, the fastest first, then the untested, then the failed. While a test runs, in the
-    /// order it began with: rows do not jump under the pointer.
-    pub fn rows(&self, region: &str, hide_failed: bool, pinned: &str) -> Vec<String> {
-        let order = self.list.frozen.clone().unwrap_or_else(|| self.order());
-        let shown: Vec<String> = order
-            .into_iter()
-            .filter(|ip| region == "AUTO" || ip == pinned || self.servers.get(ip).is_some_and(|s| s.region == region))
-            .collect();
-        argo::filtered(&shown, &self.list.tests, "", hide_failed, pinned)
-    }
-
-    fn order(&self) -> Vec<String> {
-        let rank = |ip: &String| match self.list.tests.get(ip) {
-            Some(&ms) if ms >= 0 => (0, ms),
-            None => (1, 0),
-            Some(_) => (2, 0),
-        };
-        let country = |ip: &String| self.servers.get(ip).map(|s| country(&s.region)).unwrap_or_default();
-        let mut v = self.list.servers.clone();
-        v.sort_by(|a, b| country(a).cmp(&country(b)).then(rank(a).cmp(&rank(b))).then(a.cmp(b)));
-        v
+    pub fn test(&self, ip: &str) -> Test {
+        match self.list.tests.get(ip) {
+            _ if self.list.testing.contains(ip) => Test::Running,
+            Some(&ms) if ms >= 0 => Test::Ok(ms as u64),
+            Some(_) => Test::Failed(self.errors.get(ip).cloned().unwrap_or_default()),
+            None => Test::None,
+        }
     }
 
     /// Starts a test of these IPs: its number.
@@ -92,7 +80,6 @@ impl State {
             self.list.tests.remove(ip);
             self.errors.remove(ip);
         }
-        self.list.frozen = Some(self.order());
         run
     }
 
@@ -212,22 +199,6 @@ pub async fn test<F>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn rows_by_country_then_speed() {
-        let server = |ip: &str, region: &str| {
-            let mut server = Server::default();
-            (server.ip, server.region) = (ip.into(), region.into());
-            server
-        };
-        let mut st = State::default();
-        st.set_servers(vec![server("1", "US"), server("2", "DE"), server("3", "DE"), server("4", "DE")], SystemTime::UNIX_EPOCH);
-        st.list.tests = [("2".to_string(), -1), ("3".to_string(), 300), ("4".to_string(), 100)].into();
-        assert_eq!(st.rows("AUTO", false, ""), ["4", "3", "2", "1"]);
-        // the region's, the pinned one too; hide failed keeps the pinned
-        assert_eq!(st.rows("DE", true, "1"), ["4", "3", "1"]);
-        assert_eq!(st.rows("DE", true, "2"), ["4", "3", "2"]);
-    }
 
     #[test]
     fn a_stopped_test_drops_late_results() {

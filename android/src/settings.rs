@@ -1,5 +1,6 @@
 use crate::activity::AppWindow;
 use jiyu_net::fetch::ROUTES;
+use jiyu_net::ech::WITH;
 use jiyu_net::psiphon::{PROTOCOLS, REGIONS, called};
 use serde_json::{Value, json};
 use slint::{ModelRc, SharedString, VecModel};
@@ -7,7 +8,7 @@ use std::path::Path;
 
 const NETWORKS: &[&str] = &["public", "bridge", "falcon"];
 const ARGO_REGIONS: &[&str] = &["ir", "other"];
-const PROTON_FETCH: &[&str] = &["auto", "direct", "fragment", "warp", "tor", "dnstt", "mhr"];
+const PROTON_FETCH: &[&str] = &["auto", "direct", "proxy", "fragment", "warp", "tor", "dnstt", "mhr"];
 const ENDPOINTS: &[&str] = &["profile", "scan", "custom"];
 const HTTP: &[&str] = &["auto", "h3", "h2"];
 const TEST_URLS: &[&str] = &[
@@ -86,6 +87,16 @@ pub(crate) fn route_key(index: i32) -> &'static str {
 }
 pub(crate) fn route_index(key: &str) -> i32 {
     ROUTES.iter().position(|r| r.0 == key).unwrap_or(0) as i32
+}
+/// Why nothing can be fetched over this route now.
+pub(crate) fn fetch_refused(ui: &AppWindow, route: &str) -> Option<&'static str> {
+    match ui.get_state().as_str() {
+        "off" => None,
+        // a tunnel of its own may be of the same account, or key, as the connection's
+        "on" if matches!(route, "warp" | "tor" | "dnstt") => Some("Disconnect first, or pick the route Proxy."),
+        "on" => None,
+        _ => Some("Wait for the connection."),
+    }
 }
 /// The route's mode: WARP's is its tunnel's.
 pub(crate) fn fetch_mode(settings: &Value, route: &str) -> String {
@@ -222,6 +233,9 @@ pub(crate) fn show(ui: &AppWindow, value: &Value) {
     crate::utls::show_page(ui, value["tls-fingerprint"].as_str().unwrap_or_default());
     let tricks = &value["tls-tricks"];
     ui.set_trick_hello(flag(&tricks["enable-fragment"]));
+    ui.set_trick_ech(flag(&tricks["enable-ech"]));
+    ui.set_trick_ech_labels(labels(WITH.iter().map(|w| w.1)));
+    ui.set_trick_ech_with(WITH.iter().position(|w| tricks["ech-with"] == w.0).unwrap_or(0) as i32);
     ui.set_trick_segments(flag(&tricks["enable-segment-fragment"]));
     ui.set_trick_method_index(i32::from(tricks["fragment-method"] == "sni"));
     ui.set_trick_size(tricks["fragment-size"].as_str().unwrap_or("1-10").into());
@@ -364,6 +378,8 @@ pub(crate) fn snapshot(ui: &AppWindow) -> Value {
         },
         "tls-tricks": {
             "enable-fragment": ui.get_trick_hello(),
+            "enable-ech": ui.get_trick_ech(),
+            "ech-with": WITH.get(ui.get_trick_ech_with() as usize).map_or("", |w| w.0),
             "fragment-method": if ui.get_trick_method_index() == 1 { "sni" } else { "" },
             "enable-segment-fragment": ui.get_trick_segments(),
             "fragment-size": ui.get_trick_size().trim(),

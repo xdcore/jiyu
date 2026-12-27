@@ -309,6 +309,9 @@ pub struct TlsTricks {
     pub segment_size: String,
     pub segment_sleep: String,
     pub segment_max_split: String,
+    /// the name of Argo's server encrypted (jiyu_net::ech), and with what of its WITH
+    pub ech: bool,
+    pub ech_with: String,
 }
 
 impl Default for TlsTricks {
@@ -325,6 +328,8 @@ impl Default for TlsTricks {
             segment_size: "10-100".into(),
             segment_sleep: "10-20".into(),
             segment_max_split: String::new(),
+            ech: false,
+            ech_with: String::new(),
         }
     }
 }
@@ -411,6 +416,16 @@ impl Inbound {
     /// The modes with the TUN, which the VPN service runs.
     pub fn vpn(&self) -> bool {
         self.mode == "vpn" || self.mode == "router"
+    }
+
+    /// What the local proxy port asks for: the system proxy's asks for nothing.
+    pub fn password(&self) -> Option<&str> {
+        (self.local_proxy_auth && self.mode != "system-proxy").then_some(self.secret.as_str())
+    }
+
+    /// How this process gets into the connection these made.
+    pub fn dial(&self) -> Result<jiyu_net::inbound::Dial, String> {
+        if self.vpn() { Ok(jiyu_net::fetch::sockets()) } else { jiyu_net::fetch::local_proxy(self.mixed_port, self.password()) }
     }
 }
 
@@ -544,6 +559,8 @@ impl Settings {
                 "segment-size": t.segment_size,
                 "segment-sleep": t.segment_sleep,
                 "segment-max-split": t.segment_max_split,
+                "enable-ech": t.ech,
+                "ech-with": t.ech_with,
             },
             "spoof": {
                 "enabled": self.spoof.on,

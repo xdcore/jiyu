@@ -5,8 +5,8 @@ cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
 
 # SlipNet's key for its slipnet-enc:// links (net/src/tunnel_links.rs), kept out of git
-SLIPNET_KEY=$(sed -n 's/^slip-enc-key="\{0,1\}\([0-9a-fA-F]\{64\}\)"\{0,1\}[[:space:]]*$/\1/p' ../.env 2>/dev/null || true)
-[ -n "$SLIPNET_KEY" ] && export SLIPNET_KEY || echo "No slip-enc-key in ../.env: this build asks for the key of slipnet-enc:// links" >&2
+SLIPNET_KEY=$(sed -n 's/^slip-enc-key="\{0,1\}\([0-9a-fA-F]\{64\}\)"\{0,1\}[[:space:]]*$/\1/p' .env 2>/dev/null || true)
+[ -n "$SLIPNET_KEY" ] && export SLIPNET_KEY || echo "No slip-enc-key in .env: this build asks for the key of slipnet-enc:// links" >&2
 export ANDROID_HOME="${ANDROID_HOME:-$HOME/Android/Sdk}"
 export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$ANDROID_HOME/ndk/30.0.16248370}"
 export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"

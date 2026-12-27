@@ -9,19 +9,29 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
-type Asked = tokio::sync::oneshot::Sender<(tokio::runtime::Handle, jiyu_net::inbound::Dial)>;
+type Asked = (String, u16, tokio::sync::oneshot::Sender<std::io::Result<Box<dyn jiyu_net::inbound::Stream>>>);
 
-/// Where the app's URL test asks the connection there is for its way.
-static LIVE: std::sync::Mutex<Option<mpsc::Sender<Asked>>> = std::sync::Mutex::new(None);
-
-/// The questions a running connection answers, until it ends.
+/// The streams that the app asks its own running connection for (a URL test, the fetch route Proxy), until it ends: the app's
+/// sockets are outside the VPN.
 pub(crate) struct Live(mpsc::Receiver<Asked>);
 
 impl Live {
     pub(crate) fn new() -> Self {
+        let (live, dial) = Self::pair();
+        jiyu_net::fetch::set_live(Some(dial));
+        live
+    }
+
+    fn pair() -> (Self, jiyu_net::inbound::Dial) {
         let (ask, asked) = mpsc::channel(1);
-        *LIVE.lock().unwrap() = Some(ask);
-        Self(asked)
+        (Self(asked), Arc::new(move |host, port| {
+            let ask = ask.clone();
+            Box::pin(async move {
+                let (reply, answer) = tokio::sync::oneshot::channel();
+                let _ = ask.send((host, port, reply)).await;
+                answer.await.unwrap_or_else(|_| Err(std::io::Error::other("The VPN is not connected.")))
+            })
+        }))
     }
 
     pub(crate) async fn asked(&mut self) -> Asked {
@@ -33,22 +43,26 @@ impl Live {
     }
 }
 
-pub(crate) fn answer_live(asked: Asked, carrier: Carrier, routing: &Option<Arc<Routing>>) {
-    if let Some(routing) = routing {
-        let _ = asked.send((tokio::runtime::Handle::current(), carrier.explicit_dial(routing.clone())));
+impl Drop for Live {
+    fn drop(&mut self) { jiyu_net::fetch::set_live(None); }
+}
+
+/// Opened on the connection's own runtime: what it shares between streams must outlive this one.
+pub(crate) fn answer_live((host, port, reply): Asked, carrier: Carrier, routing: &Option<Arc<Routing>>) {
+    let Some(routing) = routing else { return };
+    // the certificate MHR makes for the apps is one that Jiyu does not trust
+    if port == 443 && matches!(carrier, Carrier::Mhr(_)) {
+        let _ = reply.send(Err(std::io::Error::other("this connection is MHR's: pick the route MHR")));
+        return;
     }
+    let opening = carrier.explicit_dial(routing.clone())(host, port);
+    tokio::spawn(async move { let _ = reply.send(opening.await); });
 }
 
 /// The delay of the settings' test address through the connection there is, as an app's request goes.
 #[cfg(target_os = "android")]
 pub(crate) async fn test_live(settings: serde_json::Value) -> Result<Duration, String> {
-    const ENDED: &str = "The VPN is not connected.";
-    let ask = LIVE.lock().unwrap().clone().ok_or(ENDED)?;
-    let (asked, answer) = tokio::sync::oneshot::channel();
-    ask.send(asked).await.map_err(|_| ENDED)?;
-    let (runtime, dial) = answer.await.map_err(|_| ENDED)?;
-    // on the connection's own runtime: what it shares between streams must outlive this test
-    runtime.spawn(async move { jiyu_net::url_test::over(&settings, &dial).await }).await.map_err(|_| ENDED)?
+    jiyu_net::url_test::over(&settings, &jiyu_net::fetch::live()?).await
 }
 
 #[derive(Clone)]
@@ -393,6 +407,28 @@ mod tests {
         for bad in ["tcp://", "ftp://1.1.1.1", "172.19.0.53", "udp://0.0.0.0", "127.0.0.1", "tls://1.1.1.1:0"] {
             assert!(crate::routing::dns_addresses(&serde_json::json!({"remote-dns-address":bad})).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn the_app_asks_its_own_connection_until_it_ends() {
+        let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", site.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = site.accept().await {
+                let _ = tcp.read(&mut [0; 1024]).await;
+                tcp.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await.unwrap();
+            }
+        });
+        let (mut live, dial) = Live::pair();
+        let settings = serde_json::json!({});
+        let routing = Some(Arc::new(Routing::new(&settings, std::path::Path::new(".")).unwrap()));
+        let connection = tokio::spawn(async move { loop { answer_live(live.asked().await, Carrier::Direct, &routing) } });
+        let way = jiyu_net::fetch::Way::Live { dial: &dial, hello: jiyu_net::tls::hello("chrome") };
+        let ask = || jiyu_net::fetch::get(&way, &url, &[], Duration::from_secs(5));
+        assert_eq!(ask().await.unwrap().0, 204);
+        connection.abort();
+        assert!(connection.await.is_err());
+        assert!(ask().await.unwrap_err().contains("not connected"));
     }
 
     #[tokio::test]

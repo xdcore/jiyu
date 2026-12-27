@@ -85,8 +85,8 @@ pub struct Tls {
     pub insecure: bool,
     pub hello: &'static Hello,
     pub tricks: Tricks,
-    /// an ECHConfigList the server name is hidden in
-    pub ech: Option<Vec<u8>>,
+    /// what the server name is hidden with
+    pub ech: Option<crate::ech::Key>,
     /// the server is told so in the hello, and the site it fronts is another's
     pub reality: Option<Reality>,
     /// the server's certificate is one of these (SHA-256), whoever signed it
@@ -95,10 +95,15 @@ pub struct Tls {
 
 impl Tls {
     async fn connect<S: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug>(&self, io: S, alpn: Option<&[u8]>) -> io::Result<TlsStream<S>> {
+        let ech = self.ech.as_ref().map(crate::ech::Key::list);
         let made = match &self.reality {
             Some(reality) => crate::reality::connect(io, &self.server_name, self.hello, reality).await,
-            None => crate::tls::connect_alpn(io, &self.server_name, self.hello, self.insecure || !self.pins.is_empty(), alpn, self.ech.as_deref()).await,
-        }?;
+            None => crate::tls::connect_alpn(io, &self.server_name, self.hello, self.insecure || !self.pins.is_empty(), alpn, ech.as_deref()).await,
+        };
+        if let (Err(e), Some(key)) = (&made, &self.ech) && let Some(now) = crate::tls::ech_now(e) {
+            key.renew(now.clone());
+        }
+        let made = made?;
         if self.reality.is_none() && !self.pins.is_empty() && !self.pinned(made.ssl().peer_certificate()) {
             return Err(other("TLS: the server's certificate is not the one the config has"));
         }
@@ -221,6 +226,14 @@ impl Outbound {
     }
 
     async fn base_under(&self, alpn: Option<&[u8]>, direct: Option<&Direct>) -> io::Result<Stream> {
+        match self.base_once(alpn, direct).await {
+            // the server's ECH key is another since the connect: it told which
+            Err(e) if crate::tls::ech_now(&e).is_some() => self.base_once(alpn, direct).await,
+            made => made,
+        }
+    }
+
+    async fn base_once(&self, alpn: Option<&[u8]>, direct: Option<&Direct>) -> io::Result<Stream> {
         let mut failed = other("the server has no address");
         for &address in &self.addresses {
             let tcp = match (self.dial)(address).await {
@@ -266,7 +279,8 @@ impl Outbound {
         let tls = self.tls.as_ref().filter(|t| t.pins.is_empty()).ok_or_else(|| other("HTTP/3 without TLS, or with a pinned certificate"))?;
         let mut failed = other("the server has no address");
         for &address in &self.addresses {
-            let ssl = crate::tls::quic_ssl_to(&tls.server_name, tls.hello, tls.insecure, tls.ech.as_deref())?;
+            // shortcut: over QUIC a server's new ECH key is not learned, a new connect gets it; read it in crate::quic if it matters
+            let ssl = crate::tls::quic_ssl_to(&tls.server_name, tls.hello, tls.insecure, tls.ech.as_ref().map(crate::ech::Key::list).as_deref())?;
             let mut config = quinn::ClientConfig::new(crate::quic::Client::new(ssl));
             let mut transport = quinn::TransportConfig::default();
             transport.keep_alive_interval(Some(Duration::from_secs(10)));

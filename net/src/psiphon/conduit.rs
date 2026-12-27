@@ -2,7 +2,7 @@
 //! the two: it is asked over HTTPS through a CDN, in packets of Noise that are hidden once more under a key all clients have;
 //! then WebRTC goes to the device, and Psiphon's own SSH on that, so the volunteer sees none of it.
 
-use super::edges::drawn;
+use super::edges::{CDNS, drawn};
 use super::entry::Server;
 use super::{Finder, Way, other};
 use crate::cbor::Cbor;
@@ -436,9 +436,9 @@ impl Finder {
         if let Some((http, host)) = kept && let Ok(begun) = Begun::new(http, spec.clone(), host).await {
             return Ok(begun);
         }
-        // Psiphon's own fronted servers are behind the same CDN, under the same names
+        // most of Psiphon's own fronted servers are behind the same CDN, under the same names
         let own = spec.fronts.iter().find(|(pattern, _)| pattern.contains("akamai"));
-        let servers: Vec<_> = self.known_any().into_iter().filter(|s| s.runs(FRONTED)).collect();
+        let servers: Vec<_> = self.known_any().into_iter().filter(|s| s.runs(FRONTED) && s.cdn().name == CDNS[0].name).collect();
         let first = self.edges.lock().unwrap().iter().map(|edge| Way { server: servers.first().cloned().unwrap_or_default(), protocol: FRONTED, edge: Some(edge.clone()) }).collect();
         let through_ours = async {
             let (_, host) = own.expect("asked below");

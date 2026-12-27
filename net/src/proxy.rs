@@ -28,6 +28,19 @@ pub struct Fixed {
     pub download: Option<Box<Fixed>>,
 }
 
+impl Fixed {
+    /// Its TLS, with the ECH that it is to have: a key is asked of `servers`, in turn.
+    pub async fn secured(&self, servers: &[Arc<crate::dns::Client>]) -> Result<Option<crate::v2ray::Tls>, String> {
+        let Some(mut tls) = self.tls.clone() else { return Ok(None) };
+        tls.ech = match &self.ech {
+            Ech::Off => None,
+            Ech::Config(list) => Some(crate::ech::Key::new(list.clone())),
+            Ech::Lookup(name) => Some(crate::ech::key(servers, name).await?),
+        };
+        Ok(Some(tls))
+    }
+}
+
 // the server and the user are the config's secrets: never printed
 impl std::fmt::Debug for Fixed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

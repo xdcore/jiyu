@@ -323,7 +323,7 @@ pub(crate) mod tests {
     }
 
     fn to(port: u16, tls: Option<Option<Vec<u8>>>, transport: Transport) -> Arc<Outbound> {
-        let tls = tls.map(|ech| Tls { server_name: "front.test".into(), insecure: true, hello: crate::tls::hello("chrome"), tricks: Default::default(), ech, reality: None, pins: vec![] });
+        let tls = tls.map(|ech| Tls { server_name: "front.test".into(), insecure: true, hello: crate::tls::hello("chrome"), tricks: Default::default(), ech: ech.map(crate::ech::Key::new), reality: None, pins: vec![] });
         Arc::new(Outbound::new(vec![SocketAddr::from(([127, 0, 0, 1], port))], tls, transport, crate::mhr::plain_dial()))
     }
 

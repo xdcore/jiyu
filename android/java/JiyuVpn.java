@@ -13,6 +13,11 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
+import android.provider.Settings;
+import android.system.ErrnoException;
+import android.system.Os;
+import android.system.OsConstants;
+import android.system.StructPollfd;
 import android.widget.Toast;
 import app.hiddify.com.R;
 import java.io.IOException;
@@ -114,20 +119,37 @@ public final class JiyuVpn extends VpnService {
         }
     }
 
+    /** Whether Android blocks what does not go through its Always-on VPN, and that is Jiyu. */
+    static boolean killSwitch(Context context) {
+        try {
+            // isLockdownEnabled() says no while the VPN is down; every app may read this, on Android 8 to 16
+            return Settings.Secure.getInt(context.getContentResolver(), "always_on_vpn_lockdown", 0) != 0 && prepare(context) == null;
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
     @Override public int onStartCommand(Intent intent, int flags, int id) {
-        if (intent == null || STOP.equals(intent.getAction())) {
+        if (intent != null && STOP.equals(intent.getAction())) {
             disconnect();
             return START_NOT_STICKY;
         }
-        if (running) return START_NOT_STICKY;
-        String config = intent.getStringExtra("config");
+        // none of ours: Android starts it, as its Always-on VPN or again after the process died (no intent then)
+        String given = intent == null ? null : intent.getStringExtra("config");
+        int after = given == null || killSwitch(this) ? START_STICKY : START_NOT_STICKY;
+        if (running) return after;
+        String config = given == null ? last(this) : given;
         setState(this, "Connecting");
         ParcelFileDescriptor[] pipe = null;
         try {
-            JSONObject request = config == null ? new JSONObject() : new JSONObject(config);
+            JSONObject request = config.isEmpty() ? new JSONObject() : new JSONObject(config);
             title = request.optString("title");
             startForeground(NOTIFICATION, notification("Connecting").build());
-            if (config == null || (!proxyOnly(config) && prepare(this) != null)) throw new IOException();
+            if (config.isEmpty()) {
+                finish("Open Jiyu and connect once.");
+                return START_NOT_STICKY;
+            }
+            if (!proxyOnly(config) && prepare(this) != null) throw new IOException();
             JSONObject settings = request.optJSONObject("settings");
             profile = settings == null ? "" : settings.optString("builtin-profile");
             // the Keystore takes its time
@@ -140,8 +162,9 @@ public final class JiyuVpn extends VpnService {
         } catch (IOException | JSONException | RuntimeException e) {
             if (pipe != null) close(pipe[0]);
             finish("Cannot open the Android VPN interface.");
+            return START_NOT_STICKY;
         }
-        return START_NOT_STICKY;
+        return after;
     }
 
     // Rust calls this after discovering the selected tunnel's addresses. A detached descriptor
@@ -219,11 +242,35 @@ public final class JiyuVpn extends VpnService {
         try (ParcelFileDescriptor cancel = control) {
             String dns = getSharedPreferences("jiyu", MODE_PRIVATE).getString("dns", DEFAULT_DNS);
             result = runTunnel(cancel.getFd(), config, getFilesDir().getAbsolutePath(), dns);
+            // Android starts its Always-on VPN once: behind the kill switch, trying again is ours to do
+            while (!result.isEmpty() && killSwitch(this)) {
+                result = stoppedAfter(cancel, result) ? "" : runTunnel(cancel.getFd(), config, getFilesDir().getAbsolutePath(), dns);
+            }
         } catch (RuntimeException | IOException e) {
             result = "VPN stopped unexpectedly.";
         }
         final String message = result;
         main.post(() -> { if (!destroyed) finish(message); });
+    }
+
+    /** Says why it failed and waits before the next try; true: stopped meanwhile. */
+    private boolean stoppedAfter(ParcelFileDescriptor control, String why) {
+        main.post(() -> {
+            if (destroyed || shutdown == null) return;
+            stopTrafficUpdates();
+            error.set(why);
+            setState(this, "Connecting");
+            getSystemService(NotificationManager.class).notify(NOTIFICATION, notification("Connecting").setContentText(why).build());
+        });
+        StructPollfd closed = new StructPollfd();
+        closed.fd = control.getFileDescriptor();
+        closed.events = (short) OsConstants.POLLIN;
+        try {
+            // disconnect() closes the other end
+            return Os.poll(new StructPollfd[] { closed }, 5000) != 0;
+        } catch (ErrnoException e) {
+            return true;
+        }
     }
 
     // Called by Rust once both the proxy addresses and the stack are ready.

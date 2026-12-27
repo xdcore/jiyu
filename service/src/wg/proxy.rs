@@ -3,7 +3,6 @@
 //! kept alive and signed out); the DNS rides on it too.
 
 use super::plan::{Fixed, Proxy};
-use jiyu_net::masque::Ech;
 use jiyu_net::dns::{Client, Kind, Server, Ways};
 use jiyu_net::argo::{self, Files, Reach, Refused, Session};
 use jiyu_net::tun::UdpFlow;
@@ -71,7 +70,7 @@ pub async fn delay(settings: &str, config: &str, server: &str) -> Result<std::ti
     if server.is_empty() {
         return jiyu_net::url_test::delay(&s, config, &crate::data_dir()).await;
     }
-    let (reach, remote) = (Reach::over(&s, super::tunnel::past()), argo::Remote::parse(s["argo"]["config"].as_str().unwrap_or(""))?);
+    let (reach, remote) = (Reach::over(&s, super::tunnel::past())?, argo::Remote::parse(s["argo"]["config"].as_str().unwrap_or(""))?);
     argo::delay(&argo::Options::from_settings(&s)?, &reach, &remote, server, s["connection-test-url"].as_str().unwrap_or("")).await
 }
 
@@ -82,12 +81,7 @@ impl Carrier {
     pub async fn start(proxy: &Proxy, ways: Ways, remote: &Server, (hello, tricks): &(&'static jiyu_net::tls::Hello, jiyu_net::fragment::Tricks), direct_dns: &Arc<Client>, remote_dns: &Arc<Client>, log: jiyu_net::chain::Log) -> Result<Arc<Carrier>, String> {
         let (dial, udp) = (ways.tcp.clone(), ways.udp.clone());
         let servers = [Client::new(remote.clone(), ways.clone(), hello, tricks.clone(), Some(direct_dns.clone())), direct_dns.clone()];
-        let past = servers.clone();
-        let lookup = move |name: String| -> std::pin::Pin<Box<dyn Future<Output = Result<Vec<IpAddr>, String>> + Send>> {
-            let servers = servers.clone();
-            Box::pin(async move { jiyu_net::dns::lookup(&servers, &name).await })
-        };
-        let reach = Reach { dial, lookup: Arc::new(lookup) };
+        let reach = Reach { dial, servers };
         let (way, argo) = match proxy {
             Proxy::Fragment(tricks) => (Way::Chain(jiyu_net::chain::Chain::fragment(ways, tricks.clone())), None),
             Proxy::Chain(plan) => {
@@ -100,16 +94,11 @@ impl Carrier {
             Proxy::Argo(o) => (Way::Argo(argo::connect(o, &reach, &files()).await?), Some(o.clone())),
             Proxy::Fixed(v) => {
                 let way = async |v: &Fixed| -> Result<Outbound, String> {
-                    let mut tls = v.tls.clone();
-                    match (&v.ech, &mut tls) {
-                        (Ech::Off, _) | (_, None) => {}
-                        (Ech::Config(list), Some(tls)) => tls.ech = Some(list.clone()),
-                        (Ech::Lookup(name), Some(tls)) => tls.ech = Some(past[0].ech(name).await?),
-                    }
                     let ips = match v.server.parse::<IpAddr>() {
                         Ok(ip) => vec![ip],
-                        Err(_) => (reach.lookup)(v.server.clone()).await?,
+                        Err(_) => jiyu_net::dns::lookup(&reach.servers, &v.server).await?,
                     };
+                    let tls = v.secured(&reach.servers).await?;
                     let addresses = ips.into_iter().map(|ip| SocketAddr::new(ip, v.port)).collect();
                     let mut way = Outbound::new(addresses, tls, v.transport.clone(), reach.dial.clone());
                     way.udp = udp.clone();

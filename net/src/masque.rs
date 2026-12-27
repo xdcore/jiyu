@@ -581,7 +581,7 @@ pub fn h2_edge() -> SocketAddr {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -605,7 +605,7 @@ mod tests {
     }
 
     /// An ECHConfigList and the server keys for it, its outer name `public`.
-    fn ech_keys(public: &str) -> (Vec<u8>, *mut btls_sys::SSL_ECH_KEYS) {
+    pub(crate) fn ech_keys(public: &str) -> (Vec<u8>, *mut btls_sys::SSL_ECH_KEYS) {
         let public = std::ffi::CString::new(public).unwrap();
         // SAFETY: BoringSSL's ECH and HPKE calls, each result checked
         unsafe {

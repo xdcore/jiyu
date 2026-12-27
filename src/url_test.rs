@@ -33,8 +33,7 @@ async fn connected(target: Target) -> Outcome {
     if i.vpn() {
         return url_test::direct(&settings).await.map(ms);
     }
-    let password = (i.local_proxy_auth && i.mode != "system-proxy").then_some(i.secret.as_str());
-    url_test::local(&settings, i.mixed_port, password).await.map(ms)
+    url_test::local(&settings, i.mixed_port, i.password()).await.map(ms)
 }
 
 pub fn callbacks(ui: &AppWindow, settings: &Arc<Mutex<store::Settings>>, profiles: &Arc<Mutex<store::Profiles>>, argo: &ArgoState, proton: &ProtonState) {

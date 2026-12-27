@@ -17,7 +17,7 @@ pub const PROTOCOLS: [(&str, &str); 7] = [
     ("soar", "Soar"),
     ("tor", "Tor"),
 ];
-/// The key of `slipnet-enc://` links this build was given: `slip-enc-key` in `../.env`, by the packaging scripts.
+/// The key of `slipnet-enc://` links this build was given: `slip-enc-key` in `.env`, by the packaging scripts.
 const KEY: Option<&str> = option_env!("SLIPNET_KEY");
 
 const SCHEMES: [&str; 7] = ["slipnet://", "slipnet-enc://", "slipnet-bundle-enc://", "stormdns://", "masterdns://", "cottendns://", "soar://"];

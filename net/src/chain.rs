@@ -30,7 +30,7 @@ pub fn chain_modes(status: &str) -> &'static [(&'static str, &'static str)] {
     }
 }
 use crate::{
-    argo, dns, fragment::Tricks, masque::Ech, mhr::Dial, openvpn, packet,
+    argo, dns, fragment::Tricks, mhr::Dial, openvpn, packet,
     proxy::{self, Fixed}, psiphon,
     relay::{self, Target},
     stack::Stack, tor, tun::UdpFlow, v2ray::{Outbound, Transport}, warp_link::{self, Packets},
@@ -631,7 +631,9 @@ impl Chain {
                 s["wireguard-noise"] = Value::Null;
             }
             if nested && plan.first == "fragment" {
-                s["tls-tricks"] = Value::Null;
+                // the hop cuts what comes; ECH, and what is no cut with it, stays
+                let with = s["tls-tricks"]["ech-with"].as_str().filter(|w| *w != "fragment");
+                s["tls-tricks"] = serde_json::json!({ "enable-ech": s["tls-tricks"]["enable-ech"], "ech-with": with });
             }
             let layer = match key.as_str() {
                 "fragment" => {
@@ -682,14 +684,7 @@ impl Chain {
                     leg.ok_or("Select one proxy or endpoint")?
                 }
                 "argo" => {
-                    let servers = servers.clone();
-                    let reach = argo::Reach {
-                        dial: first.dial(),
-                        lookup: Arc::new(move |name| {
-                            let servers = servers.clone();
-                            Box::pin(async move { dns::lookup(&servers, &name).await })
-                        }),
-                    };
+                    let reach = argo::Reach { dial: first.dial(), servers: servers.clone() };
                     let files = argo::Files {
                         list: data.join("argo_server_list"),
                         warp: data.join("warp.json"),
@@ -777,14 +772,7 @@ async fn outbound(
         Ok(ip) => vec![ip],
         Err(_) => dns::lookup(servers, &p.server).await?,
     };
-    let mut tls = p.tls.clone();
-    if let Some(tls) = &mut tls {
-        tls.ech = match &p.ech {
-            Ech::Off => None,
-            Ech::Config(v) => Some(v.clone()),
-            Ech::Lookup(name) => Some(servers[0].ech(name).await?),
-        };
-    }
+    let tls = p.secured(servers).await?;
     let mut way = Outbound::new(
         ips.into_iter().map(|ip| SocketAddr::new(ip, p.port)).collect(),
         tls,

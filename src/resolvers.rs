@@ -154,7 +154,7 @@ fn run(scan: Scan, stopped: tokio::sync::oneshot::Receiver<()>, weak: &slint::We
             }
         });
     };
-    let udp = jiyu_net::argo::udp_past_tunnel();
+    let udp = jiyu_net::argo::past_tunnel().udp;
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
     let end = runtime.map_err(|e| e.to_string()).and_then(|r| {
         r.block_on(async {

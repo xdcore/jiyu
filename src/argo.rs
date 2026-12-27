@@ -204,7 +204,7 @@ impl Tester {
         settings.argo.network = "public".into();
         settings.argo_list = std::fs::read_to_string(list_file()).map_err(|e| format!("Argo's server list: {e}"))?;
         let core = core_settings(&settings)?;
-        Ok(Tester { options: jiyu_net::argo::Options::from_settings(&core)?, reach: jiyu_net::argo::Reach::past_tunnel(&core), remote: Remote::parse(&settings.argo_list)?, url: settings.url_test, core })
+        Ok(Tester { options: jiyu_net::argo::Options::from_settings(&core)?, reach: jiyu_net::argo::Reach::past_tunnel(&core)?, remote: Remote::parse(&settings.argo_list)?, url: settings.url_test, core })
     }
 
     /// The server's delay in ms, -1 when it did not work, and why.

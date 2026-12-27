@@ -130,6 +130,8 @@ public final class MainActivity extends NativeActivity {
             }
             case "get-dns":
                 return prefs().getString("dns", JiyuVpn.DEFAULT_DNS);
+            case "kill-switch":
+                return JiyuVpn.killSwitch(this) ? "yes" : "";
             case "network-dns":
                 return JiyuVpn.networkDns(this);
             case "get-theme":
@@ -162,6 +164,9 @@ public final class MainActivity extends NativeActivity {
                 }
                 case "security-settings":
                     launch(new Intent(Settings.ACTION_SECURITY_SETTINGS));
+                    break;
+                case "vpn-settings":
+                    launch(new Intent(Settings.ACTION_VPN_SETTINGS));
                     break;
                 case "export":
                     int separator = data.indexOf('\n');

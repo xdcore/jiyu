@@ -533,7 +533,7 @@ mod tests {
         net_of(&serde_json::json!({}))
     }
     pub(super) fn net_of(settings: &Value) -> Net {
-        let ways = if std::env::var_os("PAST_TUNNEL").is_some() { crate::dns::Ways { udp: crate::argo::udp_past_tunnel(), tcp: crate::argo::Reach::past_tunnel(settings).dial } } else { crate::dns::Ways::plain() };
+        let ways = if std::env::var_os("PAST_TUNNEL").is_some() { crate::argo::past_tunnel() } else { crate::dns::Ways::plain() };
         Net { hop: Hop::direct(ways.clone()), servers: crate::dns::Client::both(settings, &ways).unwrap(), hello: crate::tls::hello(""), tricks: Default::default() }
     }
 
