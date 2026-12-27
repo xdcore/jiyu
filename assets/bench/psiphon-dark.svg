@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 362" width="860" height="362" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" role="img" aria-label="Processor time to download 1 GB: Jiyu and Psiphon. Seconds, proxy mode, the median. Shorter is better.">
+<rect width="860" height="362" rx="10" fill="#191919"/>
+<text x="24" y="32" font-size="18" font-weight="600" fill="#efefef">Processor time to download 1 GB: Jiyu and Psiphon</text>
+<text x="24" y="53" font-size="13" fill="#9c9c9c">Seconds, proxy mode, the median. Shorter is better.</text>
+<rect x="24" y="68" width="12" height="12" rx="3" fill="#338ced"/><text x="42" y="78" font-size="13" fill="#efefef">Jiyu 1.0.0</text>
+<rect x="150" y="68" width="12" height="12" rx="3" fill="#e24d8b"/><text x="168" y="78" font-size="13" fill="#efefef">Psiphon tunnel core 2.0.44</text>
+<line x1="210.0" x2="210.0" y1="100" y2="330" stroke="#474747"/><text x="210.0" y="349" font-size="12" text-anchor="middle" fill="#9c9c9c">0</text>
+<line x1="308.3" x2="308.3" y1="100" y2="330" stroke="#303030"/><text x="308.3" y="349" font-size="12" text-anchor="middle" fill="#9c9c9c">2</text>
+<line x1="406.7" x2="406.7" y1="100" y2="330" stroke="#303030"/><text x="406.7" y="349" font-size="12" text-anchor="middle" fill="#9c9c9c">4</text>
+<line x1="505.0" x2="505.0" y1="100" y2="330" stroke="#303030"/><text x="505.0" y="349" font-size="12" text-anchor="middle" fill="#9c9c9c">6</text>
+<line x1="603.3" x2="603.3" y1="100" y2="330" stroke="#303030"/><text x="603.3" y="349" font-size="12" text-anchor="middle" fill="#9c9c9c">8</text>
+<line x1="701.7" x2="701.7" y1="100" y2="330" stroke="#303030"/><text x="701.7" y="349" font-size="12" text-anchor="middle" fill="#9c9c9c">10</text>
+<line x1="800.0" x2="800.0" y1="100" y2="330" stroke="#303030"/><text x="800.0" y="349" font-size="12" text-anchor="middle" fill="#9c9c9c">12</text>
+<text x="198" y="128.0" font-size="13" text-anchor="end" fill="#efefef">Psiphon SSH</text>
+<path d="M210 108.0h30.4a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-30.4z" fill="#338ced"/><text x="250.4" y="119.0" font-size="12" fill="#efefef">0.70</text>
+<path d="M210 124.0h212.4a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-212.4z" fill="#e24d8b"/><text x="432.4" y="135.0" font-size="12" fill="#efefef">4.40</text>
+<text x="198" y="174.0" font-size="13" text-anchor="end" fill="#efefef">Psiphon OSSH</text>
+<path d="M210 154.0h72.7a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-72.7z" fill="#338ced"/><text x="292.7" y="165.0" font-size="12" fill="#efefef">1.56</text>
+<path d="M210 170.0h209.1a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-209.1z" fill="#e24d8b"/><text x="429.1" y="181.0" font-size="12" fill="#efefef">4.33</text>
+<text x="198" y="220.0" font-size="13" text-anchor="end" fill="#efefef">Psiphon TLS-OSSH</text>
+<path d="M210 200.0h39.5a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-39.5z" fill="#338ced"/><text x="259.5" y="211.0" font-size="12" fill="#efefef">0.88</text>
+<path d="M210 216.0h236.5a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-236.5z" fill="#e24d8b"/><text x="456.5" y="227.0" font-size="12" fill="#efefef">4.89</text>
+<text x="198" y="266.0" font-size="13" text-anchor="end" fill="#efefef">Psiphon Shadowsocks-OSSH</text>
+<path d="M210 246.0h56.6a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-56.6z" fill="#338ced"/><text x="276.6" y="257.0" font-size="12" fill="#efefef">1.23</text>
+<path d="M210 262.0h280.4a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-280.4z" fill="#e24d8b"/><text x="500.4" y="273.0" font-size="12" fill="#efefef">5.78</text>
+<text x="198" y="312.0" font-size="13" text-anchor="end" fill="#efefef">Psiphon QUIC</text>
+<path d="M210 292.0h122.3a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-122.3z" fill="#338ced"/><text x="342.3" y="303.0" font-size="12" fill="#efefef">2.57</text>
+<path d="M210 308.0h515.8a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-515.8z" fill="#e24d8b"/><text x="735.8" y="319.0" font-size="12" fill="#efefef">10.57</text>
+</svg>
