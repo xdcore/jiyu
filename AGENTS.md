@@ -258,7 +258,8 @@ Linux x64: `packaging/build-deb.sh` builds Jiyu and its service into `dist/`
 
 GitHub builds both (`.github/workflows/build.yml`, by hand or for a tag `v*`, in the private repository `xdcore/jiyu`), with the same
 scripts. What git does not have comes from the repository's secrets: `PSIPHON_TACTICS` (base64), `TOR_BUILT_IN`, `SLIPNET_KEY` and
-`ANDROID_KEYSTORE` (base64), the key that the phone's Jiyu is signed with.
+`ANDROID_KEYSTORE` (base64), the key that the phone's Jiyu is signed with. A run on `main` or a tag whose builds both pass
+makes the release `v<version>`; one that is there already is left as it is and the run fails: raise the version first.
 
 Android arm64: `android/build.sh`, into `dist/android/` (needs the SDK, NDK 30, JDK 17; signs with the debug
 keystore, or `JIYU_KEYSTORE` and `JIYU_KEY_ALIAS`).

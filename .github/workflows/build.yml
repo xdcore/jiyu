@@ -76,3 +76,24 @@ jobs:
           archive: false
           if-no-files-found: error
           retention-days: 14
+
+  # What both built, as the release of its version. A release there is already stays as it is
+  release:
+    needs: build
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Release
+        run: |
+          version=$(basename dist/*.deb | cut -d_ -f2)
+          gh release create "v$version" dist/*.deb dist/*.apk --target "$GITHUB_SHA" --title "Jiyu $version" --generate-notes
