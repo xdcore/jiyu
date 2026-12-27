@@ -1,0 +1,21 @@
+name: Publish once
+on:
+  push:
+    branches: [claude/publish-1.0.0]
+permissions:
+  contents: write
+  actions: read
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+          run-id: 52089763509
+          github-token: ${{ github.token }}
+      - run: gh release create v1.0.0 dist/*.deb dist/*.apk --target 78aed45e9883e875d31d21d3274fada4ec16811c --title "Jiyu 1.0.0" --generate-notes
