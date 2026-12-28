@@ -144,7 +144,7 @@ impl Site {
         // a filter's DNS answers with an address of its own network
         for ip in found.into_iter().filter(|ip| ip.is_ipv6() || public(ip) || name.parse::<std::net::IpAddr>().is_ok()).take(3) {
             let made = async {
-                let tcp = crate::roam::Roaming::new((net.hop.dial())(SocketAddr::new(ip, port)).await?);
+                let tcp = (net.hop.dial())(SocketAddr::new(ip, port)).await?.roams();
                 let tcp = Batched::new(net.tricks.begin(tcp, net.hello).await?);
                 // a front's certificate is its own business: what goes inside has seals of its own
                 crate::tls::connect_alpn(tcp, name, net.hello, !self.fronts.is_empty(), None, None).await

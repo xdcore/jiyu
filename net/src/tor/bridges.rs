@@ -222,7 +222,7 @@ impl Line {
         // the ways that go to the bridge's own address
         let there = async || {
             let dialled = tokio::time::timeout(CONNECT, (net.hop.dial())(self.at.parse().map_err(io::Error::other)?)).await;
-            Ok::<_, io::Error>(crate::roam::Roaming::new(dialled??))
+            Ok::<_, io::Error>(dialled??.roams())
         };
         match self.way {
             Way::Plain => Ok(Box::new(net.tricks.begin(there().await?, net.hello).await?)),

@@ -206,7 +206,7 @@ impl Inner {
             socket.set_ack_delay(None);
             socket.set_send_low(send / 2);
         } else {
-            socket.set_path(tcp::Path::Far);
+            socket.set_path(if crate::congestion::bbr() { tcp::Path::Far } else { tcp::Path::Careful });
             // a lost first packet costs a second, unless the last ones say how far the network is
             if let Some(far) = self.far {
                 socket.set_first_timeout((3 * far).clamp(Duration::from_millis(300), Duration::from_secs(1)).into());
@@ -617,6 +617,9 @@ impl Stack {
         if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
             return Ok(ip);
         }
+        if let Some(ips) = crate::dns::hosted(host) {
+            return ips.into_iter().min_by_key(IpAddr::is_ipv6).ok_or_else(|| other(format!("{host}: no address")));
+        }
         let shared = &self.end.0;
         let query = {
             let mut g = shared.lock();
@@ -852,9 +855,21 @@ mod tests {
     }
 
     /// A line that loses one packet in thirty, each way, lets others overtake and is 30 ms there and back: what is sent arrives whole,
-    /// and as fast as the line is, not as a sender that takes each loss for a full one.
+    /// and as fast as the line is, not as a sender that takes each loss for a full one; which it is with the switch BBR off.
     #[tokio::test]
     async fn a_line_that_loses_packets() {
+        let _turned = crate::congestion::TURNED.lock().await;
+        let fast = over_a_line_that_loses(3_000_000).await;
+        assert!(fast < Duration::from_secs(8), "{fast:?}");
+        // the other tests that run beside this one are only slower for it
+        crate::congestion::set(&serde_json::json!({"bbr": false}));
+        let careful = over_a_line_that_loses(1_000_000).await;
+        crate::congestion::set(&serde_json::json!({}));
+        println!("3 MB with BBR in {fast:?}, 1 MB without in {careful:?}");
+        assert!(careful > fast * 2 / 3, "a third as much took {careful:?}, all of it {fast:?} with BBR");
+    }
+
+    async fn over_a_line_that_loses(bytes: u32) -> Duration {
         let line = |mut from: mpsc::Receiver<Vec<u8>>, to: mpsc::Sender<Vec<u8>>, mut seed: u64| tokio::spawn(async move {
             while let Some(packet) = from.recv().await {
                 seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -876,12 +891,12 @@ mod tests {
         let began = Instant::now();
         let mut client = a.connect(SocketAddr::new(b_ip, 80)).await.unwrap();
         let mut server = door.await.unwrap();
-        let all: Vec<u8> = (0..3_000_000u32).map(|i| (i ^ i >> 9) as u8).collect();
+        let all: Vec<u8> = (0..bytes).map(|i| (i ^ i >> 9) as u8).collect();
         let mut came = Vec::new();
         let send = async { client.write_all(&all).await.unwrap(); client.shutdown().await.unwrap() };
         tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(send, server.read_to_end(&mut came)).1.unwrap() }).await.expect("stuck");
         assert!(came == all, "every byte, in order");
-        assert!(began.elapsed() < Duration::from_secs(8), "{:?}", began.elapsed());
+        began.elapsed()
     }
 
     /// An app's stack (as a TUN's apps) to an inbound one: connections to any address are taken, with

@@ -117,7 +117,7 @@ client_key=$(cat "$work/client.key")
 # as many ranges as a country's geoip list: thousands of routes at the connect
 many=$(seq 0 2999 | awk '{printf "%s\"100.%d.%d.0/24\"", (NR > 1 ? "," : ""), 64 + int($1 / 256), $1 % 256}')
 rules='{"rules":[{"enabled":true,"list_order":1,"name":"d","outbound":"direct","domain_suffix":["direct.test"]},{"enabled":true,"list_order":2,"name":"b","outbound":"block","domain":["blocked.test"],"ip_cidr":["198.18.0.0/15"]},{"enabled":true,"list_order":3,"name":"many","outbound":"direct","ip_cidr":['"$many"']}]}'
-extra=""
+extra=',"hosts":[["site.test","203.0.113.80"],["mine.test","192.0.2.9"],["*.mine.test","192.0.2.9"]]'
 export SETTINGS="{\"enable-tun\":true,\"chain-status\":\"off\",\"log-level\":\"warn\",\"log-file\":\"/dev/null\",\"remote-dns-address\":\"udp://203.0.113.53\",\"direct-dns-address\":\"udp://10.99.0.1\",\"wireguard-noise\":{\"level\":\"dht\"},\"route-rule\":$rules$extra}"
 export CONFIG="{\"endpoints\":[{\"type\":\"wireguard\",\"tag\":\"wg\",\"address\":[\"10.8.0.2/32\"],\"private_key\":\"$client_key\",\"peers\":[{\"address\":\"10.99.0.1\",\"port\":51820,\"public_key\":\"$server_pub\",\"allowed_ips\":[\"0.0.0.0/0\"]}]}]}"
 
@@ -134,6 +134,8 @@ check "its address routed direct" 'ip route get 192.0.2.7 | grep -q "dev v0"'
 check "other addresses through the TUN" 'ip route get 192.0.2.8 | grep -q "dev tun-jiyu"'
 check "a blocked name refused" 'dig +tries=1 +time=3 @172.19.0.53 blocked.test | grep -q REFUSED'
 check "a blocked range prohibited" 'ip route show table 19033 | grep -q "prohibit 198.18.0.0/15"'
+check "a name of Hosts, asked of no server" '[ "$(dig +short +tries=1 +time=3 @172.19.0.53 mine.test a.b.mine.test | sort -u)" = 192.0.2.9 ]'
+check "nor its HTTPS record" 'dig +tries=1 +time=3 @172.19.0.53 mine.test TYPE65 | grep -q "status: NOERROR.*" && [ -z "$(dig +short +tries=1 +time=3 @172.19.0.53 mine.test TYPE65)" ]'
 check "no AAAA: no IPv6 in the tunnel" '[ -z "$(dig +short +tries=1 +time=3 AAAA @172.19.0.53 site.test)" ]'
 curl -s --limit-rate 30k -o /dev/null http://203.0.113.80:8080/big &
 dl=$!
@@ -144,9 +146,29 @@ check "Traffic: the program, its pid and the name" "grep -q 'connection: curl pi
 check "Traffic: a blocked lookup" "grep -q 'blocked.test block' '$work/streams.log'"
 check "totals" "grep -q 'total up [1-9]' '$work/streams.log'"
 whole "files of 100 MB, three at once, down and up, whole" 203.0.113.80 3 3
+lossy() { # MB/s of an upload over a line that loses 1 of 100 and is 40 ms there and back; and how the app's TCP sends
+  tc qdisc add dev v0 root netem delay 40ms loss 1% limit 10000
+  curl -s -m 8 -o /dev/null -w '%{size_upload} %{time_total}\n' -H 'Expect:' -T "$work/www/big" "$sink/" >"$work/lossy" &
+  sleep 3
+  sent=$(ss -tinH dst 203.0.113.80 | grep -o 'bbr\|cubic\|reno' | head -1)
+  wait $! || true
+  tc qdisc del dev v0 root
+  awk -v by="$sent" '{printf "%.1f MB/s by %s\n", $1 / $2 / 1e6, by}' "$work/lossy"
+}
+bbr=$(lossy)
+echo "upload over a line that loses 1%, BBR on: $bbr"
 check "Auto MTU: the longest there is, on the TUN" "grep -q 'MTU: 1420 is' '$work/service.log' && ip link show tun-jiyu | grep -q 'mtu 1420'"
 numbers
 echo "service rss connected kB: $(rss)"
+$probe stop
+SETTINGS="$(echo "$SETTINGS" | sed 's/^{/{"bbr":false,/')" $probe start
+handshake 5 || true
+plain=$(lossy)
+echo "upload over a line that loses 1%, BBR off: $plain"
+echo "upload MB/s, BBR off: $(speed up)"
+if modprobe -n tcp_bbr 2>/dev/null || grep -q bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
+  check "BBR as the switch says" "echo '$bbr' | grep -q 'by bbr' && ! echo '$plain' | grep -q 'by bbr'"
+fi
 $probe stop
 ip link set v0 mtu 1400; $S ip link set v1 mtu 1400
 $probe start
@@ -168,7 +190,7 @@ echo "service rss after kB: $(rss)"
 if [ -z "${ONLY:-}" ]; then
   echo "--- Proton over TCP (TunSafe)"
   export CONFIG='{}'
-  export SETTINGS="{\"enable-tun\":true,\"chain-status\":\"off\",\"remote-dns-address\":\"udp://203.0.113.53\",\"builtin-profile\":\"proton\",\"proton\":{\"private-key\":\"$client_key\",\"protocol\":\"wireguard-tcp\",\"tcp-port\":443,\"servers\":[{\"public-key\":\"$server_pub\",\"udp-ip\":\"10.99.0.1\",\"tcp-ip\":\"10.99.0.1\"}]}}"
+  export SETTINGS="{\"enable-tun\":true,\"fewer-acks\":false,\"chain-status\":\"off\",\"remote-dns-address\":\"udp://203.0.113.53\",\"builtin-profile\":\"proton\",\"proton\":{\"private-key\":\"$client_key\",\"protocol\":\"wireguard-tcp\",\"tcp-port\":443,\"servers\":[{\"public-key\":\"$server_pub\",\"udp-ip\":\"10.99.0.1\",\"tcp-ip\":\"10.99.0.1\"}]}}"
   $probe start
   check "web through WireGuard over TCP" '[ "$(curl -s -m 5 http://203.0.113.80:8080/hello)" = hello ]'
   check "the server saw Proton's address" "grep -q '^10.2.0.2' '$work/http.log'"
@@ -180,7 +202,7 @@ if [ -z "${ONLY:-}" ]; then
   $probe stop
 
   echo "--- Proton's Stealth (TunSafe in Chrome's TLS)"
-  export SETTINGS="{\"enable-tun\":true,\"chain-status\":\"off\",\"remote-dns-address\":\"udp://203.0.113.53\",\"tls-fingerprint\":\"chrome\",\"builtin-profile\":\"proton\",\"proton\":{\"private-key\":\"$client_key\",\"protocol\":\"wireguard-tls\",\"fewer-acks\":true,\"tls-port\":8443,\"servers\":[{\"public-key\":\"$server_pub\",\"udp-ip\":\"10.99.0.1\",\"tls-ip\":\"10.99.0.1\"}]}}"
+  export SETTINGS="{\"enable-tun\":true,\"chain-status\":\"off\",\"remote-dns-address\":\"udp://203.0.113.53\",\"tls-fingerprint\":\"chrome\",\"builtin-profile\":\"proton\",\"proton\":{\"private-key\":\"$client_key\",\"protocol\":\"wireguard-tls\",\"tls-port\":8443,\"servers\":[{\"public-key\":\"$server_pub\",\"udp-ip\":\"10.99.0.1\",\"tls-ip\":\"10.99.0.1\"}]}}"
   $probe start
   check "web through Stealth" '[ "$(curl -s -m 5 http://203.0.113.80:8080/hello)" = hello ]'
   check "on the Rust engine, Chrome's TLS" "grep -q 'over TLS (hellochrome_155)' '$work/service.log'"

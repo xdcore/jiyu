@@ -40,7 +40,7 @@ pub(super) async fn webtunnel(line: &Line, net: &Net) -> io::Result<Stream> {
     let mut failed = other(format!("WebTunnel: no address of {to}"));
     for ip in found.into_iter().filter(|ip| to.parse::<IpAddr>().is_ok() || ip.is_ipv6() || crate::psiphon::public(ip)).take(3) {
         let made = async {
-            let tcp = crate::roam::Roaming::new((net.hop.dial())(SocketAddr::new(ip, port)).await?);
+            let tcp = (net.hop.dial())(SocketAddr::new(ip, port)).await?.roams();
             if !tls {
                 return Ok(Box::new(tcp) as Stream);
             }

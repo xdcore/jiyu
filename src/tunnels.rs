@@ -115,9 +115,12 @@ fn save(folder: &Path, state: &Value) -> Result<(), String> {
 
 /// What a connect with DNSTT runs: the picked tunnel's name, and its config as one of the user's own.
 pub fn picked(folder: &Path) -> Result<(String, String), String> {
-    let state = load(folder);
-    let protocol = state["picked"].as_str().unwrap_or("dnstt");
-    let tunnel = &state["tunnels"][protocol];
+    of(folder, load(folder)["picked"].as_str().unwrap_or("dnstt"))
+}
+
+/// The same of the tunnel of `protocol`.
+pub fn of(folder: &Path, protocol: &str) -> Result<(String, String), String> {
+    let tunnel = &load(folder)["tunnels"][protocol];
     if !tunnel.is_object() {
         return Err(format!("{} has no config yet: Settings > DNSTT > Protocol", name(protocol)));
     }

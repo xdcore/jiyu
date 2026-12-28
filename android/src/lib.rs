@@ -55,6 +55,12 @@ mod form;
 #[path = "../../src/utls.rs"]
 mod utls;
 #[cfg(target_os = "android")]
+#[path = "../../src/hosts.rs"]
+mod hosts;
+#[cfg(target_os = "android")]
+#[path = "../../src/tools.rs"]
+mod tools;
+#[cfg(target_os = "android")]
 #[path = "../../src/tor.rs"]
 mod tor;
 #[cfg(target_os = "android")]

@@ -218,6 +218,14 @@ where
     handshake(stream, server_name, hello, Verify::Roots, None, None).await
 }
 
+/// The same, one that `own` signed taken too: MHR's, which ends the TLS of what goes through this device's own connection.
+pub(crate) async fn connect_own<S>(stream: S, server_name: &str, hello: &Hello, own: Option<X509>) -> io::Result<TlsStream<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
+{
+    handshake(stream, server_name, hello, own.map_or(Verify::Roots, Verify::Own), None, None).await
+}
+
 /// A handshake as `hello` with this client certificate, the server's certificate taken only with the
 /// public key `pinned` (SubjectPublicKeyInfo DER, or its SHA-256, or several of those; None: any), as WARP's MASQUE pins
 /// Cloudflare's edge;
@@ -234,6 +242,8 @@ where
 enum Verify {
     Nothing,
     Roots,
+    /// the roots, and this one
+    Own(X509),
     /// of a site by this name, whatever the hello's
     Named(String),
     Pinned(Vec<u8>),
@@ -518,13 +528,17 @@ fn ssl(server_name: &str, h: &Hello, verify: Verify, identity: Option<&Identity>
         b.set_record_size_limit(limit);
     }
     let named = match &verify {
-        Verify::Roots => Some(server_name.to_string()),
+        Verify::Roots | Verify::Own(_) => Some(server_name.to_string()),
         Verify::Named(name) => Some(name.clone()),
         _ => None,
     };
     match verify {
         Verify::Roots | Verify::Named(_) => {
             b.set_verify_cert_store(roots()?).map_err(other)?;
+            b.set_verify(SslVerifyMode::PEER);
+        }
+        Verify::Own(own) => {
+            b.set_verify_cert_store(store([system_roots()?, vec![own]].concat())?).map_err(other)?;
             b.set_verify(SslVerifyMode::PEER);
         }
         Verify::Nothing => b.set_verify(SslVerifyMode::NONE),

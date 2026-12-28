@@ -393,9 +393,7 @@ async fn transport(
     };
 
     if protocol.starts_with("tcp") {
-        let mut stream = (hop.dial())(to).await?;
-        stream.set_nodelay(true)?;
-        let (mut reader, mut writer) = stream.split();
+        let (mut reader, mut writer) = tokio::io::split((hop.dial())(to).await?);
         api.connecting()?;
         let upload = async {
             while let Some(packet) = outgoing.recv().await {

@@ -7,6 +7,7 @@ use crate::https::Answer;
 use crate::inbound::Dial;
 use crate::relay::Target;
 use crate::url_test::Plain;
+use btls::x509::X509;
 use serde_json::Value;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -32,6 +33,11 @@ pub fn live() -> Result<Dial, String> {
     LIVE.lock().unwrap().clone().ok_or_else(|| "the VPN or proxy is off: connect first, or pick another route".into())
 }
 
+/// The CA by which MHR ends the TLS of what goes through it, once the app has made one in its `folder`.
+pub(crate) fn own_ca(folder: &Path) -> Option<X509> {
+    X509::from_pem(&std::fs::read(folder.join("mhr/ca.crt")).ok()?).ok()
+}
+
 /// The streams of this process's own sockets, which a VPN on this system takes.
 pub fn sockets() -> Dial {
     Arc::new(|host, port| Box::pin(async move { Ok(Box::new(crate::https::dial(&host, port).await.map_err(std::io::Error::other)?) as _) }))
@@ -55,8 +61,8 @@ pub fn local_proxy(at: u16, password: Option<&str>) -> Result<Dial, String> {
 pub enum Way<'a> {
     /// TCP from here, the TLS tricks' fragments on it (none: straight)
     Direct { hello: &'static crate::tls::Hello, tricks: &'a crate::fragment::Tricks },
-    /// through the connection that runs, as an app's request, the user's rules for it too
-    Live { dial: &'a Dial, hello: &'static crate::tls::Hello },
+    /// through the connection that runs, as an app's request, the user's rules for it too; `own`: MHR's CA, by which that ends TLS
+    Live { dial: &'a Dial, own: Option<&'a X509>, hello: &'static crate::tls::Hello },
     /// through a tunnel's stack, its DNS asked for the name
     Over { stack: &'a crate::stack::Stack, hello: &'static crate::tls::Hello },
     /// out of a chain opened with these settings
@@ -68,7 +74,7 @@ pub enum Way<'a> {
 /// A fetch route of the core's settings, open.
 pub enum Route {
     Direct(crate::fragment::Tricks),
-    Live(Dial),
+    Live(Dial, Option<X509>),
     Warp(crate::stack::Stack),
     Tunnel(Arc<Chain>, Value),
     Mhr(Arc<crate::mhr::Relay>),
@@ -84,7 +90,7 @@ impl Route {
     pub async fn open(core: &Value, mode: &str, warp: &Path) -> Result<Route, String> {
         Ok(match mode {
             "" | "direct" => Route::Direct(Default::default()),
-            "proxy" => Route::Live(live()?),
+            "proxy" => Route::Live(live()?, own_ca(warp.parent().unwrap_or(Path::new("")))),
             "fragment" => Route::Direct(crate::fragment::Tricks::from_settings(core, true)?),
             "warp" | "warp_masque" => {
                 let mut store = crate::warp_link::Store::open(warp.to_path_buf());
@@ -110,7 +116,7 @@ impl Route {
         timeout + Duration::from_secs(match self {
             Route::Direct(_) | Route::Warp(_) => 0,
             Route::Mhr(_) => 40,
-            Route::Tunnel(..) | Route::Live(_) => 90,
+            Route::Tunnel(..) | Route::Live(..) => 90,
         })
     }
 
@@ -119,10 +125,10 @@ impl Route {
         let hello = crate::tls::hello("chrome");
         let way = match self {
             Route::Direct(tricks) => Way::Direct { hello, tricks },
-            Route::Live(dial) => {
+            Route::Live(dial, own) => {
                 // gone since: its dial would go past the VPN now
                 live()?;
-                Way::Live { dial, hello }
+                Way::Live { dial, own: own.as_ref(), hello }
             }
             Route::Warp(stack) => Way::Over { stack, hello },
             Route::Tunnel(chain, settings) => Way::Through { exit: &chain.exit, settings, hello },
@@ -149,9 +155,10 @@ impl Route {
                     };
                     crate::https::exchange(tricks.wrap(tcp), &uri, &host, method, &headers, Some(request.body), hello).await
                 }
-                Route::Live(dial) => {
-                    let io = Plain(dial(host.clone(), port).await.map_err(|e| format!("{host}: {e}"))?);
-                    crate::https::exchange(io, &uri, &host, method, &headers, Some(request.body), hello).await
+                Route::Live(dial, own) => {
+                    let tls = secured(dial, &host, port, own.as_ref(), hello).await?;
+                    let h2 = tls.ssl().selected_alpn_protocol() == Some(b"h2");
+                    crate::https::send_on(tls, h2, &uri, &host, method, &headers, Some(request.body)).await
                 }
                 Route::Warp(stack) => {
                     let ip = stack.resolve(&host).await.map_err(|e| format!("DNS {host}: {e}"))?;
@@ -182,7 +189,7 @@ fn parts(url: &str) -> Result<(http::Uri, bool, String, u16), String> {
     Ok((uri, https, host, port))
 }
 
-async fn once(way: &Way<'_>, url: &str, headers: &[(&str, String)], progress: crate::https::Progress<'_>) -> Result<Answer, String> {
+pub(crate) async fn once(way: &Way<'_>, url: &str, headers: &[(&str, String)], progress: crate::https::Progress<'_>) -> Result<Answer, String> {
     if let Way::Mhr(relay) = way {
         let request = crate::mhr::Request { method: "GET".into(), url: url.into(), headers: headers.iter().map(|(n, v)| (n.to_string(), v.clone())).collect(), ..Default::default() };
         return relayed(relay, request).await;
@@ -194,9 +201,14 @@ async fn once(way: &Way<'_>, url: &str, headers: &[(&str, String)], progress: cr
             let tcp = crate::https::dial(&host, port).await?;
             if https { answer(tricks.wrap(tcp), true, &uri, &host, headers, hello, progress).await } else { answer(tcp, false, &uri, &host, headers, hello, progress).await }
         }
+        Way::Live { dial, own, .. } if https => {
+            let tls = secured(dial, &host, port, *own, hello).await?;
+            let h2 = tls.ssl().selected_alpn_protocol() == Some(b"h2");
+            crate::https::send_on_progress(tls, h2, &uri, &host, "GET", headers, None, progress).await
+        }
         Way::Live { dial, .. } => {
             let io = Plain(dial(host.clone(), port).await.map_err(|e| format!("{host}: {e}"))?);
-            answer(io, https, &uri, &host, headers, hello, progress).await
+            answer(io, false, &uri, &host, headers, hello, progress).await
         }
         Way::Over { stack, .. } => {
             let ip = stack.resolve(&host).await.map_err(|e| e.to_string())?;
@@ -211,7 +223,13 @@ async fn once(way: &Way<'_>, url: &str, headers: &[(&str, String)], progress: cr
     }
 }
 
-async fn answer<S>(io: S, https: bool, uri: &http::Uri, host: &str, headers: &[(&str, String)], hello: &crate::tls::Hello, progress: crate::https::Progress<'_>) -> Result<Answer, String>
+/// TLS to `host` through the connection that runs.
+async fn secured(dial: &Dial, host: &str, port: u16, own: Option<&X509>, hello: &crate::tls::Hello) -> Result<crate::tls::TlsStream<Plain>, String> {
+    let io = Plain(dial(host.to_string(), port).await.map_err(|e| format!("{host}: {e}"))?);
+    crate::tls::connect_own(io, host, hello, own.cloned()).await.map_err(|e| format!("{host}: TLS: {e}"))
+}
+
+pub(crate) async fn answer<S>(io: S, https: bool, uri: &http::Uri, host: &str, headers: &[(&str, String)], hello: &crate::tls::Hello, progress: crate::https::Progress<'_>) -> Result<Answer, String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + std::fmt::Debug + 'static,
 {
@@ -314,6 +332,32 @@ mod tests {
         assert!(ask().await.unwrap_err().contains("wants a username"));
         set_live(None);
         assert!(ask().await.is_err());
+    }
+
+    /// While MHR runs, sites have certificates of its CA: taken over the route Proxy where the app's folder has that CA, and there alone.
+    #[tokio::test]
+    async fn proxy_takes_the_certificates_of_mhr() {
+        let dir = std::env::temp_dir().join(format!("jiyu-fetch-mhr-{}", std::process::id()));
+        let ca = crate::mhr::Authority::ensure(&dir.join("mhr/ca.crt"), &dir.join("mhr/ca.key")).unwrap();
+        let acceptor = ca.acceptor("site.test", b"\x08http/1.1").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let mut tls = tokio_btls::SslStream::new(btls::ssl::Ssl::new(acceptor.context()).unwrap(), tcp).unwrap();
+                if std::pin::Pin::new(&mut tls).accept().await.is_err() { continue }
+                let service = hyper::service::service_fn(|_| async { Ok::<_, std::convert::Infallible>(http::Response::builder().status(204).body(http_body_util::Empty::<bytes::Bytes>::new()).unwrap()) });
+                tokio::spawn(hyper::server::conn::http1::Builder::new().serve_connection(hyper_util::rt::TokioIo::new(tls), service));
+            }
+        });
+        let dial: Dial = Arc::new(move |_, _| Box::pin(async move { Ok(Box::new(tokio::net::TcpStream::connect(at).await?) as _) }));
+        let ask = async |own: Option<X509>| {
+            let way = Way::Live { dial: &dial, own: own.as_ref(), hello: crate::tls::hello("chrome") };
+            get(&way, "https://site.test/", &[], Duration::from_secs(5)).await.map(|a| a.0)
+        };
+        assert_eq!(ask(own_ca(&dir)).await, Ok(204));
+        assert!(ask(own_ca(&dir.join("elsewhere"))).await.unwrap_err().contains("TLS"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// `ROUTE=tor DATA=a folder` on the internet; `CORE=` settings, for the DNS tunnels' with `dnstt-config` in them.

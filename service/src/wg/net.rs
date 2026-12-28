@@ -80,9 +80,16 @@ pub fn up(addresses: &[(IpAddr, u8)], mtu: u16, rules: &[Rule], netlink: &mut Ne
     let addresses = &added[..];
     let index = netlink.index(TUN)?;
     let table = TABLE.to_string();
+    let default = |family: &str, by: &[&str]| {
+        if !by.is_empty() && !jiyu_net::congestion::bbr() {
+            return Err(String::new());
+        }
+        run("ip", &[&[family, "route", "replace", "default", "dev", TUN, "table", &table], by].concat())
+    };
     for family in if v6.tunnel { &["-4", "-6"][..] } else { &["-4"][..] } {
         let steps = [
-            run("ip", &[family, "route", "replace", "default", "dev", TUN, "table", &table]),
+            // the apps' own TCP in the tunnel sends by BBR too, where the kernel has it
+            default(family, &["congctl", "bbr"]).or_else(|_| default(family, &[])),
             run("ip", &[family, "rule", "add", "table", "main", "suppress_prefixlength", "0", "priority", &PRIORITY.to_string()]),
             run("ip", &[family, "rule", "add", "not", "fwmark", &format!("{MARK:#x}"), "table", &table, "priority", &(PRIORITY + 1).to_string()]),
         ];

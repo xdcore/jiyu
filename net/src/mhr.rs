@@ -5,6 +5,7 @@
 //! install's CA (Authority) and relays each HTTP/1.1 request; the app's own fetches relay directly.
 
 use crate::fragment::Tricks;
+use crate::roam::Roaming;
 use crate::tls::Hello;
 use base64::Engine as _;
 use btls::asn1::Asn1Time;
@@ -70,7 +71,7 @@ const HOP: [&str; 12] =
 const ANSWER_SKIP: [&str; 8] = ["connection", "keep-alive", "transfer-encoding", "content-length", "content-encoding", "alt-svc", "trailer", "upgrade"];
 
 /// How TCP to a front is made: the service marks its own past its tunnel.
-pub type Dial = Arc<dyn Fn(SocketAddr) -> Pin<Box<dyn Future<Output = io::Result<tokio::net::TcpStream>> + Send>> + Send + Sync>;
+pub type Dial = Arc<dyn Fn(SocketAddr) -> Pin<Box<dyn Future<Output = io::Result<Roaming>> + Send>> + Send + Sync>;
 
 /// TCP as it is, 5 s to connect.
 pub fn plain_dial() -> Dial {
@@ -78,7 +79,8 @@ pub fn plain_dial() -> Dial {
         Box::pin(async move {
             let tcp = tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(to)).await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no answer"))??;
             let _ = tcp.set_nodelay(true);
-            Ok(tcp)
+            crate::congestion::choose(&tcp);
+            Ok(Roaming::out(tcp))
         })
     })
 }
@@ -331,7 +333,7 @@ impl Relay {
     }
 
     /// TCP and TLS to the front as a Google name, its certificate checked; `http1`: offering only HTTP/1.1.
-    async fn connect(&self, http1: bool) -> Result<crate::tls::TlsStream<crate::fragment::Masked<tokio::net::TcpStream>>, Failure> {
+    async fn connect(&self, http1: bool) -> Result<crate::tls::TlsStream<crate::fragment::Masked<Roaming>>, Failure> {
         let front = self.front().await.map_err(Failure::Front)?;
         let name = self.server_name().to_string();
         let tcp = (self.dial)(front).await.map_err(|e| Failure::Front(format!("dial the Google front {front}: {e}")))?;

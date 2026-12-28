@@ -37,7 +37,6 @@ pub async fn prepare(plan: &mut Plan) -> Result<(), String> {
         server_name: String::new(),
         hello: None,
         tricks: Default::default(),
-        fewer_acks: false,
     }];
     Ok(())
 }

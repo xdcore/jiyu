@@ -110,8 +110,8 @@ pub(super) struct Sender {
 }
 
 impl Sender {
-    /// `rtt`: the handshake's. `far`: over a network, not to this device's own kernel.
-    pub fn new(now: Instant, mss: usize, rtt: Option<Duration>, far: bool) -> Sender {
+    /// `rtt`: the handshake's. `far`: over a network, not to this device's own kernel; `careful`: slower there after a loss.
+    pub fn new(now: Instant, mss: usize, rtt: Option<Duration>, far: bool, careful: bool) -> Sender {
         let smooth = rtt.unwrap_or(if far { Duration::from_millis(300) } else { Duration::ZERO });
         Sender {
             segments: VecDeque::new(),
@@ -137,7 +137,7 @@ impl Sender {
             dry: false,
             waits: None,
             idle_till: 0,
-            path: far.then(|| Path::new(now, mss, smooth.max(GRAIN))),
+            path: far.then(|| Path::new(now, mss, smooth.max(GRAIN), careful)),
             next: Instant::ZERO,
         }
     }
@@ -287,7 +287,7 @@ impl Sender {
     fn overtaken(&mut self, now: Instant) -> Option<Instant> {
         // three that came after it are enough, where none has ever been overtaken
         let late = self.took + if self.behind >= 3 && !self.swapped { Duration::ZERO } else { (self.least / 4).max(GRAIN) };
-        let mut next: Option<Instant> = None;
+        let (mut next, lost): (Option<Instant>, _) = (None, self.lost);
         for s in &mut self.segments {
             if s.fate != Fate::Way {
                 continue;
@@ -306,6 +306,9 @@ impl Sender {
             } else {
                 next = Some(next.map_or(due, |n| n.min(due)));
             }
+        }
+        if self.lost > lost && let Some(path) = &mut self.path {
+            path.lost();
         }
         next
     }
@@ -458,6 +461,10 @@ struct Path {
     phase: usize,
     phase_at: Instant,
     rest_till: Option<Instant>,
+    /// a loss is taken for a full line, as Reno and CUBIC take it: what the rate is held to since, and the round of the last one
+    careful: bool,
+    most: u64,
+    gave: u64,
 }
 
 /// 2/ln 2: the least that doubles each round
@@ -468,16 +475,23 @@ const LEAST_FOR: Duration = Duration::from_secs(10);
 const REST: Duration = Duration::from_millis(200);
 
 impl Path {
-    fn new(now: Instant, mss: usize, rtt: Duration) -> Path {
+    fn new(now: Instant, mss: usize, rtt: Duration, careful: bool) -> Path {
         Path {
             mode: Mode::Start, mss, window: 10 * mss, before: None, rates: VecDeque::new(), round: 0, round_ends: 0, full: 0, flat: 0, trouble: false, nearest: None, tried: 0,
-            filled: false, least: rtt, least_at: now, phase: 0, phase_at: now, rest_till: None,
+            filled: false, least: rtt, least_at: now, phase: 0, phase_at: now, rest_till: None, careful, most: u64::MAX, gave: u64::MAX,
         }
     }
 
     /// Bytes a second, as far as is known.
     fn rate(&self) -> u64 {
-        self.rates.front().map_or(10 * self.mss as u64 * 1_000_000 / self.least.total_micros().max(1), |r| r.1)
+        self.rates.front().map_or(10 * self.mss as u64 * 1_000_000 / self.least.total_micros().max(1), |r| r.1).min(self.most)
+    }
+
+    /// Something is lost: to seven tenths where that says the line is full, once a round.
+    fn lost(&mut self) {
+        if self.careful && self.gave != self.round {
+            (self.most, self.gave) = ((self.rate() * 7 / 10).max(10 * self.mss as u64), self.round);
+        }
     }
 
     fn pace(&self) -> u64 {
@@ -532,6 +546,9 @@ impl Path {
                 }
             }
             if new_round {
+                if self.gave != self.round - 1 {
+                    self.most = self.most.saturating_add(self.most / 16);
+                }
                 (self.trouble, self.nearest) = (false, None);
             }
         }

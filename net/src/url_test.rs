@@ -40,12 +40,9 @@ fn running(settings: &Value) -> Result<String, String> {
     Ok(if settings["builtin-profile"] == "mhr" { url.replacen("https://", "http://", 1) } else { url })
 }
 
-/// The delay of the profile the settings name (a built-in one, else `config`), with their chain. `data` is
-/// the app's own folder.
-pub async fn delay(settings: &Value, config: &str, data: &Path) -> Result<Duration, String> {
-    let url = address(settings)?;
-    let profile = settings["builtin-profile"].as_str().unwrap_or("");
-    let plan = match (active(settings), profile) {
+/// The chain that the profile the settings name (a built-in one, else `config`) connects with; None: MHR alone, which is none.
+pub fn plan(settings: &Value, config: &str) -> Result<Option<Plan>, String> {
+    Ok(match (active(settings), settings["builtin-profile"].as_str().unwrap_or("")) {
         (true, _) => Some(Plan::new(settings, config)?),
         (false, "mhr") => None,
         (false, "") => {
@@ -53,8 +50,14 @@ pub async fn delay(settings: &Value, config: &str, data: &Path) -> Result<Durati
             Some(Plan::single(settings, config))
         }
         (false, _) => Some(Plan::single(settings, config)),
-    };
-    let Some(plan) = plan else { return relayed(settings, mhr::plain_dial(), &url).await };
+    })
+}
+
+/// The delay of the profile the settings name, with their chain. `data` is the app's own folder.
+pub async fn delay(settings: &Value, config: &str, data: &Path) -> Result<Duration, String> {
+    let url = address(settings)?;
+    let profile = settings["builtin-profile"].as_str().unwrap_or("");
+    let Some(plan) = plan(settings, config)? else { return relayed(settings, mhr::plain_dial(), &url).await };
     let opening = Chain::open(&plan, dns::Ways::plain(), data, quiet());
     let within = plan.within();
     let chain = tokio::time::timeout(within, opening).await.map_err(|_| format!("no tunnel in {} s", within.as_secs()))??;

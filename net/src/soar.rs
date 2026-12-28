@@ -128,7 +128,7 @@ impl Client {
                 let (near, mut far) = crate::chain::tcp_pair().await?;
                 let mut tube = soar.and_then(|s| s.ask(at.to_string()).ok()).ok_or_else(|| io::Error::other("the DNS tunnel is over"))?;
                 tokio::spawn(async move { tokio::io::copy_bidirectional(&mut far, &mut tube).await });
-                Ok(near)
+                Ok(crate::roam::Roaming::still(near))
             })
         });
         let client = dns::Client::new(server, dns::Ways { udp: dns::Ways::plain().udp, tcp }, crate::tls::hello(""), Default::default(), None);

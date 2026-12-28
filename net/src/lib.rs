@@ -1,5 +1,6 @@
 //! The network code both Jiyu's UI and its VPN service run.
 
+pub mod acks;
 mod anytls;
 pub mod argo;
 pub mod awg;
@@ -49,6 +50,7 @@ pub mod srp;
 mod ssh;
 mod ssh_keys;
 pub mod stack;
+pub mod tools;
 pub mod tor;
 pub mod tls;
 pub mod trojan;
@@ -67,7 +69,7 @@ pub mod xhttp;
 
 pub mod chain;
 pub mod config;
-mod congestion;
+pub mod congestion;
 mod framing;
 mod hysteria;
 mod quic_way;

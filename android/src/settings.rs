@@ -137,6 +137,11 @@ pub(crate) fn show(ui: &AppWindow, value: &Value) {
     ui.set_inbound_mixed_port(value["mixed-port"].as_u64().unwrap_or(12334).to_string().into());
     ui.set_inbound_mixed_on(value["enable-mixed-port"].as_bool().unwrap_or(true));
     ui.set_inbound_local_in_vpn(flag(&value["local-proxy-in-vpn"]));
+    ui.set_inbound_bbr(value["bbr"] != false);
+    ui.set_inbound_fewer_acks(value["fewer-acks"] != false);
+    ui.set_inbound_bbr_kernel(jiyu_net::congestion::kernel_has_bbr());
+    let pair = |row: &Value| Some((row[0].as_str()?.to_string(), row[1].as_str()?.to_string()));
+    crate::hosts::show(ui, value["hosts"].as_array().into_iter().flatten().filter_map(pair).collect());
     ui.set_inbound_local_auth(flag(&value["local-proxy-auth"]));
     ui.set_inbound_secret(value["lan-sharing-password"].as_str().map_or_else(new_proxy_secret, str::to_owned).into());
     ui.set_inbound_lan(flag(&value["allow-connection-from-lan"]));
@@ -157,14 +162,14 @@ pub(crate) fn show(ui: &AppWindow, value: &Value) {
     let noise = &value["wireguard-noise"];
     let levels = &jiyu_net::noise::LEVELS;
     ui.set_noise_levels(labels(levels.iter().copied()));
-    ui.set_noise_index(position(levels, &noise["level"], 0));
+    // of a new install: stun
+    ui.set_noise_index(position(levels, &noise["level"], levels.iter().position(|l| *l == "stun").unwrap_or(0) as i32));
     ui.set_noise_count(noise["count"].as_str().unwrap_or("4").into());
     ui.set_noise_size(noise["size"].as_str().unwrap_or("48-190").into());
     ui.set_noise_delay(noise["delay"].as_str().unwrap_or("4").into());
     ui.set_proton_protocol(value["proton-ui"]["protocol"].as_i64().unwrap_or_default().clamp(0, 3) as i32);
     ui.set_proton_port(value["proton-ui"]["port-index"].as_i64().unwrap_or_default().clamp(0, 64) as i32);
     ui.set_proton_server_name(text(&value["proton-ui"]["sni"]));
-    ui.set_proton_fewer_acks(value["proton-ui"]["fewer-acks"] != false);
     ui.set_proton_route(position(PROTON_FETCH, &value["proton-fetch"]["mode"], 0));
     ui.set_android_argo_route_labels(labels(ROUTES.map(|r| r.1)));
     ui.set_route_labels(labels(ROUTES.map(|r| r.1)));
@@ -220,6 +225,7 @@ pub(crate) fn show(ui: &AppWindow, value: &Value) {
     ui.set_spoof_on(flag(&spoof["enabled"]));
     ui.set_spoof_mode(1);
     ui.set_spoof_domain(text(&spoof["domain"]));
+    ui.set_spoof_content(i32::from(flag(&spoof["http"])));
     ui.set_spoof_ip(text(&spoof["ip"]));
     ui.set_spoof_ttl(text(&spoof["ttl"]));
     ui.set_spoof_less(i32::from(spoof["less"] != 1));
@@ -308,12 +314,14 @@ pub(crate) fn snapshot(ui: &AppWindow) -> Value {
     });
     let status = CHAIN_STATUSES.get(ui.get_chain_status() as usize).unwrap_or(&CHAIN_STATUSES[0]).0;
     let mode = chain_modes(status).get(ui.get_chain_mode() as usize).map(|p| p.0);
-    json!({
+    let mut settings = json!({
         "wireguard-mtu": num(ui.get_inbound_mtu()),
         "inbound-mode": selected(INBOUND_MODES, ui.get_inbound_mode_index()),
         "mixed-port": num(ui.get_inbound_mixed_port()),
         "enable-mixed-port": ui.get_inbound_mixed_on(),
         "local-proxy-in-vpn": ui.get_inbound_local_in_vpn(),
+        "bbr": ui.get_inbound_bbr(),
+        "hosts": crate::hosts::read(ui),
         "local-proxy-auth": ui.get_inbound_local_auth(),
         "lan-sharing-password": ui.get_inbound_secret().as_str(),
         "allow-connection-from-lan": ui.get_inbound_lan(),
@@ -337,7 +345,6 @@ pub(crate) fn snapshot(ui: &AppWindow) -> Value {
             "protocol": ui.get_proton_protocol(),
             "port-index": ui.get_proton_port(),
             "sni": ui.get_proton_server_name().trim(),
-            "fewer-acks": ui.get_proton_fewer_acks(),
         },
         "proton-fetch": { "mode": selected(PROTON_FETCH, ui.get_proton_route()) },
         "warp-mode": warp_mode,
@@ -365,6 +372,7 @@ pub(crate) fn snapshot(ui: &AppWindow) -> Value {
             "enabled": ui.get_spoof_on(),
             "mode": "ttl",
             "domain": ui.get_spoof_domain().trim(),
+            "http": ui.get_spoof_content() == 1,
             "ip": ui.get_spoof_ip().trim(),
             "ttl": ui.get_spoof_ttl().trim(),
             "less": ui.get_spoof_less() + 1,
@@ -390,7 +398,10 @@ pub(crate) fn snapshot(ui: &AppWindow) -> Value {
             "segment-sleep": ui.get_trick_segment_sleep().trim(),
             "segment-max-split": ui.get_trick_segment_max_split().trim(),
         },
-    })
+    });
+    // apart: one more key overflows json!'s recursion
+    settings["fewer-acks"] = ui.get_inbound_fewer_acks().into();
+    settings
 }
 
 pub(crate) fn valid_range(value: &str, kind: &str) -> bool {

@@ -16,15 +16,15 @@ tor-geoip = { path = "vendor/tor-geoip" }
 
 [package]
 name = "jiyu"
-version = "1.0.0"
+version = "1.0.2"
 authors = ["XD", "Claude"]
 edition = "2024"
 
 [dependencies]
 # Software rendering only: measured on Linux, the GPU renderers (OpenGL or Vulkan) took 140-170 MB
 # for the graphics driver against 34 MB, and loaded the NVIDIA driver of a hybrid laptop
-slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "accessibility", "system-tray"] }
-tokio = { version = "1", features = ["rt-multi-thread", "process", "io-util", "fs", "macros", "time", "sync"] }
+slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "accessibility", "system-tray", "unstable-winit-030"] }
+tokio = { version = "1", features = ["rt-multi-thread", "process", "io-util", "io-std", "net", "fs", "macros", "time", "sync"] }
 tonic = "0.14"
 tonic-prost = "0.14"
 prost = "0.14"

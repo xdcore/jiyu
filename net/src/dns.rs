@@ -136,6 +136,54 @@ impl Ways {
     }
 }
 
+/// Settings > DNS > Hosts, this process's: the addresses the user gave some names, before any server is asked.
+static HOSTS: Mutex<Vec<(String, IpAddr)>> = Mutex::new(Vec::new());
+
+/// Takes the settings' "hosts", pairs of a name (or *.name, for those under it) and an address; one that is no such pair is left out.
+pub fn set_hosts(settings: &serde_json::Value) {
+    let pair = |pair: &serde_json::Value| Some((pair[0].as_str()?.trim().trim_end_matches('.').to_ascii_lowercase(), pair[1].as_str()?.trim().parse().ok()?));
+    *HOSTS.lock().unwrap() = settings["hosts"].as_array().into_iter().flatten().filter_map(pair).filter(|(name, _)| is_host(name)).collect();
+}
+
+/// Whether Hosts takes it for a name.
+pub fn is_host(name: &str) -> bool {
+    crate::spoof::is_domain(name.trim().strip_prefix("*.").unwrap_or(name))
+}
+
+/// The addresses `name` has in Hosts; None: it is not there. Its own row goes before the *. of those above it, the nearest of them first.
+pub fn hosted(name: &str) -> Option<Vec<IpAddr>> {
+    let hosts = HOSTS.lock().unwrap();
+    if hosts.is_empty() {
+        return None;
+    }
+    let name = name.trim_end_matches('.').to_ascii_lowercase();
+    let above = name.match_indices('.').map(|(at, _)| format!("*{}", &name[at..]));
+    std::iter::once(name.clone()).chain(above).map(|key| hosts.iter().filter(|h| h.0 == key).map(|h| h.1).collect::<Vec<_>>()).find(|ips| !ips.is_empty())
+}
+
+/// The answer to a question of a name in Hosts. A browser also asks for its HTTPS record, which has addresses too: it has none.
+pub fn answered(query: &[u8]) -> Option<Vec<u8>> {
+    use crate::dns_message::{TYPE_A, TYPE_AAAA, empty, question, with_addresses};
+    let question = question(query)?;
+    let mut ips = hosted(&question.name)?;
+    match question.qtype {
+        TYPE_A | TYPE_AAAA => {
+            ips.retain(|ip| ip.is_ipv4() == (question.qtype == TYPE_A));
+            with_addresses(query, &ips, 60)
+        }
+        64 | 65 => empty(query),
+        _ => None,
+    }
+}
+
+/// A name's addresses by Hosts, else by this system.
+pub async fn system(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+    match hosted(host) {
+        Some(ips) => Ok(ips.into_iter().map(|ip| (ip, port).into()).collect()),
+        None => Ok(tokio::net::lookup_host((host, port)).await?.collect()),
+    }
+}
+
 type Waiting = Arc<Mutex<Option<HashMap<u16, oneshot::Sender<Vec<u8>>>>>>;
 
 /// A VPN carrier for encrypted DNS and TCP. QUIC uses a connected loopback
@@ -240,7 +288,7 @@ impl Client {
                 }
                 let found = match &self.by {
                     Some(by) => Box::pin(by.addresses(host)).await?.first().map(|ip| SocketAddr::new(*ip, port)),
-                    None => tokio::net::lookup_host((host, port)).await.map_err(|e| format!("DNS {host}: {e}"))?.min_by_key(SocketAddr::is_ipv6),
+                    None => system(host, port).await.map_err(|e| format!("DNS {host}: {e}"))?.into_iter().min_by_key(SocketAddr::is_ipv6),
                 };
                 found.ok_or_else(|| format!("DNS {host}: no address"))
             })
@@ -248,8 +296,16 @@ impl Client {
             .copied()
     }
 
-    /// The answer to a DNS message, under its own id.
+    /// The answer to a DNS message, under its own id: Hosts', else the server's.
     pub async fn ask(&self, query: &[u8]) -> Result<Vec<u8>, String> {
+        match answered(query) {
+            Some(answer) => Ok(answer),
+            None => self.ask_server(query).await,
+        }
+    }
+
+    /// What the server itself says.
+    pub async fn ask_server(&self, query: &[u8]) -> Result<Vec<u8>, String> {
         if query.len() < 12 {
             return Err("not a DNS question".into());
         }
@@ -589,6 +645,31 @@ mod tests {
         }
         assert_eq!(name_server("# x\nnameserver 127.0.0.53\nnameserver 192.168.1.1\nsearch lan\n"), Some("192.168.1.1".parse().unwrap()));
         assert_eq!(name_server("nameserver 127.0.0.53\n"), None);
+    }
+
+    /// The names of Hosts are asked of nobody: the server here is none.
+    #[tokio::test]
+    async fn hosts_go_before_every_server() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        set_hosts(&serde_json::json!({"hosts": [["Tube.hosts.test ", " 192.0.2.7"], ["tube.hosts.test", "2001:db8::7"], ["*.tube.hosts.test", "192.0.2.8"], ["*.hosts.test", "192.0.2.9"],
+            ["six.hosts.test", "2001:db8::6"], ["bad", "192.0.2.1"], ["bad.hosts.example", "nonsense"], "nonsense", ["", ""]]}));
+        assert_eq!(HOSTS.lock().unwrap().len(), 5);
+        assert_eq!(hosted("TUBE.hosts.test."), Some(vec![ip("192.0.2.7"), ip("2001:db8::7")]));
+        assert_eq!((hosted("a.b.tube.hosts.test"), hosted("x.hosts.test")), (Some(vec![ip("192.0.2.8")]), Some(vec![ip("192.0.2.9")])));
+        assert_eq!((hosted("hosts.test"), hosted("nothosts.test"), hosted("bad.hosts.example")), (None, None, None));
+        let nobody = client("tcp://127.0.0.1:1".into(), None);
+        assert_eq!(nobody.addresses("tube.hosts.test").await, Ok(vec![ip("192.0.2.7")]));
+        assert_eq!(nobody.addresses_v6("tube.hosts.test").await, Ok(vec![ip("2001:db8::7")]));
+        assert!(nobody.addresses("six.hosts.test").await.is_err(), "no IPv4 is given: none is asked for");
+        assert_eq!(nobody.ech("tube.hosts.test").await, Ok(None));
+        assert_eq!(system("tube.hosts.test", 443).await.unwrap()[0], "192.0.2.7:443".parse().unwrap());
+        let query = crate::ech::query("tube.hosts.test", 1, 0xabcd);
+        assert_eq!(answered(&query).unwrap()[..2], query[..2]);
+        assert!(answered(&crate::ech::query("tube.hosts.test", 16, 1)).is_none(), "TXT is the server's");
+        assert!(nobody.ask_server(&query).await.is_err());
+        // through a chain, which would leave a name to the proxy
+        let plain = crate::chain::Hop::plain();
+        assert_eq!(plain.resolve(&serde_json::Value::Null, "tube.hosts.test").await, Ok(ip("192.0.2.7")));
     }
 
     /// An answer of one A record.

@@ -471,6 +471,14 @@ pub enum Path {
     Near,
     /// A network.
     Far,
+    /// The same, slower after each loss.
+    Careful,
+}
+
+impl Path {
+    fn far(self) -> bool {
+        matches!(self, Path::Far | Path::Careful)
+    }
 }
 
 /// A Transmission Control Protocol socket.
@@ -789,7 +797,7 @@ impl<'a> Socket<'a> {
     fn room_made(&mut self) {
         #[cfg(feature = "async")]
         if match &self.sender {
-            Some(sender) if self.path == Path::Far => self.unsent() <= sender.ahead() / 2,
+            Some(sender) if self.path.far() => self.unsent() <= sender.ahead() / 2,
             _ => self.tx_buffer.len() <= self.tx_low,
         } {
             self.tx_waker.wake();
@@ -2168,10 +2176,10 @@ impl<'a> Socket<'a> {
             if let Some(ack) = repr.ack_number {
                 self.rtte.on_ack(cx.now(), ack);
             }
-            let far = self.path == Path::Far;
+            let far = self.path.far();
             let rtt = (far && self.rtte.have_measurement).then(|| Duration::from_millis(self.rtte.srtt.max(1).into()));
             let mss = (cx.ip_mtu() - ip_repr.header_len() - TCP_HEADER_LEN).min(self.remote_mss);
-            self.sender = Some(alloc::boxed::Box::new(sender::Sender::new(cx.now(), mss, rtt, far)));
+            self.sender = Some(alloc::boxed::Box::new(sender::Sender::new(cx.now(), mss, rtt, far, self.path == Path::Careful)));
         }
 
         // Update remote state.
@@ -2768,7 +2776,7 @@ impl<'a> Socket<'a> {
                 went = Some((again, fin));
                 if fin {
                     repr.control = TcpControl::Fin;
-                } else if (self.path == Path::Far || cfg!(windows)) && seq + repr.payload.len() == self.local_seq_no + self.tx_buffer.len() {
+                } else if (self.path.far() || cfg!(windows)) && seq + repr.payload.len() == self.local_seq_no + self.tx_buffer.len() {
                     // Linux's kernel wakes who reads without a push, and would answer each one; Windows' waits for one
                     repr.control = TcpControl::Psh;
                 }

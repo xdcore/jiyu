@@ -2,111 +2,25 @@
 //! conn/bind_std_tcp.go): 2 bits of type, 14 of length; type 0 is a whole packet, type 2 a data
 //! packet without its 16-byte header, which the side reading it rebuilds.
 
+use crate::acks::bare;
+use crate::roam::Roaming;
 use std::collections::VecDeque;
-use std::pin::Pin;
-use std::task::{Context, Poll, ready};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
-use tokio::time::{Instant, Sleep};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use tokio::time::Instant;
 
 pub type Reader = Box<dyn AsyncRead + std::marker::Send + Unpin>;
 pub type Writer = Box<dyn AsyncWrite + std::marker::Send + Unpin>;
 
-/// Between the reads of a stream that is full of data, at most: the kernel acknowledges once for each, not for every other packet.
-const PACE: Duration = Duration::from_millis(10);
-/// On a fast line, where waiting costs speed, a read for so many bytes is few enough.
-const ENOUGH: f64 = 65536.0;
-/// Full is this much within `WHILE`. Not in one look: a slow line gives a packet at a time.
-const FULL: usize = 4 << 10;
-const WHILE: Duration = Duration::from_millis(40);
-/// A stream is full for this long first: its server finds the line's speed by then, and would take our wait for the line's end.
-const SETTLED: Duration = Duration::from_secs(1);
-/// After this long with less, the next download is another, whose speed is to be found again.
-const QUIET: Duration = Duration::from_millis(250);
-
-/// A stream read, when `on`, as `PACE` says while it is full, and at once else, so that a game or a chat waits for nothing.
-#[derive(Debug)]
-struct Paced<S> {
-    io: S,
-    on: bool,
-    gate: Pin<Box<Sleep>>,
-    shut: bool,
-    /// what came since then
-    got: usize,
-    since: Instant,
-    /// full from when till when
-    full: (Instant, Instant),
-}
-
-impl<S> Paced<S> {
-    fn new(io: S, on: bool) -> Self {
-        let now = Instant::now();
-        Paced { io, on, gate: Box::pin(tokio::time::sleep(Duration::ZERO)), shut: false, got: 0, since: now, full: (now, now) }
-    }
-}
-
-impl<S: AsyncRead + Unpin> AsyncRead for Paced<S> {
-    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
-        let this = &mut *self;
-        loop {
-            if this.shut {
-                ready!(this.gate.as_mut().poll(cx));
-                this.shut = false;
-            }
-            let before = buf.filled().len();
-            if let Poll::Ready(read) = Pin::new(&mut this.io).poll_read(cx, buf) {
-                this.got += buf.filled().len() - before;
-                return Poll::Ready(read);
-            }
-            // all taken: the next look is later, if there was enough
-            if !this.on {
-                return Poll::Pending;
-            }
-            let (now, got) = (Instant::now(), this.got);
-            let time = now - this.since;
-            if got < FULL && time <= WHILE {
-                return Poll::Pending;
-            }
-            (this.got, this.since) = (0, now);
-            if got < FULL {
-                return Poll::Pending;
-            }
-            if now - this.full.1 > QUIET {
-                this.full.0 = now;
-            }
-            this.full.1 = now;
-            let wait = time.mul_f64(ENOUGH / got as f64).min(PACE);
-            // the timer's own step is 1 ms
-            if now - this.full.0 < SETTLED || wait < Duration::from_millis(1) {
-                return Poll::Pending;
-            }
-            this.gate.as_mut().reset(now + wait);
-            this.shut = true;
-        }
-    }
-}
-
-impl<S: AsyncWrite + Unpin> AsyncWrite for Paced<S> {
-    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.io).poll_write(cx, buf)
-    }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.io).poll_flush(cx)
-    }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.io).poll_shutdown(cx)
-    }
-}
-
-/// The socket's side of it: little waits in the kernel, where nothing can go before it any more; and with `fewer_acks` room of one
-/// size, as the kernel acknowledges early while it is still finding one.
+/// The socket's side of it: little waits in the kernel, where nothing can go before it any more; and with the switch Fewer
+/// ACKs room of one size, as the kernel acknowledges early while it is still finding one: for this one connection, not for each of a browser's.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn tune(tcp: &tokio::net::TcpStream, fewer_acks: bool) {
+fn tune(tcp: &Roaming) {
     use std::os::fd::AsRawFd;
     let set = |fd: i32, level, name, value: libc::c_int| unsafe { libc::setsockopt(fd, level, name, (&raw const value).cast(), 4) == 0 }; // SAFETY: with an int
     let fd = tcp.as_raw_fd();
     set(fd, libc::IPPROTO_TCP, libc::TCP_NOTSENT_LOWAT, 16 << 10);
-    if !fewer_acks {
+    if !crate::congestion::fewer_acks() {
         return;
     }
     // a line's speed is at most this for each round trip: 400 Mbit/s at 80 ms
@@ -125,28 +39,24 @@ fn tune(tcp: &tokio::net::TcpStream, fewer_acks: bool) {
     }
 }
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn tune(_: &tokio::net::TcpStream, _: bool) {}
+fn tune(_: &Roaming) {}
 
 /// A connected TCP stream's halves for the frames: bare, or in a browser's TLS to a server name (Stealth;
 /// its handshake within 5 s, as Proton's client), with the TLS tricks' fragments on its writes. Proton's
 /// servers lose a handshake sent right after the connect, so it waits 100 ms first (bind_std_tcp.go).
-/// `fewer_acks`: a download's acknowledgements leave a slow line's upload free (`Paced`).
-pub async fn open(tcp: tokio::net::TcpStream, tls: Option<(&str, &crate::tls::Hello)>, tricks: &crate::fragment::Tricks, fewer_acks: bool) -> std::io::Result<(Reader, Writer)> {
-    tune(&tcp, fewer_acks);
+pub async fn open(tcp: Roaming, tls: Option<(&str, &crate::tls::Hello)>, tricks: &crate::fragment::Tricks) -> std::io::Result<(Reader, Writer)> {
+    tune(&tcp);
+    let tcp = tricks.wrap(tcp);
     let (read, write): (Reader, Writer) = match tls {
         Some((name, hello)) => {
-            let tls = tokio::time::timeout(Duration::from_secs(5), crate::tls::connect_unverified(Paced::new(tricks.wrap(tcp), fewer_acks), name, hello))
+            let tls = tokio::time::timeout(Duration::from_secs(5), crate::tls::connect_unverified(tcp, name, hello))
                 .await
                 .map_err(|_| std::io::Error::other("TLS handshake timed out"))??;
             let (read, write) = tokio::io::split(tls);
             (Box::new(read), Box::new(write))
         }
-        None if !tricks.is_off() || fewer_acks => {
-            let (read, write) = tokio::io::split(Paced::new(tricks.wrap(tcp), fewer_acks));
-            (Box::new(read), Box::new(write))
-        }
         None => {
-            let (read, write) = tcp.into_split();
+            let (read, write) = tokio::io::split(tcp);
             (Box::new(read), Box::new(write))
         }
     };
@@ -155,15 +65,6 @@ pub async fn open(tcp: tokio::net::TcpStream, tls: Option<(&str, &crate::tls::He
     Ok((Box::new(tokio::io::BufReader::with_capacity(1 << 16, read)), write))
 }
 
-/// An acknowledgement and nothing else: its flow and its number. None for one that says more, by data, a flag, or a SACK's blocks.
-fn bare(packet: &[u8]) -> Option<Ack> {
-    let flow = crate::packet::parse(packet)?.flow;
-    let tcp = packet.get(if packet[0] >> 4 == 4 { usize::from(packet[0] & 15) * 4 } else { 40 }..)?;
-    // no options, or the time alone
-    let says_no_more = flow.protocol == crate::packet::TCP && tcp.get(13) == Some(&0x10) && usize::from(tcp[12] >> 4) * 4 == tcp.len()
-        && tcp.len() <= 32 && matches!(tcp.get(20..), Some([] | [1, 1, 8, 10, ..]));
-    says_no_more.then(|| (flow, u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]])))
-}
 type Ack = (crate::packet::Flow, u32);
 
 /// Whether a packet goes before an upload's, which waits meanwhile.
@@ -309,11 +210,11 @@ impl Receive {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A TCP packet from a port of an app's: its number acknowledged, flags, options and data.
-    fn tcp(port: u16, ack: u32, flags: u8, options: &[u8], data: usize) -> Vec<u8> {
+    pub fn tcp(port: u16, ack: u32, flags: u8, options: &[u8], data: usize) -> Vec<u8> {
         let mut p = crate::packet::udp("10.2.0.2".parse().unwrap(), port, "1.1.1.1".parse().unwrap(), 443, &vec![0; 12 + options.len() + data]).unwrap();
         p[9] = crate::packet::TCP;
         p[28..32].copy_from_slice(&ack.to_be_bytes());
@@ -357,38 +258,6 @@ mod tests {
         assert_eq!(std::iter::from_fn(|| w.next()).count(), 999, "the line is full: the new one is dropped, none of the old");
         w.put(big(1001), 0, false);
         assert_eq!((w.next().unwrap(), w.size), (big(1001), 0));
-    }
-
-    /// Reads of a full stream are apart, those of a quiet one at once, and no byte is lost.
-    #[tokio::test(start_paused = true)]
-    async fn a_full_stream_is_read_once_in_a_while() {
-        use tokio::io::AsyncWriteExt;
-        let (near, mut far) = tokio::io::duplex(1 << 20);
-        let mut near = Paced::new(near, true);
-        let (began, mut buf) = (Instant::now(), vec![0; 1 << 20]);
-        far.write_all(&[1; 100]).await.unwrap();
-        assert_eq!(near.read(&mut buf).await.unwrap(), 100);
-        assert_eq!(began.elapsed(), Duration::ZERO, "a little: at once");
-        // a page a while before is not this download's
-        far.write_all(&[1; 20_000]).await.unwrap();
-        assert_eq!(near.read(&mut buf).await.unwrap(), 20_000);
-        assert!(tokio::time::timeout(Duration::from_millis(900), near.read(&mut buf)).await.is_err());
-        let began = Instant::now();
-        let writer = tokio::spawn(async move {
-            for _ in 0..3000 {
-                far.write_all(&[2; 1400]).await.unwrap();
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        });
-        let (mut got, mut early, mut late) = (0, 0, 0);
-        while let n @ 1.. = near.read(&mut buf).await.unwrap() {
-            got += n;
-            *if began.elapsed() < SETTLED { &mut early } else { &mut late } += 1;
-        }
-        writer.await.unwrap();
-        assert_eq!(got, 3000 * 1400);
-        assert!(early > 900, "{early} reads of the first 1000 packets: its server still finds the line's speed");
-        assert!(late < 300, "{late} reads of 2000 packets");
     }
 
     fn data(index: u8, counter: u64) -> Vec<u8> {

@@ -121,6 +121,8 @@ fn cidr(text: &str) -> Option<(IpAddr, u8)> {
 /// Compile the connection settings and routing policy before opening sockets.
 pub fn plan(start: &AdminBgStartRequest) -> Result<Plan, String> {
     let s: Value = serde_json::from_str(&start.settings_json).map_err(|e| format!("settings: {e}"))?;
+    jiyu_net::dns::set_hosts(&s);
+    jiyu_net::congestion::set(&s);
     let tun = bool_of(&s, "enable-tun") && !start.proxy_only;
     let router = tun && bool_of(&s, "router-mode");
     let system = bool_of(&s, "set-system-proxy");
@@ -250,7 +252,7 @@ fn empty_plan() -> Plan {
 /// The plan of what takes the apps' connections instead of their packets: no tunnel, so no server.
 fn connections(proxy: Option<Proxy>) -> Result<Plan, String> {
     // the peer is a placeholder no packet goes to
-    let peer = Peer { host: "127.0.0.1".into(), port: 0, public_key: [0; 32], transport: Transport::Tcp, server_name: String::new(), hello: None, tricks: Default::default(), fewer_acks: false };
+    let peer = Peer { host: "127.0.0.1".into(), port: 0, public_key: [0; 32], transport: Transport::Tcp, server_name: String::new(), hello: None, tricks: Default::default() };
     let address = (MHR_ADDRESS.0.parse::<IpAddr>().map_err(|e| e.to_string())?, MHR_ADDRESS.1);
     Ok(Plan { peers: vec![peer], addresses: vec![address], mtu: LOCAL_MTU, proxy, ..empty_plan() })
 }
@@ -300,7 +302,7 @@ fn wireguard_config(e: &Value, settings: &Value) -> Result<Plan, String> {
     Ok(Plan {
         private_key: key(str_of(e, "private_key"))?,
         addresses,
-        peers: vec![Peer { host, port, public_key: key(public)?, transport: Transport::Udp, server_name: String::new(), hello: None, tricks: Default::default(), fewer_acks: false }],
+        peers: vec![Peer { host, port, public_key: key(public)?, transport: Transport::Udp, server_name: String::new(), hello: None, tricks: Default::default() }],
         preshared: if psk.is_empty() { None } else { Some(key(psk)?) },
         keepalive: p.get("persistent_keepalive_interval").and_then(Value::as_u64).filter(|&k| k > 0).map(|k| k as u16),
         reserved,
@@ -318,7 +320,7 @@ fn warp(s: &Value) -> Result<Plan, String> {
     let w = s.get("unblocker").and_then(|u| u.get("warp")).cloned().unwrap_or(Value::Null);
     let mtu = warp_link::warp_mtu(s)?;
     // a peer to be found: UDP, so the noise is kept
-    let peer = Peer { host: String::new(), port: 0, public_key: [0; 32], transport: Transport::Udp, server_name: String::new(), hello: None, tricks: Default::default(), fewer_acks: false };
+    let peer = Peer { host: String::new(), port: 0, public_key: [0; 32], transport: Transport::Udp, server_name: String::new(), hello: None, tricks: Default::default() };
     let tricks = jiyu_net::fragment::Tricks::from_settings(s, false)?;
     Ok(Plan { peers: vec![peer], keepalive: Some(jiyu_net::warp::KEEPALIVE), mtu, auto_mtu: warp_link::auto_mtu(s, &w), warp: Some(w), tricks, ..empty_plan() })
 }
@@ -332,7 +334,7 @@ fn warp_masque(s: &Value) -> Result<Plan, String> {
     let mtu = warp_link::warp_mtu(s)?;
     // the edges are the device's, dialed by the tunnel: no WireGuard peer
     let edge = jiyu_net::masque::h2_edge();
-    let peer = Peer { host: edge.ip().to_string(), port: edge.port(), public_key: [0; 32], transport: Transport::Tcp, server_name: String::new(), hello: None, tricks: Default::default(), fewer_acks: false };
+    let peer = Peer { host: edge.ip().to_string(), port: edge.port(), public_key: [0; 32], transport: Transport::Tcp, server_name: String::new(), hello: None, tricks: Default::default() };
     let tricks = jiyu_net::fragment::Tricks::from_settings(s, false)?;
     Ok(Plan { peers: vec![peer], mtu, warp: Some(w), masque: Some(masque), tricks, ..empty_plan() })
 }

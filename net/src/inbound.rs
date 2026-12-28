@@ -44,7 +44,7 @@ impl Drop for Datagrams {
 #[derive(Clone, Debug)]
 pub struct Listener {
     pub address: SocketAddr,
-    password: Option<String>,
+    pub password: Option<String>,
 }
 
 impl Listener {

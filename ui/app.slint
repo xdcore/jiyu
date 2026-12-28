@@ -128,6 +128,12 @@ export struct LogRow {
     message: string,
 }
 
+// a name of the DNS page's Hosts, and its address
+export struct HostRow {
+    name: string,
+    address: string,
+}
+
 export struct TrafficRow {
     process: string,
     // its process id, 0 when not found
@@ -1268,6 +1274,10 @@ export component AppWindow inherits Window {
     private property <bool> profiles-editable: root.state == "off" && !root.profile-busy;
     // while connected too, as a subscription may come by the route Proxy
     private property <bool> profiles-fetchable: root.profiles-editable || (root.state == "on" && !root.profile-busy);
+    // the profile Home shows, and the one that is connected: another may be looked at meanwhile, to update its subscription
+    private property <string> shown: (root.profile-builtin ? root.profile-builtin-key : root.profile-index) + "";
+    private property <string> running;
+    private property <string> running-name;
     private property <string> route-note: "Proxy goes through Jiyu's own connection, so only while it is on.";
     private property <bool> android-builtin: root.android-ui && root.profile-builtin;
     private property <length> android-safe-top: root.android-ui ? root.safe-area-insets.top + 6px : 0px;
@@ -1306,20 +1316,23 @@ export component AppWindow inherits Window {
     }
 
     in-out property <bool> dark <=> Theme.dark;
-    init => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
+    init => {
+        Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light;
+        back-keys.focus();
+    }
     changed dark => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
 
     // 0 home, 1 settings, 2 config, 3 traffic
     in-out property <int> page: 0;
     in-out property <bool> menu-open: false;
     in property <string> app-version;
-    // in settings: -1 the list of sections, 0 general, 1 DNS, 2 UDP noise, 3 routing, 5 MHR, 6 inbound, 7 fragment, 8 uTLS, 9 Argo, 10 WARP, 11 Psiphon, 12 Proton, 13 the spoof, 14 DNSTT, 15 Tor; the menu always opens the list
+    // in settings: -1 the list of sections, 0 general, 1 DNS, 2 UDP noise, 3 routing, 5 MHR, 6 inbound, 7 fragment, 8 uTLS, 9 Argo, 10 WARP, 11 Psiphon, 12 Proton, 13 the spoof, 14 DNSTT, 15 Tor, 16 the net tools; the menu always opens the list
     in-out property <int> section: -1;
     // a built-in profile's page was opened from Home's Edit: its back goes there
     in-out property <bool> argo-back-home;
     property <bool> in-section: root.page == 1 && root.section >= 0;
     // 4 is a rule of the routing page, whose back goes to the routing page
-    property <[string]> section-titles: ["GENERAL", "DNS", "UDP NOISE", "ROUTING", "RULE", "MHR", "INBOUND", "FRAGMENT", "UTLS", "ARGO", "WARP", "PSIPHON", "PROTON", "SPOOF", "DNSTT", "TOR"];
+    property <[string]> section-titles: ["GENERAL", "DNS", "UDP NOISE", "ROUTING", "RULE", "MHR", "INBOUND", "FRAGMENT", "UTLS", "ARGO", "WARP", "PSIPHON", "PROTON", "SPOOF", "DNSTT", "TOR", "NET TOOLS"];
 
     // home
     in property <[string]> profiles;
@@ -1333,7 +1346,13 @@ export component AppWindow inherits Window {
     in property <string> down-total: "0 B";
     // the tray's menu follows it
     callback state-changed(string);
-    changed state => { root.state-changed(root.state); }
+    changed state => {
+        if root.state == "on" {
+            root.running = root.shown;
+            root.running-name = root.profiles[root.profile-index];
+        }
+        root.state-changed(root.state);
+    }
     in property <string> message;
     in-out property <bool> adding;
     in-out property <string> add-error;
@@ -1525,7 +1544,6 @@ export component AppWindow inherits Window {
     in property <string> proton-port-note;
     // Stealth's SNI, shown with protocol Auto or Stealth; "" is Proton's name for each server
     in-out property <string> proton-server-name;
-    in-out property <bool> proton-fewer-acks;
     // index of the platform's fetch route labels
     in-out property <int> proton-route;
     in property <string> proton-route-note;
@@ -1670,6 +1688,21 @@ export component AppWindow inherits Window {
     in-out property <string> remote-dns;
     in-out property <string> direct-dns;
     in-out property <bool> fake-dns;
+    in-out property <[HostRow]> hosts;
+    pure callback host-name-ok(string) -> bool;
+    pure callback host-address-ok(string) -> bool;
+    callback host-add();
+    callback host-remove(int);
+    callback host-edited(int, string, string);
+    // the net tools: 0 DNS, 1 TCP, 2 HTTP, 3 a ping; the way 0 past the VPN, 1 through the connection
+    in-out property <int> tool-kind;
+    in-out property <string> tool-target;
+    in-out property <string> tool-server: "1.1.1.1";
+    in-out property <int> tool-way;
+    in-out property <bool> tool-busy;
+    in-out property <bool> tool-failed;
+    in-out property <string> tool-result;
+    callback tool-run();
     in property <[string]> noise-levels;
     in-out property <int> noise-index;
     in-out property <string> noise-count;
@@ -1698,6 +1731,11 @@ export component AppWindow inherits Window {
     in-out property <string> inbound-mixed-port;
     in-out property <bool> inbound-mixed-on;
     in-out property <bool> inbound-local-in-vpn;
+    // TCP that a loss does not slow; whether this system's kernel has it for an app
+    in-out property <bool> inbound-bbr: true;
+    // no switch without it: the kernel's TCP is as it is then, and Jiyu's own always has BBR
+    in property <bool> inbound-bbr-kernel: true;
+    in-out property <bool> inbound-fewer-acks: true;
     in-out property <bool> inbound-local-auth;
     in-out property <string> inbound-secret;
     in-out property <bool> inbound-lan;
@@ -1708,6 +1746,12 @@ export component AppWindow inherits Window {
     in-out property <bool> inbound-redirect-on;
     in-out property <string> inbound-direct-port;
     in-out property <bool> inbound-direct-on;
+    // `jiyu open`, Linux's alone: the password, never saved, and how long who gave it is let in ("" nobody is)
+    in-out property <string> test-password;
+    in property <string> test-left;
+    callback test-password-edited(string);
+    callback test-generate();
+    callback test-revoke();
     callback generate-secret();
     // fragment: the presets, then the page's values
     in property <[string]> tricks-presets;
@@ -1723,6 +1767,8 @@ export component AppWindow inherits Window {
     ];
     in-out property <bool> spoof-on;
     in-out property <int> spoof-mode;
+    // 0 a ClientHello, 1 a web request; SEQ and TTL alone have the choice
+    in-out property <int> spoof-content;
     in-out property <string> spoof-domain;
     in-out property <string> spoof-ip;
     in-out property <int> spoof-less;
@@ -1782,11 +1828,48 @@ export component AppWindow inherits Window {
     in-out property <bool> traffic-desc: true;
     callback traffic-sort-changed();
 
+    // keys go to what has the focus, which is gone with the page or the window it was on
+    property <string> place: root.page + "," + root.section + (root.adding ? ",a" : "") + (root.configs-open ? ",c" : "");
+    changed place => { if !root.adding { back-keys.focus(); } }
+    // the config picked, as it is put on the clipboard; "": there is none
+    callback copied-config() -> string;
+    // the way to the clipboard
+    clipboard := TextEdit {
+        visible: false;
+        width: 0px;
+        height: 0px;
+    }
+
     back-keys := FocusScope {
         width: parent.width;
         height: parent.height;
         key-pressed(event) => {
             if root.android-ui && event.text == Key.Back { return accept; }
+            // on Home, where no field takes them: a config or a subscription from the clipboard, and the picked config to it
+            if root.page == 0 && event.modifiers.control && !event.modifiers.shift && !event.modifiers.alt {
+                if event.text.to-lowercase() == "v" && !root.adding && root.profiles-fetchable {
+                    clipboard.text = "";
+                    clipboard.paste();
+                    if clipboard.text != "" {
+                        root.editing = -1;
+                        root.dialog-name = "";
+                        root.dialog-content = clipboard.text;
+                        root.dialog-user-agent = "";
+                        root.dialog-route = 0;
+                        root.adding = true;
+                        root.add-profile("", root.dialog-content);
+                    }
+                    return accept;
+                }
+                if event.text.to-lowercase() == "c" {
+                    clipboard.text = root.copied-config();
+                    if clipboard.text != "" {
+                        clipboard.select-all();
+                        clipboard.copy();
+                    }
+                    return accept;
+                }
+            }
             return reject;
         }
         key-released(event) => {
@@ -1853,13 +1936,13 @@ export component AppWindow inherits Window {
                     TabPill {
                         text: "Mine";
                         active: !root.profile-builtin;
-                        enabled: root.profiles-editable;
+                        enabled: root.profiles-fetchable;
                         clicked => { root.profile-tab(false); }
                     }
                     TabPill {
                         text: "Built in";
                         active: root.profile-builtin;
-                        enabled: root.profiles-editable;
+                        enabled: root.profiles-fetchable;
                         clicked => { root.profile-tab(true); }
                     }
                 }
@@ -1911,7 +1994,7 @@ export component AppWindow inherits Window {
                     ComboBox {
                         horizontal-stretch: 1;
                         model: root.profiles.length > 0 ? root.profiles : ["No profile"];
-                        enabled: root.profiles.length > 0 && root.profiles-editable;
+                        enabled: root.profiles.length > 0 && root.profiles-fetchable;
                         current-index <=> root.profile-index;
                         selected => { root.select-profile(self.current-index); }
                     }
@@ -1933,7 +2016,8 @@ export component AppWindow inherits Window {
                         TestButton {
                             width: 38px;
                             height: 38px;
-                            enabled: !root.ping-running && !root.profile-busy && (root.state == "off" || root.state == "on");
+                            // beside a connection it is that one's
+                            enabled: !root.ping-running && !root.profile-busy && (root.state == "off" || (root.state == "on" && root.shown == root.running));
                             clicked => { root.ping-selected(); }
                         }
                     }
@@ -1998,6 +2082,12 @@ export component AppWindow inherits Window {
                 if root.android-builtin && root.android-builtin-note != "": Text {
                     text: root.android-builtin-note;
                     color: Theme.muted;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+                if root.state == "on" && root.shown != root.running: Text {
+                    text: "Connected with " + root.running-name + ". What you pick here connects the next time.";
+                    color: Theme.accent;
                     font-size: 12px;
                     wrap: word-wrap;
                 }
@@ -2480,7 +2570,7 @@ export component AppWindow inherits Window {
                 SectionRow {
                     title: "DNS";
                     icon: Icons.dns;
-                    description: root.android-ui ? "Remote and domestic DNS servers" : "Remote and domestic servers, fake DNS";
+                    description: "Remote and domestic servers, fake DNS, hosts";
                     clicked => { root.section = 1; }
                 }
                 SectionRow {
@@ -2565,6 +2655,12 @@ export component AppWindow inherits Window {
                     icon: Icons.dns;
                     description: "Tunnels over DNS: the resolver scanner and its bank";
                     clicked => { root.section = 14; }
+                }
+                SectionRow {
+                    title: "Net tools";
+                    icon: Icons.speed;
+                    description: "DNS lookup, TCP handshake, HTTP request, ping";
+                    clicked => { root.section = 16; }
                 }
             }
         }
@@ -2952,6 +3048,97 @@ export component AppWindow inherits Window {
                         toggled => { root.settings-changed(); }
                     }
                 }
+                if root.section == 1: Card {
+                    title: "HOSTS";
+                    Note {
+                        text: "Names whose addresses you set yourself: no DNS server is asked for them, neither by the VPN nor by Jiyu's own downloads. *.example.com stands for every name under it.";
+                    }
+                    for h[i] in root.hosts: VerticalLayout {
+                        spacing: 6px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            LineEdit {
+                                horizontal-stretch: 3;
+                                min-width: 0px;
+                                preferred-width: 0px;
+                                placeholder-text: "example.com";
+                                text: h.name;
+                                edited(text) => { root.host-edited(i, text, h.address); }
+                            }
+                            LineEdit {
+                                horizontal-stretch: 2;
+                                min-width: 0px;
+                                preferred-width: 0px;
+                                placeholder-text: "IP address";
+                                text: h.address;
+                                edited(text) => { root.host-edited(i, h.name, text); }
+                            }
+                            IconButton {
+                                text: "×";
+                                clicked => { root.host-remove(i); }
+                            }
+                        }
+                        if h.name != "" && !root.host-name-ok(h.name): Note {
+                            danger: true;
+                            text: "Only a name, like example.com or *.example.com";
+                        }
+                        if h.address != "" && !root.host-address-ok(h.address): Note {
+                            danger: true;
+                            text: "Not an IPv4 or IPv6 address";
+                        }
+                    }
+                    HorizontalLayout {
+                        alignment: start;
+                        IconButton {
+                            text: "+";
+                            clicked => { root.host-add(); }
+                        }
+                    }
+                }
+                if root.section == 16: Card {
+                    Field {
+                        label: "Test";
+                        ComboBox {
+                            model: ["DNS lookup", "TCP handshake", "HTTP request", "Ping"];
+                            current-index <=> root.tool-kind;
+                        }
+                    }
+                    Field {
+                        label: root.tool-kind == 0 ? "Domain" : root.tool-kind == 1 ? "Domain or IP, and a port (443 without one)" : root.tool-kind == 2 ? "Address (https:// without one)" : "Domain or IP";
+                        HintLineEdit {
+                            text <=> root.tool-target;
+                            hint-text: root.tool-kind == 1 ? "example.com:443" : root.tool-kind == 2 ? "https://example.com" : "example.com";
+                            accepted => { root.tool-run(); }
+                        }
+                    }
+                    if root.tool-kind == 0: DnsField {
+                        label: "DNS server";
+                        text <=> root.tool-server;
+                    }
+                    Field {
+                        label: "Way";
+                        ComboBox {
+                            model: ["Direct", "Proxy"];
+                            current-index <=> root.tool-way;
+                        }
+                        Note {
+                            text: root.tool-way == 0 ? "From this device, past Jiyu's connection." : root.route-note;
+                        }
+                    }
+                    Button {
+                        text: root.tool-busy ? "Testing…" : "Test";
+                        primary: true;
+                        enabled: !root.tool-busy && root.tool-target != "";
+                        clicked => { root.tool-run(); }
+                    }
+                }
+                if root.section == 16 && root.tool-result != "" && !root.tool-busy: Card {
+                    title: root.tool-failed ? "FAILED" : "RESULT";
+                    ListEdit {
+                        initial: root.tool-result;
+                        read-only: true;
+                    }
+                }
                 if root.section == 2: Card {
                     Text {
                         text: "Fake packets before each handshake of WireGuard and the other UDP protocols, so a filter that blocks them by their first packets lets them through.";
@@ -3041,6 +3228,29 @@ export component AppWindow inherits Window {
                             text: !root.inbound-vpn ? "Needs VPN mode" : "Android's own, for Jiyu once it has connected: tap the gear beside Jiyu there, then turn on \"Always-on VPN\" and \"Block connections without VPN\". What does not go through Jiyu is blocked from then on, while Jiyu is disconnected too. Apps and sites that your rules send direct keep working while it is connected.";
                         }
                     }
+                    if root.inbound-bbr-kernel: VerticalLayout {
+                        spacing: 6px;
+                        SwitchRow {
+                            text: "BBR";
+                            checked <=> root.inbound-bbr;
+                            toggled => { root.settings-changed(); }
+                        }
+                        Note {
+                            text: (root.inbound-bbr ? "TCP keeps its speed when the network loses packets. " : "TCP slows down when the network loses packets, as systems do by themselves. ")
+                                + "It is for what this device sends: how fast a download comes is its server's to say.";
+                        }
+                    }
+                    VerticalLayout {
+                        spacing: 6px;
+                        SwitchRow {
+                            text: "Fewer ACKs";
+                            checked <=> root.inbound-fewer-acks;
+                            toggled => { root.settings-changed(); }
+                        }
+                        Note {
+                            text: "For TCP in every protocol: a full download's acknowledgements go together, which leaves the upload free. On a line with little upload, such as ADSL, downloads are faster.";
+                        }
+                    }
                     Field {
                         label: "Global MTU";
                         HintLineEdit {
@@ -3127,6 +3337,51 @@ export component AppWindow inherits Window {
                         text <=> root.inbound-secret;
                         edited => { root.settings-changed(); }
                         generate => { root.generate-secret(); }
+                    }
+                }
+                if !root.android-ui && root.section == 6: Card {
+                    title: "TESTS BY A PROGRAM";
+                    Note {
+                        text: "Lets a program on this computer, such as an AI agent, test your protocols with the command `jiyu open`: a tunnel of its own beside your connection, past the VPN and the kill switch. It sees no key and no account.";
+                    }
+                    if root.test-left == "": Field {
+                        label: "Password";
+                        HorizontalLayout {
+                            spacing: 8px;
+                            LineEdit {
+                                horizontal-stretch: 1;
+                                text <=> root.test-password;
+                                edited(text) => { root.test-password-edited(text); }
+                            }
+                            Button {
+                                text: "Generate new";
+                                clicked => { root.test-generate(); }
+                            }
+                        }
+                        if root.test-password == "": Note {
+                            text: "Off: without a password nobody can open one";
+                        }
+                        if root.test-password != "" && root.test-password.character-count < 8: Note {
+                            danger: true;
+                            text: "At least 8 characters";
+                        }
+                        if root.test-password.character-count >= 8: Note {
+                            text: "Give it to the program. It is good for one hour from its first use, then gone; it is not saved, and closing Jiyu ends it too.";
+                        }
+                    }
+                    if root.test-left != "": HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                            text: root.test-left;
+                            color: Theme.text;
+                        }
+                        Button {
+                            text: "Revoke";
+                            clicked => { root.test-revoke(); }
+                        }
                     }
                 }
                 if !root.android-ui && root.section == 6: Card {
@@ -3303,7 +3558,7 @@ export component AppWindow inherits Window {
                 }
                 if root.section == 13: Card {
                     Note {
-                        text: "For networks that let only some site names through. The filter sees a fake ClientHello for a name it lets through, which the server never takes; the real connection follows. Only for servers behind Cloudflare: turn it on in Argo's page too.";
+                        text: "For networks that let only some site names through. The filter sees a fake packet for a name it lets through, which the server never takes; the real connection follows. Only for servers behind Cloudflare: turn it on in Argo's page too.";
                     }
                     SwitchRow {
                         text: "SNI spoof";
@@ -3320,6 +3575,18 @@ export component AppWindow inherits Window {
                         }
                         Note {
                             text: root.spoof-notes[root.spoof-mode];
+                        }
+                    }
+                    if root.spoof-mode <= 1: Field {
+                        label: "Content";
+                        ComboBox {
+                            model: ["ClientHello", "HTTP"];
+                            enabled: root.spoof-on;
+                            current-index <=> root.spoof-content;
+                            selected => { root.settings-changed(); }
+                        }
+                        Note {
+                            text: root.spoof-content == 1 ? "The fake packet is a plain web request for the domain. A filter that takes the connection for HTTP then may not read the real name after it." : "The fake packet is a TLS hello for the domain, as the browser's of Settings > uTLS.";
                         }
                     }
                     TrickField {
@@ -3792,17 +4059,6 @@ export component AppWindow inherits Window {
                             text <=> root.proton-server-name;
                             hint-text: "Auto: Proton's name for each server";
                             edited => { root.settings-changed(); }
-                        }
-                    }
-                    if root.proton-protocol != 1: VerticalLayout {
-                        spacing: 6px;
-                        SwitchRow {
-                            text: "Fewer ACKs";
-                            checked <=> root.proton-fewer-acks;
-                            toggled => { root.settings-changed(); }
-                        }
-                        Note {
-                            text: "For TCP and Stealth: a download's acknowledgements go together, so on a line with little upload, such as ADSL, it is much faster";
                         }
                     }
                     if !root.android-ui: Field {
@@ -4769,7 +5025,7 @@ export component AppWindow inherits Window {
                         }
                     }
                 }
-                if root.section != 14: Text {
+                if root.section != 14 && root.section != 16: Text {
                     text: "Changes apply on the next connect.";
                     color: Theme.muted;
                     font-size: 12px;

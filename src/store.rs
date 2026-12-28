@@ -13,6 +13,8 @@ pub struct Settings {
     pub remote_dns: String,
     pub direct_dns: String,
     pub fake_dns: bool,
+    /// names and the addresses the user gave them, before any DNS server (crate::hosts)
+    pub hosts: crate::hosts::Hosts,
     /// The core's UDP noise level (`wireguard-noise`): off, light, …, custom.
     pub noise_level: String,
     pub noise_count: String,
@@ -102,15 +104,13 @@ pub struct Proton {
     pub tls_port: u16,
     /// Stealth's SNI; "" Proton's name for each server
     pub server_name: String,
-    /// TCP and Stealth: a download's acknowledgements leave a slow line's upload free
-    pub fewer_acks: bool,
     /// how Proton's API is reached, a profile::ROUTES key
     pub fetch_route: String,
 }
 
 impl Default for Proton {
     fn default() -> Self {
-        Proton { protocol: "auto".into(), udp_port: 0, tcp_port: 0, tls_port: 0, server_name: String::new(), fewer_acks: true, fetch_route: String::new() }
+        Proton { protocol: "auto".into(), udp_port: 0, tcp_port: 0, tls_port: 0, server_name: String::new(), fetch_route: String::new() }
     }
 }
 
@@ -343,6 +343,8 @@ pub struct Spoof {
     pub mode: String,
     /// a name the network lets through
     pub domain: String,
+    /// the packet has a web request, not a ClientHello (seq and ttl)
+    pub http: bool,
     /// an address of Cloudflare's; "" the server's own
     pub ip: String,
     /// the ttl mode's; "" the hops less `less`, 1 or 2
@@ -352,7 +354,7 @@ pub struct Spoof {
 
 impl Default for Spoof {
     fn default() -> Self {
-        Self { on: false, mode: "seq".into(), domain: String::new(), ip: String::new(), ttl: String::new(), less: 2 }
+        Self { on: false, mode: "seq".into(), domain: String::new(), http: false, ip: String::new(), ttl: String::new(), less: 2 }
     }
 }
 
@@ -371,6 +373,10 @@ pub struct Inbound {
     pub mixed_port: u16,
     pub mixed_on: bool,
     pub local_proxy_in_vpn: bool,
+    /// TCP that a loss does not slow (jiyu_net::congestion)
+    pub bbr: bool,
+    /// a download by TCP leaves a slow line's upload free (jiyu_net::roam)
+    pub fewer_acks: bool,
     pub local_proxy_auth: bool,
     /// The password (user "hiddify") of the sharing port, and of the local port with local_proxy_auth;
     /// empty, at the user's own risk, the ports ask for none.
@@ -398,6 +404,8 @@ impl Default for Inbound {
             mixed_port: 12334,
             mixed_on: true,
             local_proxy_in_vpn: false,
+            bbr: true,
+            fewer_acks: true,
             local_proxy_auth: false,
             secret: new_secret(),
             lan_sharing: false,
@@ -481,7 +489,8 @@ impl Default for Settings {
             remote_dns: "1.1.1.1".into(),
             direct_dns: "1.1.1.1".into(),
             fake_dns: false,
-            noise_level: "off".into(),
+            hosts: Vec::new(),
+            noise_level: "stun".into(),
             noise_count: "4".into(),
             noise_size: "48-190".into(),
             noise_delay: "4".into(),
@@ -537,6 +546,8 @@ impl Settings {
             "mixed-port": i.mixed_port,
             "enable-mixed-port": i.mixed_on,
             "local-proxy-in-vpn": i.local_proxy_in_vpn,
+            "bbr": i.bbr,
+            "fewer-acks": i.fewer_acks,
             "local-proxy-auth": i.local_proxy_auth,
             "lan-sharing-password": i.secret,
             "allow-connection-from-lan": i.lan_sharing,
@@ -566,6 +577,7 @@ impl Settings {
                 "enabled": self.spoof.on,
                 "mode": self.spoof.mode,
                 "domain": self.spoof.domain.trim(),
+                "http": self.spoof.http,
                 "ip": self.spoof.ip.trim(),
                 "ttl": self.spoof.ttl,
                 "less": self.spoof.less,
@@ -610,6 +622,7 @@ impl Settings {
             v["mhr"]["key-path"] = json!(dir.join("ca.key"));
         }
         // apart: one more key overflows json!'s recursion
+        v["hosts"] = json!(self.hosts);
         v["proton-fetch"] = json!({ "mode": self.fetch_mode(&self.proton.fetch_route) });
         v["proton"] = json!(self.proton_options);
         // the service may have to get Argo's list itself
@@ -829,7 +842,8 @@ mod tests {
     fn noise_values_only_for_custom() {
         let mut s = Settings::default();
         let v: serde_json::Value = serde_json::from_str(&s.core_json(true)).unwrap();
-        assert_eq!(v["wireguard-noise"], json!({ "level": "off" }));
+        assert_eq!(v["wireguard-noise"], json!({ "level": "stun" }), "a new install's");
+        assert_eq!((&v["bbr"], &v["fewer-acks"], &v["hosts"]), (&json!(true), &json!(true), &json!([])));
         s.noise_level = "custom".into();
         let v: serde_json::Value = serde_json::from_str(&s.core_json(false)).unwrap();
         assert_eq!(v["wireguard-noise"]["size"], "48-190");
@@ -878,7 +892,7 @@ mod tests {
         assert_eq!(v["argo"]["network"], "public");
         assert_eq!(v["argo"]["protocol"], "A");
         assert_eq!(v["argo"]["ip"], "192.0.2.1");
-        assert_eq!((&v["argo"]["spoof"], &v["spoof"]), (&json!(true), &json!({"enabled": true, "mode": "seq", "domain": "a.ir", "ip": "", "ttl": "", "less": 2})));
+        assert_eq!((&v["argo"]["spoof"], &v["spoof"]), (&json!(true), &json!({"enabled": true, "mode": "seq", "domain": "a.ir", "http": false, "ip": "", "ttl": "", "less": 2})));
         assert_eq!(serde_json::from_str::<Argo>(r#"{"falcon_ip": "192.0.2.1"}"#).unwrap().ip, "192.0.2.1");
         assert_eq!(v["argo"]["bridge"], "-----BEGIN ARGO VPN BRIDGE BLOCK-----");
         assert_eq!(v["argo"]["fetch"]["mode"], "fragment");

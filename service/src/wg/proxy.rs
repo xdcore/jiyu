@@ -67,6 +67,7 @@ fn files() -> Files {
 /// The delay of what a connect with these settings would run, or of Argo's public server `server`.
 pub async fn delay(settings: &str, config: &str, server: &str) -> Result<std::time::Duration, String> {
     let s: serde_json::Value = serde_json::from_str(settings).map_err(|e| e.to_string())?;
+    jiyu_net::dns::set_hosts(&s);
     if server.is_empty() {
         return jiyu_net::url_test::delay(&s, config, &crate::data_dir()).await;
     }
@@ -164,6 +165,9 @@ impl Carrier {
 
     /// A lookup of the remote DNS through the proxy, over a connection the lookups share.
     pub async fn resolve(self: &Arc<Self>, query: &[u8]) -> Option<Vec<u8>> {
+        if let Some(answer) = jiyu_net::dns::answered(query) {
+            return Some(answer);
+        }
         if !matches!(self.remote_dns.server().kind, Kind::Udp | Kind::Local) {
             let client = self.routed_dns.get_or_init(|| self.remote_dns.through(Arc::new(CarrierDns(Arc::downgrade(self)))));
             return client.ask(query).await.ok();
@@ -381,7 +385,7 @@ mod tests {
                             socket.bind_device(Some(device.as_bytes()))?;
                             let tcp = tokio::time::timeout(Duration::from_secs(8), socket.connect(to)).await.map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
                             let _ = tcp.set_nodelay(true);
-                            Ok(tcp)
+                            Ok(jiyu_net::roam::Roaming::out(tcp))
                         })
                     }),
                     udp: Arc::new(move |_| {

@@ -111,16 +111,24 @@ pub fn fake_a(query: &[u8], ip: Ipv4Addr) -> Option<Vec<u8>> {
 }
 
 pub(crate) fn fake_address(query: &[u8], ip: IpAddr, ttl: u32) -> Option<Vec<u8>> {
+    with_addresses(query, &[ip], ttl)
+}
+
+/// The query's answer with these addresses, which are of the family it asks for.
+pub(crate) fn with_addresses(query: &[u8], ips: &[IpAddr], ttl: u32) -> Option<Vec<u8>> {
     let mut out = reply(query, 0)?;
-    out[6..8].copy_from_slice(&1u16.to_be_bytes());
-    let qtype = if ip.is_ipv4() { TYPE_A } else { TYPE_AAAA };
-    out.extend_from_slice(&[0xc0, 12]);
-    out.extend_from_slice(&qtype.to_be_bytes());
-    out.extend_from_slice(&1u16.to_be_bytes());
-    out.extend_from_slice(&ttl.to_be_bytes());
-    match ip {
-        IpAddr::V4(ip) => { out.extend_from_slice(&[0, 4]); out.extend_from_slice(&ip.octets()); }
-        IpAddr::V6(ip) => { out.extend_from_slice(&[0, 16]); out.extend_from_slice(&ip.octets()); }
+    out[6..8].copy_from_slice(&(ips.len() as u16).to_be_bytes());
+    for ip in ips {
+        let (qtype, data) = match ip {
+            IpAddr::V4(ip) => (TYPE_A, ip.octets().to_vec()),
+            IpAddr::V6(ip) => (TYPE_AAAA, ip.octets().to_vec()),
+        };
+        out.extend_from_slice(&[0xc0, 12]);
+        out.extend_from_slice(&qtype.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&ttl.to_be_bytes());
+        out.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        out.extend(data);
     }
     Some(out)
 }

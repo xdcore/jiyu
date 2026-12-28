@@ -50,11 +50,6 @@ impl Drop for Live {
 /// Opened on the connection's own runtime: what it shares between streams must outlive this one.
 pub(crate) fn answer_live((host, port, reply): Asked, carrier: Carrier, routing: &Option<Arc<Routing>>) {
     let Some(routing) = routing else { return };
-    // the certificate MHR makes for the apps is one that Jiyu does not trust
-    if port == 443 && matches!(carrier, Carrier::Mhr(_)) {
-        let _ = reply.send(Err(std::io::Error::other("this connection is MHR's: pick the route MHR")));
-        return;
-    }
     let opening = carrier.explicit_dial(routing.clone())(host, port);
     tokio::spawn(async move { let _ = reply.send(opening.await); });
 }
@@ -115,12 +110,12 @@ impl Carrier {
                     match action {
                         Action::Block | Action::NeedData => continue,
                         Action::DirectFragment => {
-                            if let Ok(stream) = tokio::net::TcpStream::connect(to).await {
+                            if let Ok(stream) = (jiyu_net::mhr::plain_dial())(to).await {
                                 return Ok(Box::new(routing.fragment.wrap(stream)) as Box<dyn jiyu_net::inbound::Stream>);
                             }
                         }
                         Action::Direct => {
-                            if let Ok(stream) = tokio::net::TcpStream::connect(to).await {
+                            if let Ok(stream) = (jiyu_net::mhr::plain_dial())(to).await {
                                 return Ok(Box::new(stream) as Box<dyn jiyu_net::inbound::Stream>);
                             }
                         }
@@ -202,6 +197,7 @@ impl Carrier {
     async fn dns(&self, routing: &Routing, query: &[u8]) -> Option<Vec<u8>> {
         let remote = &routing.remote_dns;
         if let Self::Mhr(mhr) = self { return mhr.answer(query); }
+        if let Some(answer) = dns::answered(query) { return Some(answer); }
         if matches!(self, Self::Direct | Self::Fragment(_)) {
             return remote.ask(query).await.ok();
         }
@@ -423,7 +419,7 @@ mod tests {
         let settings = serde_json::json!({});
         let routing = Some(Arc::new(Routing::new(&settings, std::path::Path::new(".")).unwrap()));
         let connection = tokio::spawn(async move { loop { answer_live(live.asked().await, Carrier::Direct, &routing) } });
-        let way = jiyu_net::fetch::Way::Live { dial: &dial, hello: jiyu_net::tls::hello("chrome") };
+        let way = jiyu_net::fetch::Way::Live { dial: &dial, own: None, hello: jiyu_net::tls::hello("chrome") };
         let ask = || jiyu_net::fetch::get(&way, &url, &[], Duration::from_secs(5));
         assert_eq!(ask().await.unwrap().0, 204);
         connection.abort();

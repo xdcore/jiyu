@@ -7,6 +7,7 @@
 use crate::awg::Awg;
 use crate::fragment::Tricks;
 use crate::chain::Hop;
+use crate::acks::Up;
 use crate::masque::Keys;
 use crate::noise::Noise;
 use crate::stack::Stack;
@@ -131,7 +132,7 @@ pub async fn peer(w: &Value, device: &Device, noise: Option<&Noise>, store: &mut
         "custom" => {
             let host = w.get("clean-ip").and_then(Value::as_str).unwrap_or("").trim();
             let port = w.get("clean-port").and_then(Value::as_u64).filter(|&p| p > 0).map(|p| p as u16).or(device.assigned().map(|a| a.port())).unwrap_or(2408);
-            tokio::net::lookup_host((host.trim_matches(['[', ']']), port)).await.ok().and_then(|mut a| a.next()).ok_or(format!("WARP: no address for {host}"))?
+            crate::dns::system(host.trim_matches(['[', ']']), port).await.ok().and_then(|a| a.into_iter().next()).ok_or(format!("WARP: no address for {host}"))?
         }
         "profile" => device.assigned().ok_or("WARP: the device has no peer")?,
         _ => {
@@ -210,7 +211,7 @@ pub struct Packets {
 }
 
 /// The ends of a tunnel's packets that stay while one link takes over from another: what is to go, and what came.
-type Ends = (Receiver<Vec<u8>>, Sender<Vec<u8>>);
+type Ends = (Up, Sender<Vec<u8>>);
 
 /// A link that is up. `carry` takes the packets until it is over, and gives their ends back.
 pub(crate) struct Link {
@@ -252,7 +253,7 @@ where
             ends = (link.carry)(ends).await;
             wait = 1;
         }
-        if ends.0.is_closed() {
+        if ends.0.packets.is_closed() {
             return;
         }
         rest(Duration::from_secs(wait)).await;
@@ -297,7 +298,7 @@ impl Packets {
     fn new(addresses: Vec<(IpAddr, u8)>, mtu: Option<u16>) -> (Self, Ends) {
         let (send, up) = tokio::sync::mpsc::channel(crate::stack::PACKET_QUEUE);
         let (down, receive) = tokio::sync::mpsc::channel(crate::stack::PACKET_QUEUE);
-        (Packets { addresses, send, receive, mtu }, (up, down))
+        (Packets { addresses, send, receive, mtu }, (Up { packets: up, acks: Default::default() }, down))
     }
 
     fn stack(self, mtu: u16) -> Stack {
@@ -440,8 +441,8 @@ async fn link(e: &Value, s: &Value, store: &mut Store, hop: &Hop, nested: bool) 
             for edge in [&mut keys.edge_v4, &mut keys.edge_v6, &mut keys.edge_h2] {
                 // a server by its name
                 if !edge.is_empty() && edge.parse::<SocketAddr>().is_err() && edge.parse::<IpAddr>().is_err() {
-                    let name = if edge.contains(':') { edge.clone() } else { format!("{edge}:443") };
-                    let to = tokio::net::lookup_host(name.as_str()).await.ok().and_then(|mut a| a.next()).ok_or(format!("No address for {name}"))?;
+                    let (name, port) = edge.rsplit_once(':').and_then(|(name, port)| Some((name, port.parse().ok()?))).unwrap_or((edge.as_str(), 443));
+                    let to = crate::dns::system(name, port).await.ok().and_then(|a| a.into_iter().next()).ok_or(format!("No address for {name}"))?;
                     *edge = to.to_string();
                 }
             }
@@ -488,8 +489,8 @@ pub(crate) async fn proton_via(settings:&Value,hop:&Hop)->Result<Link,String>{
             continue;
         }
         let attempt = async {
-            let address = tokio::net::lookup_host((peer.host.as_str(), peer.port)).await
-                .map_err(|e| e.to_string())?.next().ok_or("No Proton server address.")?;
+            let address = crate::dns::system(&peer.host, peer.port).await
+                .map_err(|e| e.to_string())?.into_iter().next().ok_or("No Proton server address.")?;
             let link = if peer.transport == Transport::Udp {
                 let (udp,address) = hop.socket(address).map_err(|e| e.to_string())?;
                 udp.connect(address).await.map_err(|e| e.to_string())?;
@@ -497,7 +498,7 @@ pub(crate) async fn proton_via(settings:&Value,hop:&Hop)->Result<Link,String>{
             } else {
                 let tcp = (hop.dial())(address).await.map_err(|e| e.to_string())?;
                 let tls = peer.hello.map(|hello| (peer.server_name.as_str(), hello));
-                let (mut read, write) = crate::tunsafe::open(tcp, tls, &peer.tricks, peer.fewer_acks).await.map_err(|e| e.to_string())?;
+                let (mut read, write) = crate::tunsafe::open(tcp, tls, &peer.tricks).await.map_err(|e| e.to_string())?;
                 let (send, receive) = tokio::sync::mpsc::channel(32);
                 let task = tokio::spawn(async move {
                     let mut framer = crate::tunsafe::Receive::default();
@@ -505,7 +506,7 @@ pub(crate) async fn proton_via(settings:&Value,hop:&Hop)->Result<Link,String>{
                         if send.send(frame).await.is_err() { break }
                     }
                 });
-                Wire::Stream(StreamWire { receive, write, frame: Default::default(), task, fewer_acks: peer.fewer_acks })
+                Wire::Stream(StreamWire { receive, write, frame: Default::default(), task })
             };
             let addresses = vec![("10.2.0.2".parse().unwrap(), 32), ("2a07:b944::2:2".parse().unwrap(), 128)];
             let noise = if peer.transport == Transport::Udp { noise.as_ref() } else { None };
@@ -707,7 +708,7 @@ pub(crate) async fn endpoint(e: &Value, place: Place) -> Result<Packets, String>
     drop(tell);
     let routes = config.clone();
     tokio::spawn(async move {
-        while let Some(packet) = up.recv().await {
+        while let Some(packet) = up.packets.recv().await {
             if let Some(i) = crate::packet::ends(&packet).and_then(|(_, to)| routes.peer_of(to)) {
                 let _ = ways[i].try_send(packet);
             }
@@ -735,7 +736,6 @@ struct StreamWire {
     write: crate::tunsafe::Writer,
     frame: crate::tunsafe::Send,
     task: tokio::task::JoinHandle<()>,
-    fewer_acks: bool,
 }
 
 impl Drop for StreamWire {
@@ -970,7 +970,7 @@ async fn measured(tunn: &mut Tunn, messages: &mut Messages, src: Ipv4Addr) -> Op
 }
 
 /// `carry` on a stream (Proton's TCP and Stealth): it reads on while a write waits for the line.
-async fn carry_stream(mut tunn: Tunn, mut unanswered: u32, link: &mut StreamWire, up: &mut Receiver<Vec<u8>>, down: &Sender<Vec<u8>>) {
+async fn carry_stream(mut tunn: Tunn, mut unanswered: u32, link: &mut StreamWire, up: &mut Up, down: &Sender<Vec<u8>>) {
     use crate::tunsafe::{SOME, Waiting};
     use tokio::io::AsyncWriteExt;
     let mut out = vec![0u8; 65536 + 64];
@@ -996,7 +996,7 @@ async fn carry_stream(mut tunn: Tunn, mut unanswered: u32, link: &mut StreamWire
             count = up.recv_many(&mut plain, 64) => {
                 if count == 0 { return }
                 for packet in plain.drain(..) {
-                    waiting.put(packet, 0, link.fewer_acks);
+                    waiting.put(packet, 0, crate::congestion::fewer_acks());
                 }
             }
             n = link.write.write(&frames[written..]), if written < frames.len() => match n {
@@ -1046,7 +1046,7 @@ fn slept(tunn: &Tunn, shaken: Duration) -> bool {
 
 /// The packets both ways, until the link is over: its socket failed, the server no longer answers, or the device slept
 /// through the session's life.
-async fn carry(mut tunn: Tunn, mut messages: Messages, rekey: Option<Duration>, up: &mut Receiver<Vec<u8>>, down: &Sender<Vec<u8>>) {
+async fn carry(mut tunn: Tunn, mut messages: Messages, rekey: Option<Duration>, up: &mut Up, down: &Sender<Vec<u8>>) {
     if let Wire::Stream(link) = &mut messages.wire {
         return carry_stream(tunn, messages.unanswered, link, up, down).await;
     }
@@ -1140,11 +1140,14 @@ async fn open_masque(s: &Value, w: &Value, keys: &Keys, tricks: &Tricks, noise: 
     let carry = move |(mut up, down): Ends| -> Pin<Box<dyn Future<Output = Ends> + Send>> {
         Box::pin(async move {
             let (mut tick, mut seen) = (tokio::time::interval(Duration::from_secs(1)), boottime());
-            loop {
+            let mut plain = Vec::with_capacity(BATCH);
+            'link: loop {
                 tokio::select! {
-                    packet = up.recv() => {
-                        let Some(packet) = packet else { break };
-                        if send.send(&packet).await.is_err() { break }
+                    count = up.recv_many(&mut plain, BATCH) => {
+                        if count == 0 { break }
+                        for packet in plain.drain(..) {
+                            if send.send(&packet).await.is_err() { break 'link }
+                        }
                     }
                     packets = receive.receive() => {
                         let Some(packets) = packets else { break };

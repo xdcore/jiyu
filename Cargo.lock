@@ -4208,7 +4208,7 @@ dependencies = [
 
 [[package]]
 name = "jiyu"
-version = "1.0.0"
+version = "1.0.2"
 dependencies = [
  "base64 0.22.1",
  "btls-sys",
@@ -4237,7 +4237,7 @@ dependencies = [
 
 [[package]]
 name = "jiyu-android"
-version = "1.0.0"
+version = "1.0.2"
 dependencies = [
  "base64 0.22.1",
  "btls-sys",
@@ -4256,7 +4256,7 @@ dependencies = [
 
 [[package]]
 name = "jiyu-net"
-version = "1.0.0"
+version = "1.0.2"
 dependencies = [
  "aes 0.8.4",
  "async-trait",
@@ -4323,7 +4323,7 @@ dependencies = [
 
 [[package]]
 name = "jiyu-service"
-version = "1.0.0"
+version = "1.0.2"
 dependencies = [
  "base64 0.22.1",
  "boringtun",
@@ -7416,6 +7416,7 @@ dependencies = [
  "i-slint-backend-android-activity",
  "i-slint-backend-linuxkms",
  "i-slint-backend-selector",
+ "i-slint-backend-winit",
  "i-slint-common",
  "i-slint-core",
  "i-slint-core-macros",

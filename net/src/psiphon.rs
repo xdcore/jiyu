@@ -34,7 +34,6 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
@@ -204,7 +203,7 @@ struct Finder {
     /// how many did not come up since one did, and why the last did not
     failed: Mutex<(usize, String)>,
     /// connections that only said that an edge is there, for what is tried with it first
-    open: Mutex<HashMap<SocketAddr, TcpStream>>,
+    open: Mutex<HashMap<SocketAddr, crate::roam::Roaming>>,
     tactics: Mutex<tactics::Tactics>,
     /// edges that led somewhere, each with the name it did under; and connections to Conduit's brokers, by the broker's key
     edges: Mutex<VecDeque<(IpAddr, String)>>,
@@ -258,7 +257,7 @@ impl Finder {
     /// whether it is for HTTP/2.
     async fn tls(&self, address: SocketAddr, name: &str, secret: Option<(&str, bool)>) -> io::Result<(Stream, bool)> {
         let there = self.open.lock().unwrap().remove(&address);
-        let tcp = crate::roam::Roaming::new(match there { Some(tcp) => tcp, None => (self.place.hop.dial())(address).await? });
+        let tcp = match there { Some(tcp) => tcp, None => (self.place.hop.dial())(address).await? }.roams();
         let mut ssl = crate::tls::unverified_ssl(name, self.options.hello)?;
         if let Some((key, timed)) = secret {
             crate::tls::set_random(&mut ssl, &passthrough(key, timed));

@@ -300,7 +300,6 @@ impl State {
             "tcp-port": p.tcp_port,
             "tls-port": p.tls_port,
             "server-name": p.server_name,
-            "fewer-acks": p.fewer_acks,
             "private-key": a.wireguard_key,
         })
     }

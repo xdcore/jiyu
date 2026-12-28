@@ -40,19 +40,20 @@ where
 
 /// TCP to the host's addresses, IPv4 first, each given 5 s: an IPv6 route that leads nowhere (a
 /// tunnel with an IPv6 address its server does not carry) only costs its wait.
-pub(crate) async fn dial(host: &str, port: u16) -> Result<tokio::net::TcpStream, String> {
-    let addresses = tokio::net::lookup_host((host, port)).await.map_err(|e| format!("{host}: {e}"))?.collect();
+pub(crate) async fn dial(host: &str, port: u16) -> Result<crate::roam::Roaming, String> {
+    let addresses = crate::dns::system(host, port).await.map_err(|e| format!("{host}: {e}"))?;
     dial_addresses(host, addresses).await
 }
 
-pub(crate) async fn dial_addresses(host: &str, mut addresses: Vec<std::net::SocketAddr>) -> Result<tokio::net::TcpStream, String> {
+pub(crate) async fn dial_addresses(host: &str, mut addresses: Vec<std::net::SocketAddr>) -> Result<crate::roam::Roaming, String> {
     addresses.sort_by_key(std::net::SocketAddr::is_ipv6);
     let mut why = format!("{host}: no address");
     for address in addresses {
         match tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(address)).await {
             Ok(Ok(tcp)) => {
                 let _ = tcp.set_nodelay(true);
-                return Ok(tcp);
+                crate::congestion::choose(&tcp);
+                return Ok(crate::roam::Roaming::out(tcp));
             }
             Ok(Err(e)) => why = format!("{host} ({address}): {e}"),
             Err(_) => why = format!("{host} ({address}): no answer"),

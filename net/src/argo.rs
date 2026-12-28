@@ -391,14 +391,16 @@ pub fn past_tunnel() -> crate::dns::Ways {
                     let _ = socket.bind_device(Some(i.as_bytes()));
                 }
                 let _ = socket.set_nodelay(true);
-                tokio::time::timeout(Duration::from_secs(5), socket.connect(address)).await.map_err(|_| std::io::Error::other("TCP connect timed out"))?
+                crate::congestion::choose(&socket);
+                let tcp = tokio::time::timeout(Duration::from_secs(5), socket.connect(address)).await.map_err(|_| std::io::Error::other("TCP connect timed out"))??;
+                Ok(crate::roam::Roaming::out(tcp))
             })
         }),
     }
 }
 
 /// The interface of the main table's default route: a tunnel's is in a table of its own.
-fn default_interface() -> Option<String> {
+pub fn default_interface() -> Option<String> {
     let routes = std::fs::read_to_string("/proc/net/route").ok()?;
     let of = |l: &str| {
         let f: Vec<&str> = l.split_whitespace().collect();

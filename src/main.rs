@@ -1,3 +1,4 @@
+mod agent;
 mod argo;
 mod captcha;
 mod configs;
@@ -6,6 +7,7 @@ mod countries;
 mod edges;
 mod fetch;
 mod form;
+mod hosts;
 mod logs;
 mod mhr_ca;
 mod pings;
@@ -13,6 +15,7 @@ mod profile;
 mod proton;
 mod proton_api;
 mod psiphon;
+mod tools;
 mod tor;
 mod resolvers;
 mod rules;
@@ -84,23 +87,22 @@ fn main() -> Result<(), slint::PlatformError> {
     if args.get(1).map(String::as_str) == Some(captcha::ARG) {
         std::process::exit(captcha::run(args.get(2).map_or("", String::as_str)));
     }
+    // the tunnel of a program's tests, and the command that asks for one (crate::agent)
+    if args.get(1).map(String::as_str) == Some(agent::ARG) {
+        std::process::exit(agent::tunnel());
+    }
+    let socket = dirs::runtime_dir().unwrap_or_else(std::env::temp_dir).join("jiyu.sock");
+    if let Some(code) = agent::command(&args[1..], &socket) {
+        std::process::exit(code);
+    }
     // two workers are plenty for a few gRPC streams and a download, not one per CPU
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio runtime");
     let _rt = rt.enter();
     // one Jiyu per user: a second start shows the first one's window and quits
-    let Some(listener) = alone(&dirs::runtime_dir().unwrap_or_else(std::env::temp_dir).join("jiyu.sock")) else { return Ok(()) };
+    let Some(listener) = alone(&socket) else { return Ok(()) };
     let ui = AppWindow::new()?;
     ui.set_app_version(env!("CARGO_PKG_VERSION").into());
-    if let Ok(listener) = listener {
-        let weak = ui.as_weak();
-        std::thread::spawn(move || {
-            for _ in listener.incoming() {
-                let _ = weak.upgrade_in_event_loop(|ui| {
-                    let _ = ui.show();
-                });
-            }
-        });
-    }
+    ui.set_inbound_bbr_kernel(jiyu_net::congestion::kernel_has_bbr());
     // the desktop entry's name: the dock groups the window under its icon (Wayland app id, X11 class);
     // it needs the platform AppWindow::new made, and is read when the window is shown
     slint::set_xdg_app_id("jiyu")?;
@@ -123,6 +125,7 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     let settings = Arc::new(Mutex::new(store::load_settings()));
+    here(&settings.lock().unwrap());
     let profiles = Arc::new(Mutex::new(store::load_profiles()));
     let core = Arc::new(Core::default());
     let logs: logs::Shared = Arc::default();
@@ -138,6 +141,49 @@ fn main() -> Result<(), slint::PlatformError> {
     let argo_state: ArgoState = Arc::default();
     let psiphon_state: PsiphonState = Arc::default();
     let proton_state: ProtonState = Arc::new(Mutex::new(proton::State::new()));
+    let agent = Arc::new(agent::App {
+        window: ui.as_weak(),
+        settings: settings.clone(),
+        profiles: profiles.clone(),
+        argo: argo_state.clone(),
+        proton: proton_state.clone(),
+        logs: logs.clone(),
+        one: Default::default(),
+        over: Default::default(),
+        used: Default::default(),
+        access: Default::default(),
+        tries: Default::default(),
+    });
+    ui.on_test_password_edited({
+        let agent = agent.clone();
+        move |text| agent.password(&text)
+    });
+    ui.on_test_generate({
+        let (agent, weak) = (agent.clone(), ui.as_weak());
+        move || {
+            let new = store::new_secret();
+            agent.password(&new);
+            weak.unwrap().set_test_password(new.into());
+        }
+    });
+    ui.on_test_revoke({
+        let agent = agent.clone();
+        move || agent.revoke()
+    });
+    if let Ok(listener) = listener.and_then(|l| l.set_nonblocking(true).and_then(|()| tokio::net::UnixListener::from_std(l))) {
+        let agent = agent.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    // out of descriptors, say: a moment, not a spin
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    continue;
+                };
+                let agent = agent.clone();
+                tokio::spawn(async move { agent.serve(stream).await });
+            }
+        });
+    }
     // the rule the rule page shows, by its place in the list
     let current: Arc<Mutex<usize>> = Arc::default();
     show_settings(&ui, &settings.lock().unwrap());
@@ -280,6 +326,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let was_kill_switch = s.inbound.kill_switch;
             let was_logged = s.log_to_disk;
             read_settings(&ui, &mut s);
+            here(&s);
             if s.log_to_disk != was_logged {
                 if let Err(e) = logs.lock().unwrap().set_disk(s.log_to_disk) {
                     ui.set_message(format!("Could not write the log: {e}").into());
@@ -421,9 +468,14 @@ fn main() -> Result<(), slint::PlatformError> {
     // the profile tabs: the user's own, or the built-in ones, whose first then connects
     ui.on_profile_tab({
         let (weak, profiles) = (ui.as_weak(), profiles.clone());
+        // the one the tab was left with
+        let last = RefCell::new(argo::BUILTINS[0].0.to_string());
         move |builtin| {
             let mut p = profiles.lock().unwrap();
-            p.builtin = if builtin { argo::BUILTINS[0].0.into() } else { String::new() };
+            if builtin != p.builtin.is_empty() {
+                return;
+            }
+            p.builtin = if builtin { last.borrow().clone() } else { last.replace(std::mem::take(&mut p.builtin)); String::new() };
             let _ = store::save_profiles(&p);
             show_profiles(&weak.unwrap(), &p);
         }
@@ -475,6 +527,28 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                 });
             });
+        }
+    });
+
+    shortcuts_of_every_layout(&ui);
+    ui.on_copied_config({
+        let (weak, profiles) = (ui.as_weak(), profiles.clone());
+        move || {
+            let p = profiles.lock().unwrap();
+            let Some(item) = p.items.get(p.selected).filter(|_| p.builtin.is_empty()) else { return "".into() };
+            let entries = configs::entries(&item.parsed);
+            let Some(&e) = entries.get(item.picked.min(entries.len().saturating_sub(1))) else { return item.content.as_str().into() };
+            weak.unwrap().set_message(format!("Copied {}.", configs::name(configs::get(&item.parsed, e))).into());
+            configs::shared(&item.content, &item.parsed, e).into()
+        }
+    });
+
+    hosts::bind(&ui);
+    tools::bind(&ui, {
+        let settings = settings.clone();
+        move |_| {
+            let s = settings.lock().unwrap();
+            Ok((serde_json::from_str(&s.core_json(false)).map_err(|e| e.to_string())?, s.inbound.vpn(), store::data_dir()))
         }
     });
 
@@ -696,7 +770,8 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     ui.on_toggle_connection({
-        let (weak, profiles, settings, core, watchers, argo_state, traffic, proton_state, logs) = (
+        let (agent, weak, profiles, settings, core, watchers, argo_state, traffic, proton_state, logs) = (
+            agent.clone(),
             ui.as_weak(),
             profiles.clone(),
             settings.clone(),
@@ -737,15 +812,17 @@ fn main() -> Result<(), slint::PlatformError> {
             // a test's tunnel may be of the same account, or key, as the connection's
             ui.invoke_ping_stop();
             ui.invoke_psiphon_scan_stop();
+            agent.over.notify_waiters();
             set_state(&ui, "connecting", "Connecting…");
-            let (weak, core, watchers, traffic, proton_state, logs) =
-                (weak.clone(), core.clone(), watchers.clone(), traffic.clone(), proton_state.clone(), logs.clone());
+            let (agent, weak, core, watchers, traffic, proton_state, logs) =
+                (agent.clone(), weak.clone(), core.clone(), watchers.clone(), traffic.clone(), proton_state.clone(), logs.clone());
             let task = tokio::spawn(async move {
                 let waiting = || {
                     let _ = weak.upgrade_in_event_loop(|ui| ui.set_status_text("Installing the VPN service: enter your password".into()));
                 };
                 let result = async {
                     ready(&mut target, &proton_state).await?;
+                    agent.runs(&target);
                     core.connect(&target.name, &target.content, &target.settings, waiting).await
                 }
                 .await;
@@ -890,6 +967,33 @@ fn set_state(ui: &AppWindow, state: &str, text: &str) {
         ui.set_up_total("0 B".into());
         ui.set_down_total("0 B".into());
     }
+}
+
+/// What this process's own sockets and lookups go by.
+fn here(s: &store::Settings) {
+    jiyu_net::dns::set_hosts(&serde_json::json!({ "hosts": s.hosts }));
+    jiyu_net::congestion::set(&serde_json::json!({ "bbr": s.inbound.bbr, "fewer-acks": s.inbound.fewer_acks }));
+}
+
+/// A shortcut is Slint's by its letter, which a Persian layout has none of: with Ctrl, a key is what it is on a Latin one.
+fn shortcuts_of_every_layout(ui: &AppWindow) {
+    use slint::platform::WindowEvent as Slint;
+    use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
+    use winit::{event::WindowEvent, keyboard::{Key, ModifiersState, PhysicalKey}};
+    let mut held = ModifiersState::empty();
+    ui.window().on_winit_window_event(move |window, event| {
+        if let WindowEvent::ModifiersChanged(now) = event {
+            held = now.state();
+        }
+        let WindowEvent::KeyboardInput { event: key, is_synthetic: false, .. } = event else { return EventResult::Propagate };
+        let (Key::Character(text), PhysicalKey::Code(code)) = (&key.logical_key, key.physical_key) else { return EventResult::Propagate };
+        // KeyA to KeyZ, by where they are
+        let code = format!("{code:?}");
+        let Some(letter) = code.strip_prefix("Key").filter(|_| held.control_key() && !held.alt_key() && !text.is_ascii()) else { return EventResult::Propagate };
+        let text = letter.to_lowercase().into();
+        window.dispatch_event(if !key.state.is_pressed() { Slint::KeyReleased { text } } else if key.repeat { Slint::KeyPressRepeated { text } } else { Slint::KeyPressed { text } });
+        EventResult::PreventDefault
+    });
 }
 
 fn set_message(weak: &Weak<AppWindow>, message: String) {
@@ -1198,7 +1302,6 @@ fn show_settings(ui: &AppWindow, s: &store::Settings) {
     ui.set_proton_protocol_labels(ModelRc::new(VecModel::from(proton::PROTOCOLS.iter().map(|p| SharedString::from(p.1)).collect::<Vec<_>>())));
     ui.set_proton_protocol(proton::PROTOCOLS.iter().position(|p| p.0 == proton::shown_protocol(&s.proton.protocol)).unwrap_or(0) as i32);
     ui.set_proton_server_name(s.proton.server_name.as_str().into());
-    ui.set_proton_fewer_acks(s.proton.fewer_acks);
     ui.set_proton_route(profile::ROUTES.iter().position(|r| r.0 == s.proton.fetch_route).unwrap_or(0) as i32);
     ui.set_argo_network(ARGO_NETWORKS.iter().position(|&n| n == s.argo.network).unwrap_or(0) as i32);
     ui.set_argo_protocol(if s.argo.protocol == "B" { 1 } else { 0 });
@@ -1213,6 +1316,7 @@ fn show_settings(ui: &AppWindow, s: &store::Settings) {
     ui.set_spoof_on(s.spoof.on);
     ui.set_spoof_mode(jiyu_net::spoof::MODES.iter().position(|&m| m == s.spoof.mode).unwrap_or(0) as i32);
     ui.set_spoof_domain(s.spoof.domain.as_str().into());
+    ui.set_spoof_content(s.spoof.http as i32);
     ui.set_spoof_ip(s.spoof.ip.as_str().into());
     ui.set_spoof_less((s.spoof.less != 1) as i32);
     ui.set_spoof_ttl(s.spoof.ttl.as_str().into());
@@ -1242,6 +1346,7 @@ fn show_settings(ui: &AppWindow, s: &store::Settings) {
     ui.set_fake_dns(s.fake_dns);
     let levels: Vec<SharedString> = NOISE_LEVELS.iter().map(|&l| l.into()).collect();
     ui.set_noise_levels(ModelRc::new(VecModel::from(levels)));
+    hosts::show(ui, s.hosts.clone());
     ui.set_noise_index(NOISE_LEVELS.iter().position(|&l| l == s.noise_level).unwrap_or(0) as i32);
     ui.set_noise_count(s.noise_count.as_str().into());
     ui.set_noise_size(s.noise_size.as_str().into());
@@ -1257,6 +1362,8 @@ fn show_settings(ui: &AppWindow, s: &store::Settings) {
     ui.set_inbound_mixed_port(i.mixed_port.to_string().into());
     ui.set_inbound_mixed_on(i.mixed_on);
     ui.set_inbound_local_in_vpn(i.local_proxy_in_vpn);
+    ui.set_inbound_bbr(i.bbr);
+    ui.set_inbound_fewer_acks(i.fewer_acks);
     ui.set_inbound_local_auth(i.local_proxy_auth);
     ui.set_inbound_secret(i.secret.as_str().into());
     ui.set_inbound_lan(i.lan_sharing);
@@ -1310,6 +1417,7 @@ fn read_settings(ui: &AppWindow, s: &mut store::Settings) {
         on: ui.get_spoof_on(),
         mode: jiyu_net::spoof::MODES.get(ui.get_spoof_mode() as usize).unwrap_or(&"seq").to_string(),
         domain: ui.get_spoof_domain().trim().to_string(),
+        http: ui.get_spoof_content() == 1,
         ip: ui.get_spoof_ip().trim().to_string(),
         ttl: ui.get_spoof_ttl().trim().to_string(),
         less: ui.get_spoof_less() as u8 + 1,
@@ -1333,6 +1441,7 @@ fn read_settings(ui: &AppWindow, s: &mut store::Settings) {
     s.remote_dns = ui.get_remote_dns().trim().to_string();
     s.direct_dns = ui.get_direct_dns().trim().to_string();
     s.fake_dns = ui.get_fake_dns();
+    s.hosts = hosts::read(ui);
     s.noise_level = NOISE_LEVELS.get(ui.get_noise_index() as usize).unwrap_or(&"off").to_string();
     s.noise_count = ui.get_noise_count().trim().to_string();
     s.noise_size = ui.get_noise_size().trim().to_string();
@@ -1359,6 +1468,8 @@ fn read_settings(ui: &AppWindow, s: &mut store::Settings) {
     }
     i.mixed_on = ui.get_inbound_mixed_on();
     i.local_proxy_in_vpn = ui.get_inbound_local_in_vpn();
+    i.bbr = ui.get_inbound_bbr();
+    i.fewer_acks = ui.get_inbound_fewer_acks();
     i.local_proxy_auth = ui.get_inbound_local_auth();
     let secret = ui.get_inbound_secret();
     if secret.trim().is_empty() || secret.trim().chars().count() >= 4 {
@@ -2168,7 +2279,6 @@ fn read_proton(ui: &AppWindow, s: &mut store::Settings) {
     }
     s.proton.protocol = protocol.into();
     s.proton.server_name = ui.get_proton_server_name().trim().to_lowercase();
-    s.proton.fewer_acks = ui.get_proton_fewer_acks();
     s.proton.fetch_route = profile::ROUTES.get(ui.get_proton_route() as usize).map_or("", |r| r.0).into();
 }
 

@@ -148,7 +148,8 @@ fn normalized(key: &str) -> String {
     key.trim().to_ascii_lowercase().replace(['_', '-'], "")
 }
 
-fn unbase64(input: &str) -> Option<String> {
+/// A list of links that a subscription gives in base64.
+pub fn unbase64(input: &str) -> Option<String> {
     let input = input.trim();
     if input.bytes().any(|b| !(b.is_ascii_alphanumeric() || b.is_ascii_whitespace() || b"+/_-=".contains(&b))) {
         return None;

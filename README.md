@@ -12,7 +12,18 @@ one by one, as in v2rayNG: one is picked, edited on its own page (a field for ea
 transport's, TLS's and AmneziaWG's), and only it runs when connected.
 Subscriptions show their traffic and days left, and download with their own user agent (Linux) through
 Direct, Proxy, Fragment, WARP, Tor, DNSTT or MHR. Argo's and Psiphon's server lists and Proton's API take the same routes: Tor's
-goes by the settings of its page, DNSTT's by the tunnel picked on its own, and Proxy through Jiyu's own connection, only while that is on.
+goes by the settings of its page, DNSTT's by the tunnel picked on its own, and Proxy through Jiyu's own connection, a built-in profile's too,
+only while that is on.
+
+Settings > DNS has a Hosts table: a name (or `*.name`, for all under it) and the address to use for it, before any DNS server is asked.
+Settings > Net tools asks a DNS server of your choice for a domain, opens a TCP connection, shows what a site answers over HTTP, or pings,
+directly or through the connection that runs. The switch BBR in Settings > Inbound (on) keeps TCP from slowing down when packets are lost;
+that is of what your device sends, as the speed of a download is the server's to choose. It is not shown where the system has no BBR. Fewer
+ACKs beside it (on) lets a download use much less of your upload, in every protocol, which makes it faster on lines such as ADSL. With Ctrl+C and Ctrl+V a config is copied and added.
+
+On Linux a program, such as an AI agent, can test any protocol but MHR by itself: `jiyu open` gives it a tunnel of its own as a proxy on
+127.0.0.1, beside your connection, and writes what happens in it as JSON. It needs the password you set in Settings > Inbound, good for an
+hour, and sees no key and no account. `jiyu --help` says how.
 
 ## Benchmarks
 
@@ -242,8 +253,7 @@ Each cell: **Jiyu / Psiphon**, the better one in bold.
 
 In `service/src/wg/` and the crate `net/`, which Android shares:
 
-- WireGuard, WARP (WireGuard, or MASQUE over HTTP/2 and HTTP/3), Proton (UDP, TCP, Stealth). Fewer ACKs, on in Settings > Proton,
-  makes downloads by TCP and Stealth faster on a line with little upload. With Global MTU on Auto each connect finds the longest packet
+- WireGuard, WARP (WireGuard, or MASQUE over HTTP/2 and HTTP/3), Proton (UDP, TCP, Stealth). With Global MTU on Auto each connect finds the longest packet
   the network carries, from 1420 down
 - VLESS after Xray: the Vision flow, REALITY (with ML-DSA-65), its own encryption (ML-KEM-768), XHTTP in every
   mode over HTTP/1.1, 2 and 3

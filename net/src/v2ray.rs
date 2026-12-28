@@ -237,13 +237,12 @@ impl Outbound {
         let mut failed = other("the server has no address");
         for &address in &self.addresses {
             let tcp = match (self.dial)(address).await {
-                Ok(tcp) => tcp,
+                Ok(tcp) => tcp.roams(),
                 Err(e) => {
                     failed = e;
                     continue;
                 }
             };
-            let tcp = crate::roam::Roaming::new(tcp);
             let Some(tls) = &self.tls else {
                 // what reads TCP bare has a buffer of its own
                 return Ok(if self.transport == Transport::Tcp { Box::new(tcp) } else { Box::new(Batched::new(tcp)) });

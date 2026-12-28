@@ -1,12 +1,57 @@
 //! Hysteria's Brutal for quinn: as fast as the user said, whatever is lost (sing-quic's hysteria/congestion); and until
-//! the server has answered what it takes, or when it says so, BBR.
+//! the server has answered what it takes, or when it says so, BBR. And the switches of Settings > Inbound for TCP. BBR: what is lost
+//! does not slow it down either. That is of what this side sends; how fast a server sends is its own system's to say.
 
 use quinn::congestion::{Bbr, BbrConfig, Controller, ControllerFactory};
 use quinn_proto::RttEstimator;
 use std::any::Any;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
+
+static BBR: AtomicBool = AtomicBool::new(true);
+static FEWER_ACKS: AtomicBool = AtomicBool::new(true);
+
+/// Takes the settings' "bbr" and "fewer-acks", for this process: on unless they are off. Where the kernel has no BBR nothing shows
+/// the switch, and our own TCP, inside the tunnels, always has it.
+pub fn set(settings: &serde_json::Value) {
+    BBR.store(settings["bbr"] != false || !kernel_has_bbr(), Ordering::Relaxed);
+    FEWER_ACKS.store(settings["fewer-acks"] != false, Ordering::Relaxed);
+}
+
+/// Whether a download by TCP is acknowledged seldom (`crate::roam`).
+pub fn fewer_acks() -> bool {
+    FEWER_ACKS.load(Ordering::Relaxed)
+}
+
+/// For the tests that read the switches, beside one that turns them.
+#[cfg(test)]
+pub(crate) static TURNED: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub fn bbr() -> bool {
+    BBR.load(Ordering::Relaxed)
+}
+
+/// Has the kernel send on `tcp` by BBR where the switch says so; whether it does. A phone's kernel may have none.
+pub fn choose(tcp: &impl AsRawFd) -> bool {
+    bbr() && by_bbr(tcp)
+}
+
+fn by_bbr(tcp: &impl AsRawFd) -> bool {
+    // SAFETY: setsockopt with a name of that length
+    unsafe { libc::setsockopt(tcp.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_CONGESTION, c"bbr".as_ptr().cast(), 3) == 0 }
+}
+
+/// Whether this system's kernel has BBR: for an app now, or as a module that it loads once root, as the service is, asks for it.
+pub fn kernel_has_bbr() -> bool {
+    static HAS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::net::TcpListener::bind("127.0.0.1:0").is_ok_and(|any| by_bbr(&any)) || cfg!(target_os = "linux") && std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .and_then(|release| std::fs::read_to_string(format!("/lib/modules/{}/modules.dep", release.trim())))
+            .is_ok_and(|modules| modules.contains("/tcp_bbr.ko"))
+    });
+    *HAS
+}
 
 /// The seconds the losses are counted over
 const SLOTS: u64 = 5;
@@ -107,6 +152,20 @@ impl Controller for Brutal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A connection to a server sends by BBR where the kernel has it.
+    #[tokio::test]
+    async fn the_kernels_tcp_is_bbrs() {
+        let _turned = TURNED.lock().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp = crate::mhr::plain_dial()(listener.local_addr().unwrap()).await.unwrap();
+        let (mut name, mut size) = ([0u8; 16], 16);
+        // SAFETY: getsockopt into a buffer of that size
+        unsafe { libc::getsockopt(tcp.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_CONGESTION, name.as_mut_ptr().cast(), &mut size) };
+        let has = by_bbr(&std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+        assert_eq!(name.starts_with(b"bbr\0"), has, "{:?}", String::from_utf8_lossy(&name));
+        assert!(!has || kernel_has_bbr());
+    }
     use std::time::Duration;
 
     #[test]

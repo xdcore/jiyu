@@ -265,6 +265,16 @@ fn android_main(app: AndroidApp) {
     ui.set_android_mhr_ca_install_ready(true);
     let saved = settings::load(&data);
     settings::show(&ui, &saved);
+    let here = |settings: &Value| {
+        jiyu_net::dns::set_hosts(settings);
+        jiyu_net::congestion::set(settings);
+    };
+    here(&saved);
+    crate::hosts::bind(&ui);
+    crate::tools::bind(&ui, {
+        let data = data.clone();
+        move |ui| Ok((settings::snapshot(ui), false, data.clone()))
+    });
     crate::tor::show(&ui, &saved["unblocker"]["tor"], &data);
     let rules = crate::routing_editor::bind(&ui, &data, &saved);
     let (lists, _server_events) = servers::bind(&ui, &data);
@@ -412,6 +422,7 @@ fn android_main(app: AndroidApp) {
             settings::show_chain(&ui, &settings::load(&data));
             let theme = if ui.get_dark() { "dark" } else { "light" };
             let _ = android(&app, "set-theme", theme);
+            here(&settings::snapshot(&ui));
             if settings::save(&data, &ui).is_err() {
                 ui.set_message("Could not save built-in settings.".into());
             }

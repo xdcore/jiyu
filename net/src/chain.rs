@@ -387,7 +387,7 @@ impl Hop {
                 tokio::spawn(async move {
                     let _ = hop.tcp(relay, to).await;
                 });
-                Ok(client)
+                Ok(crate::roam::Roaming::still(client))
             })
         })
     }
@@ -534,12 +534,16 @@ impl Hop {
     pub async fn target(&self, settings: &Value, host: &str, port: u16) -> Result<Target, String> {
         Ok(match (host.parse::<IpAddr>(), self.parts()) {
             (Ok(ip), _) => Target::Ip(SocketAddr::new(ip, port)),
-            (_, Some(_)) => Target::Name(host.into(), port),
+            (_, Some(_)) if dns::hosted(host).is_none() => Target::Name(host.into(), port),
             _ => Target::Ip(SocketAddr::new(self.resolve(settings, host).await?, port)),
         })
     }
 
-    async fn resolve(&self, settings: &Value, name: &str) -> Result<IpAddr, String> {
+    /// A name's address, by the user's remote DNS through it.
+    pub async fn resolve(&self, settings: &Value, name: &str) -> Result<IpAddr, String> {
+        if let Some(ip) = dns::hosted(name).and_then(|ips| ips.into_iter().min_by_key(IpAddr::is_ipv6)) {
+            return Ok(ip);
+        }
         let [_, remote] = dns::Client::both(settings, &dns::Ways::plain())?;
         let question = crate::ech::query(name, 1, 0);
         let asked = async {

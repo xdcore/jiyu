@@ -120,7 +120,7 @@ pub(crate) async fn dial(net: &Net, registrar: &Site, covert: &str) -> io::Resul
     let mut failed = other("no address");
     for to in answered(&answer)? {
         match tokio::time::timeout(CONNECT, (net.hop.dial())(to)).await {
-            Ok(Ok(tcp)) => return Ok(Box::new(Begins::new(crate::roam::Roaming::new(tcp), tag.as_ref()))),
+            Ok(Ok(tcp)) => return Ok(Box::new(Begins::new(tcp.roams(), tag.as_ref()))),
             Ok(Err(e)) => failed = other(format!("{to}: {e}")),
             Err(_) => failed = other(format!("{to}: no answer, the station did not see it")),
         }

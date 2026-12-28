@@ -9,6 +9,9 @@
 //!   is the connection's own first segment, whose pages then get the real ClientHello: the kernel sends that when no
 //!   acknowledgement comes.
 //!
+//! What the fake packet has is a ClientHello, or a plain HTTP request (seq and ttl alone): a filter that takes the connection for
+//! HTTP by its first packet leaves it to its HTTP engine, which does not read the TLS after it.
+//!
 //! All but ttl send packets of our own, on a raw socket: root's. The fake one is never cut, and the real one only by the
 //! TLS tricks, where the user has them on. A filter that reads every ClientHello, not the first alone, is past none of
 //! them: that takes the tricks.
@@ -64,8 +67,10 @@ enum Mode {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Spoof {
     mode: Mode,
-    /// what the fake ClientHello asks for
+    /// what the fake packet asks for
     name: String,
+    /// by HTTP, not by a ClientHello
+    http: bool,
     /// where the connections go, in place of the server's own address
     pub ip: Option<Ipv4Addr>,
     /// the ttl way's TTL; None: `less` hops before the server, or as many as work
@@ -111,7 +116,8 @@ impl Spoof {
             "no-ack" => Mode::NoAck,
             _ => Mode::Seq,
         };
-        Ok(Some(Arc::new(Spoof { mode, name, ip, ttl, less: if s["less"] == 1 { 1 } else { 2 } })))
+        let http = s["http"] == true && matches!(mode, Mode::Seq | Mode::Ttl);
+        Ok(Some(Arc::new(Spoof { mode, name, http, ip, ttl, less: if s["less"] == 1 { 1 } else { 2 } })))
     }
 
     /// Whether its packets are ours, on a raw socket.
@@ -217,7 +223,7 @@ async fn dropped(socket: &TcpStream, spoof: &Spoof, hello: &Hello) -> io::Result
     let (from, to) = (v4(socket.local_addr())?, v4(socket.peer_addr())?);
     let info = Info::of(socket)?;
     let mut change = Change { ttl: socket.ttl()? as u8, seq: 1, ack: Some(0), stamp: 0, push: false };
-    let fake = fake(&spoof.name, hello, info.mss(), usize::MAX)?;
+    let fake = if spoof.http { request(&spoof.name, 0)? } else { fake(&spoof.name, hello, info.mss(), usize::MAX)? };
     match spoof.mode {
         Mode::Timestamp if !info.stamped() => return Err(other("the server uses no TCP timestamps: pick another mode")),
         // from before the connection's first packet, by no more than one that was late on its way
@@ -507,6 +513,18 @@ fn fake(name: &str, hello: &Hello, mss: usize, most: usize) -> io::Result<Vec<u8
     Ok(made)
 }
 
+/// A web request for `name`, of `length` bytes where that is not 0: a cookie makes it as long.
+fn request(name: &str, length: usize) -> io::Result<Vec<u8>> {
+    let head = format!("GET / HTTP/1.1\r\nHost: {name}\r\nUser-Agent: Mozilla/5.0\r\nAccept: */*\r\nConnection: keep-alive\r\n");
+    let (cookie, end) = ("Cookie: id=", "\r\n\r\n");
+    if length == 0 {
+        return Ok((head + "\r\n").into_bytes());
+    }
+    let left = length.checked_sub(head.len() + cookie.len() + end.len()).ok_or_else(|| other("the domain is too long"))?;
+    let id: String = crate::noise::random_bytes(left.div_ceil(2)).iter().map(|b| format!("{b:02x}")).collect();
+    Ok(format!("{head}{cookie}{}{end}", &id[..left]).into_bytes())
+}
+
 /// Sent the ttl way; what its answer will tell.
 struct Sent {
     /// none: the TTL was set
@@ -539,7 +557,8 @@ async fn decoy(socket: ManuallyDrop<TcpStream>, spoof: Arc<Spoof>, hello: &'stat
         }
     };
     let info = Info::of(&socket)?;
-    let fake = fake(&spoof.name, hello, info.mss(), held.len())?;
+    // the real one goes again in this one's length: as long as its first packet would be, or it were cut
+    let fake = if spoof.http { request(&spoof.name, held.len().min(info.mss()))? } else { fake(&spoof.name, hello, info.mss(), held.len())? };
     let mut pages = Pages::of(&fake)?;
     let own = socket.ttl()?;
     socket.set_ttl(ttl.into())?;
@@ -825,15 +844,27 @@ mod tests {
     }
 
     #[test]
+    fn the_fake_request_is_whole_and_as_long_as_asked() {
+        for length in [0, 200, 517, 518, 1460] {
+            let made = String::from_utf8(request("let.through", length).unwrap()).unwrap();
+            assert!(length == 0 || made.len() == length, "{length}: {}", made.len());
+            assert!(made.starts_with("GET / HTTP/1.1\r\nHost: let.through\r\n") && made.ends_with("\r\n\r\n") && made.matches("\r\n\r\n").count() == 1);
+        }
+        assert!(request("let.through", 60).is_err());
+    }
+
+    #[test]
     fn what_the_settings_say() {
         let of = |v: Value| Spoof::from_settings(&json!({ "spoof": v }));
         assert_eq!(of(json!({"enabled": false, "domain": "nonsense"})), Ok(None));
         assert_eq!(of(json!({"enabled": true, "domain": " Auth.Vercel.com ", "mode": "seq", "ip": ""})).unwrap().as_deref(),
-            Some(&Spoof { mode: Mode::Seq, name: "auth.vercel.com".into(), ip: None, ttl: None, less: 2 }));
+            Some(&Spoof { mode: Mode::Seq, name: "auth.vercel.com".into(), http: false, ip: None, ttl: None, less: 2 }));
         assert_eq!(of(json!({"enabled": true, "domain": "a.ir", "mode": "ttl", "ip": "188.114.98.0", "less": 1, "ttl": " 9 "})).unwrap().as_deref(),
-            Some(&Spoof { mode: Mode::Ttl, name: "a.ir".into(), ip: Some(Ipv4Addr::new(188, 114, 98, 0)), ttl: Some(9), less: 1 }));
+            Some(&Spoof { mode: Mode::Ttl, name: "a.ir".into(), http: false, ip: Some(Ipv4Addr::new(188, 114, 98, 0)), ttl: Some(9), less: 1 }));
         let modes = MODES.map(|m| of(json!({"enabled": true, "domain": "a.ir", "mode": m})).unwrap().unwrap().mode);
         assert_eq!(modes, [Mode::Seq, Mode::Ttl, Mode::Timestamp, Mode::Ack, Mode::NoAck]);
+        let http = MODES.map(|m| of(json!({"enabled": true, "domain": "a.ir", "mode": m, "http": true})).unwrap().unwrap().http);
+        assert_eq!(http, [true, true, false, false, false]);
         for bad in [json!({"enabled": true}), json!({"enabled": true, "domain": "localhost"}), json!({"enabled": true, "domain": "1.1.1.1"}), json!({"enabled": true, "domain": "a..b"}), json!({"enabled": true, "domain": "a.ir", "ip": "1.1.1.1:443"}), json!({"enabled": true, "domain": "a.ir", "ttl": "0"}), json!({"enabled": true, "domain": "a.ir", "ttl": "99"})] {
             assert!(of(bad.clone()).is_err(), "{bad}");
         }
@@ -886,12 +917,16 @@ mod tests {
             assert_eq!(said, NAME.as_bytes(), "the server's name");
             Ok::<_, io::Error>(took)
         };
-        let spoof = |mode: Mode, name: &str, less: u8| Some(Spoof { mode, name: name.into(), ip: None, ttl: None, less });
+        let spoof = |mode: Mode, name: &str, less: u8| Some(Spoof { mode, name: name.into(), http: false, ip: None, ttl: None, less });
+        let http = |mode: Mode, name: &str| Some(Spoof { http: true, ..spoof(mode, name, 2).unwrap() });
         let off = json!({});
         let plain = shake(off.clone(), None, "chrome").await;
         assert!(plain.is_err(), "the filter let it through");
         for mode in [Mode::Seq, Mode::Timestamp, Mode::Ack, Mode::NoAck] {
             assert!(shake(off.clone(), spoof(mode, "another.example.com", 2), "chrome").await.is_err(), "{mode:?}: a fake name that is not let through");
+        }
+        for mode in [Mode::Seq, Mode::Ttl] {
+            assert!(shake(off.clone(), http(mode, "another.example.com"), "chrome").await.is_err(), "{mode:?}: a request for a name that is not let through");
         }
         let records = json!({"enable-fragment": true, "fragment-size": "10-30", "fragment-sleep": "0"});
         let slow = json!({"enable-fragment": true, "fragment-size": "100-200", "fragment-sleep": "2-5"});
@@ -903,6 +938,7 @@ mod tests {
                     ("seq", spoof(Mode::Seq, "let-through.example.com", 2)), ("timestamp", spoof(Mode::Timestamp, "let-through.example.com", 2)),
                     ("ack", spoof(Mode::Ack, "let-through.example.com", 2)), ("no ack", spoof(Mode::NoAck, "let-through.example.com", 2)),
                     ("ttl", spoof(Mode::Ttl, "let-through.example.com", 2)), ("ttl, one hop", spoof(Mode::Ttl, "let-through.example.com", 1)), ("ttl, a long name", spoof(Mode::Ttl, &long, 2)),
+                    ("seq, HTTP", http(Mode::Seq, "let-through.example.com")), ("ttl, HTTP", http(Mode::Ttl, "let-through.example.com")), ("ttl, HTTP for a long name", http(Mode::Ttl, &long)),
                 ] {
                     let took = shake(tricks.clone(), spoof, hello).await.unwrap_or_else(|e| panic!("{hello}{what}, {way}: {e}"));
                     println!("{hello}{what}, {way}: {} ms", took.as_millis());
@@ -925,13 +961,15 @@ mod tests {
 
     const FAKE: &str = "www.speedtest.net";
 
-    /// `way`: a mode, with a TTL after "ttl" if one is set ("ttl10"), "none", or "fragment", which has no fake packet.
+    /// `way`: a mode, with a TTL after "ttl" if one is set ("ttl10"), and "-http" at its end where the packet has a web request;
+    /// "none", or "fragment", which has no fake packet.
     fn settings(way: &str) -> Value {
+        let (way, http) = way.strip_suffix("-http").map_or((way, false), |way| (way, true));
         let (mode, ttl) = if way.starts_with("ttl") { way.split_at(3) } else { (way, "") };
         let on = MODES.contains(&mode);
         json!({
             "tls-tricks": {"enable-fragment": mode == "fragment"},
-            "spoof": {"enabled": on, "mode": mode, "domain": FAKE, "ip": "", "ttl": ttl}, "remote-dns-address": "local", "direct-dns-address": "local",
+            "spoof": {"enabled": on, "mode": mode, "domain": FAKE, "http": http, "ip": "", "ttl": ttl}, "remote-dns-address": "local", "direct-dns-address": "local",
             "region": "ir", "argo": {"network": "public", "protocol": "B", "spoof": on},
         })
     }
@@ -940,7 +978,7 @@ mod tests {
     fn ways() -> Vec<String> {
         // SAFETY: only reads the process's own user
         let root = unsafe { libc::geteuid() } == 0;
-        std::env::var("WAYS").map_or_else(|_| MODES.iter().filter(|m| root || **m == "ttl").map(|m| m.to_string()).collect(), |w| w.split(',').map(str::to_string).collect())
+        std::env::var("WAYS").map_or_else(|_| MODES.into_iter().chain(["seq-http", "ttl-http"]).filter(|m| root || m.starts_with("ttl")).map(str::to_string).collect(), |w| w.split(',').map(str::to_string).collect())
     }
 
     /// Each way on this network, past a VPN that runs; as root, or only the ttl way is there. For each, a site that opens
@@ -953,7 +991,10 @@ mod tests {
         let reach = crate::argo::Reach::past_tunnel(&settings("ttl")).unwrap();
         let found = test(&settings("ttl"), &reach).await;
         println!("{found:?}");
-        let ways: Vec<String> = ways().into_iter().map(|w| if w == "ttl" { format!("ttl{}", found.as_ref().map_or(10, |f| f.0)) } else { w }).collect();
+        let ways: Vec<String> = ways().into_iter().map(|w| match w.strip_prefix("ttl") {
+            Some(rest) if !rest.starts_with(|c: char| c.is_ascii_digit()) => format!("ttl{}{rest}", found.as_ref().map_or(10, |f| f.0)),
+            _ => w,
+        }).collect();
         let [blocked, open_one] = TEST_NAMES;
         let to = SocketAddr::from((crate::dns::lookup(&reach.servers, open_one).await.unwrap().into_iter().find(IpAddr::is_ipv4).unwrap(), 443));
         let jobs = (0..EACH).flat_map(|_| ways.iter().flat_map(|way| [(way, FAKE), (way, blocked)])).map(|(way, shown)| {
@@ -962,10 +1003,13 @@ mod tests {
         });
         let all: Vec<_> = futures_util::stream::iter(jobs).buffer_unordered(16).collect().await;
         for way in &ways {
+            // and what the user wants of it, which only a way that ends the filter's reading gives
+            let past = futures_util::future::join_all((0..EACH).map(|_| open(&reach, to, blocked, crate::tls::hello("chrome"), Some((*Spoof::from_settings(&settings(way)).unwrap().unwrap()).clone())))).await;
+            println!("{way:12} the blocked site itself {:2} of {EACH} opened", past.iter().filter(|r| r.is_ok()).count());
             for (shown, what) in [(FAKE, "let through"), (blocked, "blocked")] {
                 let of: Vec<_> = all.iter().filter(|(k, _)| *k == (way, shown)).map(|(_, r)| r).collect();
                 let why: std::collections::BTreeSet<_> = of.iter().filter_map(|r| r.as_ref().err().map(|e| e.to_string())).collect();
-                println!("{way:10} a fake name {what:12} {:2} of {EACH} opened {why:?}", of.iter().filter(|r| r.is_ok()).count());
+                println!("{way:12} a fake name {what:12} {:2} of {EACH} opened {why:?}", of.iter().filter(|r| r.is_ok()).count());
             }
         }
     }

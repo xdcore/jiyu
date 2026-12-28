@@ -76,6 +76,20 @@ pub fn single(parsed: &Value, e: Entry) -> Value {
     jiyu_net::config::single(parsed, e.list, get(parsed, e))
 }
 
+/// The config at e as others are given it: the link of `content` it was read from, or its JSON where it has none.
+pub fn shared(content: &str, parsed: &Value, e: Entry) -> String {
+    // a list numbers names that are the same, which a link alone has no need of
+    let bare = |config: &Value| {
+        let mut config = config.clone();
+        config["tag"] = name(&config).into();
+        config
+    };
+    let (wanted, decoded) = (bare(get(parsed, e)), jiyu_net::import::unbase64(content));
+    let mut links = decoded.as_deref().unwrap_or(content).lines().map(str::trim).filter(|line| line.contains("://"));
+    let link = links.find(|line| jiyu_net::import::parse(line).is_ok_and(|one| entries(&one).iter().any(|&e| bare(get(&one, e)) == wanted)));
+    link.map_or_else(|| single(parsed, e).to_string(), str::to_string)
+}
+
 /// Puts `config` in the place of e's; those that go through it are told if its name is another.
 pub fn replace(parsed: &mut Value, e: Entry, mut config: Value) {
     let old = parsed[e.list][e.index].take();
@@ -404,6 +418,23 @@ fn take(config: &mut Value, path: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_copy_is_the_link_it_was_read_from() {
+        use base64::Engine;
+        let links = ["trojan://one@a.test:443?type=ws&path=/w#same", "ss://YWVzLTEyOC1nY206cA@10.0.0.2:1#same", "hy2://p@10.0.0.1:443?sni=example.com#b"];
+        let list = links.join("\n");
+        for content in [list.clone(), base64::engine::general_purpose::STANDARD.encode(&list)] {
+            let parsed = jiyu_net::import::parse(&content).unwrap();
+            let copies: Vec<_> = entries(&parsed).into_iter().map(|e| shared(&content, &parsed, e)).collect();
+            assert!(copies.len() == 3 && links.iter().all(|link| copies.iter().any(|c| c == link)), "{copies:?}");
+        }
+        // edited since, it has no link: what Jiyu reads as it is now
+        let mut parsed = jiyu_net::import::parse(links[0]).unwrap();
+        parsed["outbounds"][0]["password"] = json!("two");
+        let copy = shared(links[0], &parsed, entries(&parsed)[0]);
+        assert_eq!(jiyu_net::import::parse(&copy).unwrap()["outbounds"][0]["password"], "two");
+    }
 
     fn parse() -> Value {
         json!({

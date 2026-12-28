@@ -9,6 +9,7 @@ use jiyu_net::noise::Noise;
 use jiyu_net::flow_rules::{self, Action as FlowAction};
 use jiyu_net::offload::{self, Joiner, VIRTIO};
 use jiyu_net::packet::{self, Flow};
+use jiyu_net::roam::Roaming;
 use jiyu_net::tun::Way;
 use jiyu_net::tunsafe;
 use super::plan::{Peer, Plan, Transport};
@@ -248,7 +249,6 @@ struct Shared {
     server_name: String,
     hello: Option<&'static jiyu_net::tls::Hello>,
     tricks: jiyu_net::fragment::Tricks,
-    fewer_acks: bool,
     /// Proton's TCP and Stealth: the TUN's packets on their way to `send_waiting`
     waiting: Option<(Mutex<tunsafe::Waiting>, tokio::sync::Notify)>,
     link: tokio::sync::RwLock<Arc<Link>>,
@@ -457,11 +457,13 @@ pub(super) fn marked_std_udp(peer: SocketAddr) -> std::io::Result<std::net::UdpS
     Ok(socket)
 }
 
-pub(super) async fn marked_tcp(peer: SocketAddr) -> std::io::Result<tokio::net::TcpStream> {
+pub(super) async fn marked_tcp(peer: SocketAddr) -> std::io::Result<Roaming> {
     let socket = if peer.is_ipv4() { tokio::net::TcpSocket::new_v4()? } else { tokio::net::TcpSocket::new_v6()? };
     set_mark(socket.as_raw_fd())?;
     socket.set_nodelay(true)?;
-    tokio::time::timeout(Duration::from_secs(5), socket.connect(peer)).await.map_err(|_| std::io::Error::other("TCP connect timed out"))?
+    jiyu_net::congestion::choose(&socket);
+    let tcp = tokio::time::timeout(Duration::from_secs(5), socket.connect(peer)).await.map_err(|_| std::io::Error::other("TCP connect timed out"))??;
+    Ok(Roaming::out(tcp))
 }
 
 /// Proton's UDP ping (go-vpn-lib): fe 01, the time, an HMAC of the server's key and the time; the
@@ -492,8 +494,8 @@ async fn resolve(peer: &Peer) -> Result<SocketAddr, String> {
     if let Ok(ip) = peer.host.parse::<IpAddr>() {
         return Ok(SocketAddr::new(ip, peer.port));
     }
-    let host = format!("{}:{}", peer.host, peer.port);
-    tokio::net::lookup_host(host.clone()).await.map_err(|e| format!("{host}: {e}"))?.next().ok_or(format!("{host}: no address"))
+    let host = &peer.host;
+    jiyu_net::dns::system(host, peer.port).await.map_err(|e| format!("{host}: {e}"))?.into_iter().next().ok_or(format!("{host}: no address"))
 }
 
 /// Proton's pick (config/proton.go protonPick): every way probed at once, then server by server in
@@ -842,23 +844,30 @@ impl Shared {
             Ok(tun) => tun,
             Err(e) => return Some(e),
         };
+        // of the apps' TCP that goes through the tunnel; what ends here acknowledges to this host
+        let (mut acks, tunnel) = (jiyu_net::acks::Acks::default(), self.kernel.is_none() && self.stack.is_none());
+        let leave = |raw: &mut [u8], batch: &mut Departures| match &self.waiting {
+            Some((waiting, _)) => waiting.lock().unwrap().put(raw.to_vec(), VIRTIO, jiyu_net::congestion::fewer_acks()),
+            None => self.outgoing(raw, batch),
+        };
         loop {
+            let due = acks.next();
             let mut next = tokio::select! {
                 _ = stop.changed() => return None,
                 r = tun.read(&mut buf) => match r {
                     Ok(n) => Some(n),
                     Err(e) => return Some(e),
-                }
+                },
+                () = async { tokio::time::sleep_until(due.unwrap()).await }, if due.is_some() => None,
             };
+            while let Some(mut raw) = acks.due() {
+                leave(&mut raw, &mut batch);
+            }
             let mut taken = 0;
             while let Some(n) = next {
                 taken += n;
-                if n >= VIRTIO {
-                    if let Some((waiting, _)) = &self.waiting {
-                        waiting.lock().unwrap().put(buf[..n].to_vec(), VIRTIO, self.fewer_acks);
-                    } else {
-                        self.outgoing(&mut buf[..n], &mut batch);
-                    }
+                if n >= VIRTIO && !(tunnel && acks.take(&buf[..n], VIRTIO)) {
+                    leave(&mut buf[..n], &mut batch);
                 }
                 next = if taken < DEPARTURES { tun.read_now(&mut buf) } else { None };
             }
@@ -946,7 +955,7 @@ impl Shared {
     /// The stream link's writer, with its reader: TCP, or a browser's TLS on it for Stealth.
     async fn dial_tcp(self: &Arc<Self>) -> std::io::Result<tunsafe::Writer> {
         let tls = self.hello.map(|h| (self.server_name.as_str(), h));
-        let (mut read, write) = tunsafe::open(marked_tcp(self.peer).await?, tls, &self.tricks, self.fewer_acks).await?;
+        let (mut read, write) = tunsafe::open(marked_tcp(self.peer).await?, tls, &self.tricks).await?;
         let shared = self.clone();
         let generation = self.generation.load(Ordering::SeqCst);
         let mut stop = self.stop.clone();
@@ -1404,7 +1413,7 @@ impl Explicit {
                             tokio::spawn(async move { let _ = proxy.tcp(stream, to).await; });
                             return Ok(Box::new(client) as Box<dyn jiyu_net::inbound::Stream>);
                         }
-                        FlowAction::Proxy => tokio::net::TcpStream::connect(to).await,
+                        FlowAction::Proxy => tokio::net::TcpStream::connect(to).await.map(Roaming::out),
                     };
                     match socket {
                         Ok(socket) => return Ok(Box::new(socket) as Box<dyn jiyu_net::inbound::Stream>),
@@ -1626,7 +1635,6 @@ impl Running {
             server_name: peer.server_name.clone(),
             hello: peer.hello,
             tricks: peer.tricks.clone(),
-            fewer_acks: peer.fewer_acks,
             waiting: (wireguard && peer.transport != Transport::Udp).then(Default::default),
             link: tokio::sync::RwLock::new(Arc::new(link)),
             gso: AtomicBool::new(true),

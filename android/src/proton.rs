@@ -290,7 +290,7 @@ impl Proton {
                 state.account["key"] = reply["key"].clone();
                 let options = |entries: &[Value], id: &str, physical: &str| proton_options(
                     &state.servers, entries, id, physical, text(&reply, "wireguard_private_key"), ui.get_proton_protocol(),
-                    self.picked_port_from(ui, &state), &ui.get_proton_server_name(), ui.get_proton_fewer_acks());
+                    self.picked_port_from(ui, &state), &ui.get_proton_server_name());
                 match next {
                     Next::Connect(mut settings) => {
                         let picked = text(&state.account, "picked");
@@ -453,7 +453,7 @@ fn servers(data: &Value) -> &[Value] {
     data["servers"].as_array().map_or(&[], Vec::as_slice)
 }
 
-fn proton_options(data: &Value, entries: &[Value], picked: &str, physical: &str, key: &str, protocol: i32, port: u16, sni: &str, fewer_acks: bool) -> Value {
+fn proton_options(data: &Value, entries: &[Value], picked: &str, physical: &str, key: &str, protocol: i32, port: u16, sni: &str) -> Value {
     let mut available: Vec<_> = entries.iter()
         .filter(|s| picked.is_empty() || text(s, "id") == picked)
         .filter(|s| !picked.is_empty() || (s["features"].as_u64().unwrap_or_default() & 3 == 0
@@ -486,7 +486,7 @@ fn proton_options(data: &Value, entries: &[Value], picked: &str, physical: &str,
         })).collect();
     json!({
         "private-key": key, "protocol": protocol_name,
-        "server-name": sni.trim(), "servers": servers, "fewer-acks": fewer_acks,
+        "server-name": sni.trim(), "servers": servers,
         "udp-ports": ports(data, 1), "tcp-ports": ports(data, 2), "tls-ports": ports(data, 3),
         "udp-port": if protocol == 1 { port } else { 0 },
         "tcp-port": if protocol == 2 { port } else { 0 },

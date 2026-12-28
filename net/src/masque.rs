@@ -317,7 +317,7 @@ pub async fn open<T, F>(
 ) -> Result<Stream, String>
 where
     T: Fn(SocketAddr) -> F,
-    F: std::future::Future<Output = std::io::Result<tokio::net::TcpStream>>,
+    F: std::future::Future<Output = std::io::Result<crate::roam::Roaming>>,
 {
     let (tcp, udp) = (&tcp, &udp);
     let h2 = async {
@@ -380,7 +380,7 @@ pub(crate) async fn send_noise(socket: &std::net::UdpSocket, to: SocketAddr, noi
 /// certificate, the edge's key pinned (`insecure`: any), the TLS tricks' fragments on its TCP, `ech`'s
 /// config offered.
 pub async fn connect_h2(
-    tcp: tokio::net::TcpStream,
+    tcp: crate::roam::Roaming,
     keys: &Keys,
     server_name: &str,
     hello: &crate::tls::Hello,
@@ -699,11 +699,11 @@ pub(crate) mod tests {
         let (address, edge_key) = h2_edge(None).await;
         let keys = keys(edge_key);
         let chrome = crate::tls::hello("chrome");
-        let (mut send_half, mut recv) = connect_h2(tokio::net::TcpStream::connect(address).await.unwrap(), &keys, "edge.test", chrome, false, &Default::default(), None).await.unwrap();
+        let (mut send_half, mut recv) = connect_h2(crate::roam::Roaming::new(tokio::net::TcpStream::connect(address).await.unwrap()), &keys, "edge.test", chrome, false, &Default::default(), None).await.unwrap();
         send_half.send(&[1, 2, 3]).await.unwrap();
         assert_eq!(recv.receive().await, Some(vec![vec![0xfe, 0xfd, 0xfc]]));
         let wrong = Keys { edge_key: unb64(EDGE_KEY).unwrap(), ..keys };
-        assert!(connect_h2(tokio::net::TcpStream::connect(address).await.unwrap(), &wrong, "edge.test", chrome, false, &Default::default(), None).await.is_err(), "another edge key");
+        assert!(connect_h2(crate::roam::Roaming::new(tokio::net::TcpStream::connect(address).await.unwrap()), &wrong, "edge.test", chrome, false, &Default::default(), None).await.is_err(), "another edge key");
     }
 
     /// Real ECH: an edge with ECH keys sees the server name only inside it.
@@ -716,7 +716,7 @@ pub(crate) mod tests {
         let keys = keys(edge_key);
         for name in ["chrome", "firefox"] {
             let (mut send_half, mut recv) =
-                connect_h2(tokio::net::TcpStream::connect(address).await.unwrap(), &keys, "edge.test", crate::tls::hello(name), false, &Default::default(), Some(&list)).await.unwrap();
+                connect_h2(crate::roam::Roaming::new(tokio::net::TcpStream::connect(address).await.unwrap()), &keys, "edge.test", crate::tls::hello(name), false, &Default::default(), Some(&list)).await.unwrap();
             send_half.send(&[9]).await.unwrap();
             assert_eq!(recv.receive().await, Some(vec![vec![0xf6]]), "{name}");
         }
@@ -837,7 +837,7 @@ pub(crate) mod tests {
         unsafe { btls_sys::SSL_ECH_KEYS_free(ech) };
         let options = Options { server_name: "edge.test".into(), ech: Ech::Config(list.clone()), ..Default::default() };
         assert_eq!(options.mode, Mode::Auto);
-        let refused = |_: SocketAddr| async { Err::<tokio::net::TcpStream, _>(std::io::Error::other("no HTTP/2 here")) };
+        let refused = |_: SocketAddr| async { Err::<crate::roam::Roaming, _>(std::io::Error::other("no HTTP/2 here")) };
         let udp = |edge: SocketAddr| {
             assert_eq!(edge, address, "the device's HTTP/3 edge");
             std::net::UdpSocket::bind("127.0.0.1:0")

@@ -77,6 +77,9 @@ is an error that names it.
   TTL of 1, and caught on an `AF_PACKET` tap), so every field (IP ID, DF, TOS, window, the timestamp it echoes) is the kernel's
   but for the one the mode changes; it goes whole over an `IPPROTO_RAW` socket. Root's, so Linux only, and the app's own tests of them are the service's (rpc `Test`). ttl: sent from pages that
   then get the real hello, which the kernel sends again; no root, the only one of Android.
+  "Content" (`http`, for seq and ttl alone) makes the fake packet a web request: a filter that gives the connection to its HTTP engine
+  for it never reads the ClientHello after. On the owner's network (2026-12-28, TTL 10) a blocked site opened 12 times of 12 by it,
+  4 of 12 by the fake ClientHello. By ttl it is as long as the real hello's first packet (a cookie), or that one were cut.
   Judge a mode on a network with the reverse test (`live`): a site that opens anyway must open past a fake name that is let through
   (the server dropped the packet) and must not past a blocked one (the filter read it). A blocked site opening proves nothing where
   the filter reads every ClientHello (a blacklist, as the owner's network on 2026-12-22): only the tricks open it there.
@@ -87,7 +90,7 @@ is an error that names it.
 - Protocols over TCP: `shadowsocks.rs` (AEAD, 2022), its plugins `sip003.rs`, `shadowtls.rs` (1 to 3), `anytls.rs` (kept sessions,
   the padding scheme), `ssh.rs` (one connection, a channel each) with `ssh_keys.rs`, `naive.rs` (HTTP/2, HTTP/3). Over QUIC:
   `hysteria.rs` (1 and 2), `tuic.rs`, on `quic_way.rs` (obfuscation, port hopping, one session shared) and `congestion.rs`
-  (Brutal). `kcp.rs`: mKCP with Xray's masks. `awg.rs`: AmneziaWG 1 to 3; its
+  (Brutal; the switch BBR too, below). `kcp.rs`: mKCP with Xray's masks. `awg.rs`: AmneziaWG 1 to 3; its
   I1 to I5 look like another protocol, which may be the very thing a filter drops (the owner's network: a QUIC hello for
   www.gstatic.com closes the flow): `shaken` in `warp_link.rs` tries without them too, on a new socket, and keeps to what answered.
 - Protocols after V2Ray: `socks.rs`, `http_proxy.rs`, `vmess.rs`, `trojan.rs`, `vless.rs` (after Xray: Vision, XUDP; its encryption `sealed.rs`, `blake3.rs`), carried by
@@ -104,9 +107,9 @@ is an error that names it.
   `masque.rs` (CONNECT-IP over HTTP/2 and HTTP/3; auto both at once; a rejected ECH dropped for a second try), `quic.rs`, `h3.rs`.
 - `argo.rs`, `mhr.rs` (relay, front scanner, CA, MITM server), `proton.rs` (ways, server test), `srp.rs`, `openvpn.rs`, `noise.rs`.
 - `tunsafe.rs`, Proton's TCP and Stealth on both systems: the frames; `Waiting`, the queue before the stream (small packets first, an upload
-  waits 200 ms at most: by time, as a size right for ADSL cut a 100 Mbit upload to 3); the switch Fewer ACKs (`fewer-acks`): `Paced` reads and
-  a newer bare ACK in an older one's place. A change there wants `build/proton-adsl/adsl.sh` on a slow line, beside an upload (`LOAD=1`, five
-  runs' median) and on a fast one both ways (`SEND=8`).
+  waits 200 ms at most: by time, as a size right for ADSL cut a 100 Mbit upload to 3; with Fewer ACKs a newer bare ACK in an older one's place). A
+  change there wants `build/proton-adsl/adsl.sh` on a slow line, beside an upload (`LOAD=1`, five runs' median) and on a fast one both
+  ways (`SEND=8`), and on one that loses (`LOSS=1%`).
 - Psiphon: `psiphon.rs` searches (a server for each protocol in turn, 10 a second, those through the CDN 2 s later, what worked
   before first; what is learned in the data folder's `psiphon/`: `servers`, `worked.json`), then SSH (`ssh.rs`, hidden, with
   `Keep::psiphon`: its servers cap a new channel's window at 128 KB, and close one whose client half-closes). `entry.rs`: the signed list
@@ -137,10 +140,29 @@ is an error that names it.
   tunnel of IP packets. Only the socket a packet or a timer is for is looked at (`known`, `ready`, `timers`), never all of them. Buffers
   are lent by `memory`, mmap blocks, while bytes are in them. smoltcp is ours too (`vendor/smoltcp`, "Jiyu:"): `tcp/buffer.rs`,
   `tcp/sender.rs` (what was lost: RACK and a tail probe; how fast: BBR's pace), one socket and one packet at a time. A way is `Near` (the
-  apps' side: no pace, no small windows) or `Far`. Test a change with `service/tests/stack.sh`, both `apps` and `lines`, the vendored
+  apps' side: no pace, no small windows), `Far` or `Careful`. Test a change with `service/tests/stack.sh`, both `apps` and `lines`, the vendored
   crate's own 428 tests from a copy with their dev-dependencies, and `stack::tests::no_packet_breaks_it` with other seeds.
 - DNS: `dns.rs`, the user's two servers, the address says the way (UDP, `tcp://`, `tls://`, `quic://`, `https://`, `h3://`, `local`, `dhcp://`), that
-  way alone, each question sent once. `fake_dns.rs`.
+  way alone, each question sent once. `fake_dns.rs`. Hosts (Settings > DNS) is a static of each process, `dns::set_hosts`, before every
+  server: `Client::ask` and `answered` look there first, `dns::system` in the place of `lookup_host`, and a chain, which leaves names to
+  its server, sends the address of one that is there. A name is itself alone, `*.name` those under it. A new place that looks a name up
+  goes by one of these. MHR takes names only, so not Hosts.
+- The switch BBR (Settings > Inbound, on by default; `congestion::set_bbr`, a static too) is how TCP sends, never how it receives: `choose`
+  on each socket Jiyu dials, `congctl bbr` on the TUN's default route for the apps' own TCP inside WireGuard, and in our stack `Path::Far`,
+  or `Path::Careful`, which slows after a loss, with the switch off. Where
+  the kernel has none for an app (`kernel_has_bbr`; on Linux a module counts that is not loaded yet) the page has no switch, and our stack
+  is `Far`. Proton's TCP and Stealth have it twice, the apps' TCP and the outer one: both are needed (60 s uploads, 20 and 100 Mbit: at 1%
+  loss 14 and 66 Mbit/s, by the inner one alone 1.4 and 1.9, as with none). Measure with the line's delay there before the tunnel is:
+  BBR keeps the least delay it saw for 10 s, and sends next to nothing meanwhile.
+- The switch Fewer ACKs (Settings > Inbound, on by default; `congestion::fewer_acks`) is of what comes. `roam::Pace`: while a stream is
+  full, for over a second, it is read at most every 10 ms or 64 KB, and the kernel acknowledges once for each. Every TCP to a server has it
+  by its making: a `Dial` gives a `Roaming`, `Roaming::out` in the few functions that open a socket; a new one does the same. It stays on
+  its thread till `roams` is asked for, one task's alone: Proton's TCP has a half on each of two threads, and stood still once. Inside a
+  tunnel of IP packets `acks.rs` holds a full download's bare acknowledgements back as long, for the newest to go alone (Linux: `pump`;
+  Android and chains: `acks::Up`), never past 64 KB, and nothing else waits. At 16 Mbit/s down and 0.5 up: WireGuard 9.3 to 12.3, Proton's Stealth 6 to 11;
+  at 50 and 0.5: Shadowsocks and VMess 32 to 40, VLESS over gRPC 23 to 40, over XHTTP 26 to 37. A fast line's speed is the same.
+- `tools.rs`: the page Net tools (DNS by a server the user names, TCP, HTTP, ping), past the tunnel or through the connection that runs.
+  Through it DNS by UDP goes by TCP, and a ping only where the VPN's TUN takes this process's packets.
 - `resolvers.rs`: DNSTT's resolver scan and bank (`resolver_bank.txt` in the data folder). One socket, nothing kept of silent
   addresses; batches of 10 s with control questions, slower for good once those are lost. Never scan past 50 a second on the
   owner's network: 300 cut their internet. Its ranges `iran_ipv4.txt`. Its test on the internet: `resolvers::tests::live`, `LIST=` a file.
@@ -160,12 +182,30 @@ is an error that names it.
 - `inbound.rs`: the HTTP and SOCKS listener of the Proxy, System Proxy (Linux only) and Router modes. `chain.rs`. `fetch.rs`: downloads over a fetch
   route, `ROUTES` of both apps (subscriptions, Psiphon's and Argo's lists, Proton's API); Tor and DNSTT are a chain opened for it, the
   latter's config put in the settings by `src/tunnels.rs` `for_route`. "Proxy" is the connection that runs (`set_live`: Linux's local
-  listener, a stream of Android's engine), and an error while there is none. An app's own sockets are past the tunnel otherwise
+  listener, a stream of Android's engine), whichever profile, and an error while there is none; under MHR it takes the certificates of this
+  install's own CA too (`own_ca`). An app's own sockets are past the tunnel otherwise
   (`argo::past_tunnel`).
 - `import/`: share links, base64 lists, Clash, Xray and sing-box JSON, WireGuard and OpenVPN files, to one JSON.
 
 The page a config is edited on is `src/configs.rs` (each protocol's fields, a test asks the engine to take every one) and
 `src/form.rs` (a draft till Save), of both apps: a new option of a protocol goes in its list there.
+Ctrl+C copies the picked config (its link, else JSON: `configs::shared`), Ctrl+V adds what is in the clipboard: `back-keys` in
+`ui/app.slint`. Slint knows a shortcut by its letter, so `shortcuts_of_every_layout` in `main.rs` makes a Persian layout's Latin.
+
+### Testing a protocol on the internet: `jiyu open`
+
+The installed app (`src/agent.rs`, Linux alone) opens a tunnel for an agent's own tests, a SOCKS5 and HTTP proxy on 127.0.0.1, beside the
+owner's connection and past it, so nothing of theirs is touched. Ask the owner for the password (Settings > Inbound > Tests by a program):
+good for an hour from its first use. Never look for it, or for a key, in Jiyu's files.
+
+- `JIYU_PASSWORD=… jiyu list`, then in the background, into a file: `JIYU_PASSWORD=… jiyu open proton stealth --minutes 10 > log.jsonl`. The
+  line `opened` has the address, for `curl -x`; `jiyu --help` says what the others are. End the command when done: the tunnel goes with it.
+- A SOCKS answer comes at once, before the server is reached: time by curl's `time_appconnect` and `time_starttransfer`, never by `time_connect`.
+- What an outer connection loses: `ss -tinp` for the `process` the line `opened` has (TCP alone). A big download slows the owner's line too.
+- One tunnel at a time. It is refused while the owner's connection has the same account or key, and closes when they connect.
+- How it is made: the tunnel is a child process of the app's (`--test-tunnel`), so it can end neither the app nor the service; it is past the
+  kill switch as the app's cgroup is. What it learns (WARP's device, Tor's directory) is in the data folder's `test-tunnel/`, its own.
+  It runs `Chain`, not Linux's faster ways nor the TUN: how stable a protocol is, not how fast the VPN is.
 
 ### Tests
 
@@ -178,10 +218,10 @@ The page a config is edited on is `src/configs.rs` (each protocol's fields, a te
 - `spoof.sh`: every way of the spoof through a filter that resets every other name, three routers before the server; `DELAY=20`.
   It taps each connection past the first router and fails if a fake packet differs from the flow in anything but its mode's change.
   On the internet, as root for all but ttl: `spoof::tests::live`, and `live_argo` for Argo's servers by each way beside none
-  (`ARGO_LIST=` the app's `argo_server_list`, `WAYS=ttl10,fragment`, `SERVERS=8`).
+  (`ARGO_LIST=` the app's `argo_server_list`, `WAYS=ttl10,ttl10-http,fragment`, `SERVERS=8`).
 - `against.sh [name]`: every other protocol against sing-box, Xray, amneziawg-go, Go's SSH and Psiphon's own server, straight and
-  behind a CDN with a filter (`cdn.go`) (`net/src/against.rs`), 90 s for
-  all. `servers.sh` unpacks them into `target/servers` from `build/test-servers.tar.zst`: keep it, their sources are gone.
+  behind a CDN with a filter (`cdn.go`) (`net/src/against.rs`), 4 minutes for
+  all, 80 s side by side, a name each. `servers.sh` unpacks them into `target/servers` from `build/test-servers.tar.zst`: keep it, their sources are gone.
   `against.sh pasted`: links, Clash's YAML and files as a user pastes them, read and then connected (`ONLY="VLESS, WebSocket"`: one of
   them, 60 times). A user's config on the internet: `net/examples/config.rs`, on stdin, `PAST_TUNNEL=1` past a running VPN.
 - `tor.sh [test]`: Tor on a network of its own, of the Tor Project's own programs (authorities, relays, bridges of every kind, a broker,
@@ -209,7 +249,11 @@ Android's side of each is the file of the same name in `android/src/`.
 | Feature | Where |
 |---|---|
 | DNS: only the user's two servers | `net/src/dns.rs` |
-| UDP noise (stored as `wireguard-noise`), the only noise source: WireGuard, WARP, the QUIC protocols, mKCP, OpenVPN; not AmneziaWG, DNS or Psiphon | `net/src/noise.rs` |
+| Hosts: names with addresses of the user's, before any server, for fetches too | `net/src/dns.rs`, `src/hosts.rs` (the page, both apps) |
+| Net tools: DNS, TCP, HTTP and ping, Direct or Proxy | `net/src/tools.rs`, `src/tools.rs` (the page, both apps) |
+| BBR: a loss does not slow what TCP sends | `net/src/congestion.rs`, `service/src/wg/net.rs` |
+| Fewer ACKs: a download by TCP leaves the upload free, in every protocol | `net/src/roam.rs`, `net/src/acks.rs` |
+| UDP noise (stored as `wireguard-noise`; `stun` in a new install), the only noise source: WireGuard, WARP, the QUIC protocols, mKCP, OpenVPN; not AmneziaWG, DNS or Psiphon | `net/src/noise.rs` |
 | An idle or slept-through tunnel made again, noise before every handshake | `net/src/warp_link.rs`, `service/src/wg/tunnel.rs` |
 | Chain hops (Psiphon, Tor, WARP, Proton, Argo, Config; the unblocker also Fragment), built-ins WARP, Psiphon, Tor, Proton, MHR, Fragment, DNSTT, Argo | `net/src/chain.rs`; `src/store.rs` `Chain` (the Config hop is the config picked last under Mine), `src/argo.rs` `BUILTINS` |
 | Fingerprint for every handshake: Chrome 114 to 155, Firefox 102 to 148; Auto is this system's browser; a name gone since is Auto | `net/src/tls.rs`, `src/utls.rs` (the page, both apps) |
@@ -217,13 +261,14 @@ Android's side of each is the file of the same name in `android/src/`.
 | Tor: the kind of bridge, bridges of the user's, new ones from its service, the exit's country | `net/src/tor.rs`, `src/tor.rs` (the page, both apps) |
 | Proton VPN: SRP login, CAPTCHA, 2FA, server list (cached) with loads and scores (`apply_status`, after ProtonVPN/proton-vpn-binary-status), Test, Smart location, WireGuard UDP/TCP/TLS, secrets sealed (Android Keystore); on Android a new login speaks as Proton's Android app with the phone's real details and can make a guest account, desktops stay its Windows app | `src/proton.rs` (account in its own owner-only `proton.json`), `src/proton_api.rs`, `src/captcha.rs` (WebKitGTK's window in a process of its own), `net/src/proton.rs` |
 | TLS tricks: ClientHello fragment (tiny records, or method SNI cut) and TCP segment fragment, apart, each with a max split; presets; ECH for Argo | `net/src/fragment.rs`, `src/tricks.rs`, `net/src/ech.rs` |
-| SNI spoof: a fake name before the real one, five modes on Linux, ttl on Android, its domain and address, the test that finds the TTL | `net/src/spoof.rs`; `src/store.rs` `Spoof` |
+| SNI spoof: a fake name before the real one, in a ClientHello or a web request, five modes on Linux, ttl on Android, its domain and address, the test that finds the TTL | `net/src/spoof.rs`; `src/store.rs` `Spoof` |
 | Routing rule-set files (date, Download), region rule by its TLD, built-in QUIC block rule | `src/rules.rs`, `net/src/rules.rs`, `net/src/flow_rules.rs` |
 | VPN service installed by the package, no password at connect, on demand by systemd's socket, stops when idle | `service/src/main.rs`, `install.rs`, `packaging/build-deb.sh` |
 | Kill switch (nftables, the app and the engine exempt by cgroup) and TCP terminate on connect | `service/src/killswitch.rs`, `wg/terminate.rs` |
 | Kill switch on Android: the system's Always-on VPN with its block, which exempts Jiyu's own sockets, so direct rules work; `addDisallowedApplication` for another app would cut it off | `android/java/JiyuVpn.java` (`killSwitch`, `onStartCommand`) |
 | Download route of subscriptions, server lists and Proton's API: direct, proxy (the connection that runs), fragment, WARP, Tor, DNSTT, MHR | `net/src/fetch.rs` |
 | Traffic: the connections each second, with program and pid, domain, direct / proxy / block | `service/src/wg/api.rs`, `src/main.rs` |
+| `jiyu open`: a tunnel for a program's tests, by a password good for an hour, with the time left and Revoke on the Inbound page; Linux alone | `src/agent.rs` |
 | URL test of Home and the config list, only on a tap | `net/src/url_test.rs`, `src/url_test.rs` |
 | DNSTT: DNS tunnels, a config for each protocol from a link or by hand (in `dns_tunnels.json`), spread over 1, 8, 12 or 16 resolvers; the resolver scanner (Global, a file, by hand; test domain, speed limit) and bank, saved as txt for other apps | `net/src/dnstt.rs`, `slipstream.rs`, `soar.rs`, `masterdns.rs`, `tunnel_links.rs`, `net/src/resolvers.rs`; `src/tunnels.rs`, `src/resolvers.rs` (the page, both apps) |
 | MHR: web requests through the user's Apps Script, a CA per install (never in backups), Google front scanner, MHR fetch route | `net/src/mhr.rs`, `src/mhr_ca.rs` |
@@ -271,4 +316,5 @@ keystore, or `JIYU_KEYSTORE` and `JIYU_KEY_ALIAS`).
 - Download tools or SDKs without asking the owner.
 - Work around an engine's bug in the UI; fix it in the layer it belongs to.
 - Reuse, look for or unseal a Proton key for a live test. Keys the owner gave are revoked after the test; if a
-  test needs one, stop and ask the owner for it, then delete it after the test.
+  test needs one, stop and ask the owner for it, then delete it after the test. `jiyu open proton`, with the owner's password, is
+  allowed: the app keeps the key to itself. Reading `proton.json` is not.
