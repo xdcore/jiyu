@@ -67,7 +67,7 @@ pub extern "system" fn Java_com_hiddify_hiddify_JiyuVpn_runTunnel<'a>(
                 serde_json::json!({"remote-dns-address": fallback_dns})
             });
             psiphon::with_list(&mut settings, data);
-            jiyu_net::dns::set_hosts(&settings);
+            jiyu_net::dns::set(&settings);
             jiyu_net::congestion::set(&settings);
             let mtu = jiyu_net::warp_link::mtu(&settings, &Value::Null, jiyu_net::stack::MTU)?;
             let mut routing = Routing::new(&settings, data)?;

@@ -1,4 +1,4 @@
-use crate::{builtin, edges, form, mhr, pings, profiles, proton, resolvers, servers, settings, tunnels};
+use crate::{agents, builtin, edges, form, look, mhr, pings, profiles, proton, resolvers, servers, settings, tunnels};
 use crate::{traffic, traffic_format::{size, speed}};
 use slint::Model;
 use jni::{JavaVM, JValue, jni_sig, jni_str, objects::{JObject, JString}};
@@ -34,6 +34,9 @@ struct Library {
     /// and the fetch routes they are downloaded by, but for Direct
     #[serde(default)]
     routes: HashMap<String, String>,
+    /// and who they are asked for as, but for Jiyu
+    #[serde(default)]
+    agents: HashMap<String, String>,
     selected: usize,
     #[serde(default)]
     show_builtins: bool,
@@ -168,6 +171,7 @@ impl Library {
             self.entries.retain(|(s, _)| *s != source);
             self.names.remove(&source);
             self.routes.remove(&source);
+            self.agents.remove(&source);
         }
         ui.set_message("".into());
         self.show(ui);
@@ -179,14 +183,23 @@ impl Library {
         self.groups.get(ui.get_profile_index() as usize)?.get(i as usize).copied()
     }
 
-    fn take_route(&mut self, source: &str, route: &str) {
-        if route.is_empty() { self.routes.remove(source) } else { self.routes.insert(source.into(), route.into()) };
+    /// How the subscription is downloaded: its route, and who it is asked for as.
+    fn take_way(&mut self, source: &str, (route, agent): (&str, &str)) {
+        for (all, own) in [(&mut self.routes, route), (&mut self.agents, agent)] {
+            if own.is_empty() { all.remove(source) } else { all.insert(source.into(), own.into()) };
+        }
+    }
+
+    fn way(&self, source: &str) -> (String, String) {
+        let of = |all: &HashMap<String, String>| all.get(source).cloned().unwrap_or_default();
+        (of(&self.routes), of(&self.agents))
     }
 
     /// Gives the subscription at `old` its name, and what `new` had when it is another link.
     fn rename(&mut self, ui: &AppWindow, old: &str, new: &str, name: &str) {
         self.names.remove(old);
         self.routes.remove(old);
+        self.agents.remove(old);
         if !name.trim().is_empty() {
             self.names.insert(new.into(), name.trim().into());
         }
@@ -198,11 +211,11 @@ impl Library {
     }
 
     /// `beside`: what is picked is connected, and stays so.
-    fn update(&mut self, ui: &AppWindow, source: String, route: &str, list: Vec<Value>, beside: bool) {
+    fn update(&mut self, ui: &AppWindow, source: String, way: (&str, &str), list: Vec<Value>, beside: bool) {
         let picked = self.entries.get(self.selected).cloned();
         if !source.is_empty() {
             self.entries.retain(|(s, _)| *s != source);
-            self.take_route(&source, route);
+            self.take_way(&source, way);
         }
         let old = picked.as_ref().filter(|(s, _)| *s == source).map(|(_, v)| &v["tag"]);
         self.selected = self.entries.len() + list.iter().position(|v| Some(&v["tag"]) == old).unwrap_or(0);
@@ -247,13 +260,11 @@ fn import_message(ui: &AppWindow, message: &str) {
 
 #[unsafe(no_mangle)]
 fn android_main(app: AndroidApp) {
+    crate::fonts::own().unwrap();
     slint::android::init(app.clone()).unwrap();
     let ui = AppWindow::new().unwrap();
     ui.set_app_version(env!("CARGO_PKG_VERSION").into());
     ui.set_android_ui(true);
-    if let Ok(theme) = android(&app, "get-theme", "") {
-        ui.set_dark(theme == "dark");
-    }
     if let Ok(ip) = android(&app, "network-dns", "") {
         jiyu_net::dns::set_network_dns(&ip);
     }
@@ -265,12 +276,21 @@ fn android_main(app: AndroidApp) {
     ui.set_android_mhr_ca_install_ready(true);
     let saved = settings::load(&data);
     settings::show(&ui, &saved);
+    ui.on_look_changed({
+        let (weak, app) = (ui.as_weak(), app.clone());
+        move || if let Some(ui) = weak.upgrade() {
+            look::controls(&ui);
+            let _ = android(&app, "set-theme", if ui.get_dark() { "dark" } else { "light" });
+        }
+    });
+    if let Ok(now) = android(&app, "look", "") { take_look(&ui, &now) }
     let here = |settings: &Value| {
-        jiyu_net::dns::set_hosts(settings);
+        jiyu_net::dns::set(settings);
         jiyu_net::congestion::set(settings);
     };
     here(&saved);
     crate::hosts::bind(&ui);
+    agents::bind(&ui);
     crate::tools::bind(&ui, {
         let data = data.clone();
         move |ui| Ok((settings::snapshot(ui), false, data.clone()))
@@ -287,7 +307,7 @@ fn android_main(app: AndroidApp) {
     let (tx, rx) = mpsc::channel();
     // `edits`: the link of the subscription it takes the place of, and its name
     let folder = data.clone();
-    let import = move |ui: &AppWindow, input: String, route: String, edits: Option<(String, String)>| {
+    let import = move |ui: &AppWindow, input: String, (route, agent): (String, String), edits: Option<(String, String)>| {
         if ui.get_profile_busy() { return }
         if input.trim().is_empty() {
             import_message(ui, "Paste a subscription link, share links or a config.");
@@ -303,8 +323,8 @@ fn android_main(app: AndroidApp) {
         std::thread::spawn(move || {
             let result = tokio::runtime::Builder::new_current_thread().enable_all().build()
                 .map_err(|_| "Cannot start download.".to_owned())
-                .and_then(|rt| rt.block_on(profiles::import(input, &mode, settings, &folder)));
-            let _ = tx.send((edits, route, result));
+                .and_then(|rt| rt.block_on(profiles::import(input, &agent, &mode, settings, &folder)));
+            let _ = tx.send((edits, (route, agent), result));
         });
     };
     ui.on_select_profile({
@@ -370,7 +390,9 @@ fn android_main(app: AndroidApp) {
             ui.set_editing(store.selected as i32);
             ui.set_dialog_name(store.names.get(source).cloned().unwrap_or_default().into());
             ui.set_dialog_content(source.into());
-            ui.set_dialog_route(settings::route_index(store.routes.get(source).map_or("", |r| r)));
+            let (route, agent) = store.way(source);
+            ui.set_dialog_route(settings::route_index(&route));
+            agents::show(&ui, &agent);
             ui.set_add_error("".into());
         }
     });
@@ -379,7 +401,7 @@ fn android_main(app: AndroidApp) {
         move || if let Some(ui) = weak.upgrade() {
             let store = library.borrow();
             if let Some((url, _)) = store.entries.get(store.selected).filter(|(url, _)| !url.is_empty()) {
-                import(&ui, url.clone(), store.routes.get(url).cloned().unwrap_or_default(), None);
+                import(&ui, url.clone(), store.way(url), None);
             }
         }
     });
@@ -388,18 +410,19 @@ fn android_main(app: AndroidApp) {
         move |name, content| if let Some(ui) = weak.upgrade() {
             let store = library.borrow();
             let edited = usize::try_from(ui.get_editing()).ok().and_then(|i| store.entries.get(i)).map(|e| e.0.clone()).filter(|s| !s.is_empty());
+            let (route, agent) = (settings::route_key(ui.get_dialog_route()), agents::read(&ui));
+            let same_agent = edited.as_ref().is_some_and(|old| store.way(old).1 == agent);
             drop(store);
-            let route = settings::route_key(ui.get_dialog_route());
             match edited {
                 // its name or its route alone is another
-                Some(old) if old == content.trim() => {
+                Some(old) if old == content.trim() && same_agent => {
                     let mut store = library.borrow_mut();
                     store.rename(&ui, &old, &old, &name);
-                    store.take_route(&old, route);
+                    store.take_way(&old, (route, &agent));
                     store.save(&ui);
                     ui.set_adding(false);
                 }
-                old => import(&ui, content.into(), route.into(), old.map(|old| (old, name.into()))),
+                old => import(&ui, content.into(), (route.into(), agent), old.map(|old| (old, name.into()))),
             }
         }
     });
@@ -417,12 +440,13 @@ fn android_main(app: AndroidApp) {
         }
     });
     ui.on_settings_changed({
-        let (weak, app, data, library, lists, proton) = (ui.as_weak(), app.clone(), data.clone(), library.clone(), lists.clone(), proton.clone());
+        let (weak, data, library, lists, proton) = (ui.as_weak(), data.clone(), library.clone(), lists.clone(), proton.clone());
         move || if let Some(ui) = weak.upgrade() {
             settings::show_chain(&ui, &settings::load(&data));
-            let theme = if ui.get_dark() { "dark" } else { "light" };
-            let _ = android(&app, "set-theme", theme);
-            here(&settings::snapshot(&ui));
+            let now = settings::snapshot(&ui);
+            here(&now);
+            let p = &now["unblocker"]["psiphon"];
+            crate::edges::show_choices(&ui, p["protocol"].as_str().unwrap_or_default(), p["port"].as_u64().unwrap_or_default() as u16);
             if settings::save(&data, &ui).is_err() {
                 ui.set_message("Could not save built-in settings.".into());
             }
@@ -605,7 +629,7 @@ fn android_main(app: AndroidApp) {
     });
     let timer = slint::Timer::default();
     let weak = ui.as_weak();
-    let (mut last_sample, mut last_work) = (None, String::new());
+    let (mut last_sample, mut last_work, mut last_look) = (None, String::new(), String::new());
     timer.start(slint::TimerMode::Repeated, Duration::from_millis(300), move || {
         let Some(ui) = weak.upgrade() else { return };
         while let Ok((run, result)) = results.try_recv() {
@@ -614,7 +638,7 @@ fn android_main(app: AndroidApp) {
                 None => pings::over(&ui, run),
             }
         }
-        if let Ok((edits, route, result)) = rx.try_recv() {
+        if let Ok((edits, (route, agent), result)) = rx.try_recv() {
             ui.set_profile_busy(false);
             match result {
                 Ok((url, list)) => {
@@ -625,7 +649,7 @@ fn android_main(app: AndroidApp) {
                     if let Some((old, name)) = edits {
                         store.rename(&ui, &old, &url, &name);
                     }
-                    store.update(&ui, url, &route, list, beside);
+                    store.update(&ui, url, (&route, &agent), list, beside);
                 }
                 Err(e) => import_message(&ui, &e),
             }
@@ -666,6 +690,10 @@ fn android_main(app: AndroidApp) {
                 }
             }
         }
+        if let Ok(now) = android(&app, "look", "") && now != last_look {
+            take_look(&ui, &now);
+            last_look = now;
+        }
         // what is to go on with the screen off
         let work = working(&ui);
         if work != last_work {
@@ -694,6 +722,14 @@ fn android_main(app: AndroidApp) {
         }
     });
     let _ = ui.run();
+}
+
+/// Android's look, as `MainActivity` says it: dark or light, and its colour in hex, 0 for none (before Android 12).
+fn take_look(ui: &AppWindow, says: &str) {
+    let (theme, colour) = says.split_once(' ').unwrap_or((says, ""));
+    ui.set_system_dark(theme == "dark");
+    ui.set_system_accent(slint::Color::from_argb_encoded(u32::from_str_radix(colour, 16).unwrap_or(0)));
+    ui.invoke_look();
 }
 
 /// The scan or test that runs, in words; none: empty.

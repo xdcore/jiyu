@@ -136,6 +136,8 @@ pub struct Outbound {
     pub udp_noise: Option<Arc<crate::noise::Noise>>,
     /// the way XHTTP's download goes, when another
     pub download: Option<Box<Outbound>>,
+    /// another address for one that the server refuses
+    pub instead: fn(SocketAddr) -> Option<SocketAddr>,
 }
 
 fn other(e: impl std::fmt::Display) -> io::Error {
@@ -144,7 +146,7 @@ fn other(e: impl std::fmt::Display) -> io::Error {
 
 impl Outbound {
     pub fn new(addresses: Vec<SocketAddr>, tls: Option<Tls>, transport: Transport, dial: Dial) -> Outbound {
-        Outbound { addresses, tls, transport, dial, grpc: Default::default(), mux: Default::default(), chain: None, udp: crate::dns::Ways::plain().udp, udp_noise: None, download: None }
+        Outbound { addresses, tls, transport, dial, grpc: Default::default(), mux: Default::default(), chain: None, udp: crate::dns::Ways::plain().udp, udp_noise: None, download: None, instead: |_| None }
     }
 
     /// Where the connections are that this thread's streams share.

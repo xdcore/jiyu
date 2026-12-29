@@ -38,7 +38,7 @@ public final class JiyuWork extends Service {
         PendingIntent open = PendingIntent.getActivity(context, 0, new Intent(context, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
         return new Notification.Builder(context, CHANNEL).setContentTitle("Jiyu is at work").setContentText(shown)
             .setStyle(new Notification.BigTextStyle().bigText(shown)).setOngoing(true).setOnlyAlertOnce(true)
-            .setShowWhen(false).setSmallIcon(R.drawable.status).setContentIntent(open).build();
+            .setShowWhen(false).setSmallIcon(R.drawable.status).setColor(JiyuVpn.paper(context)).setColorized(true).setContentIntent(open).build();
     }
 
     @Override public void onCreate() {

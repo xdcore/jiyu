@@ -8,11 +8,11 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 const NETLINK_SOCK_DIAG: i32 = 4;
 const SOCK_DIAG_BY_FAMILY: u16 = 20;
 const SOCK_DESTROY: u16 = 21;
-const NLMSG_ERROR: u16 = 2;
-const NLMSG_DONE: u16 = 3;
+pub(super) const NLMSG_ERROR: u16 = 2;
+pub(super) const NLMSG_DONE: u16 = 3;
 const NLM_F_REQUEST: u16 = 1;
 const NLM_F_ACK: u16 = 4;
-const NLM_F_DUMP: u16 = 0x300;
+pub(super) const NLM_F_DUMP: u16 = 0x300;
 /// TCP_ESTABLISHED and TCP_SYN_SENT, as bits of the states
 const OPEN_STATES: u32 = 1 << 1 | 1 << 2;
 
@@ -38,7 +38,7 @@ fn request(family: u8, states: u32, id: &[u8]) -> [u8; 56] {
     r
 }
 
-struct Netlink(i32);
+pub(super) struct Netlink(i32);
 
 impl Drop for Netlink {
     fn drop(&mut self) {
@@ -48,9 +48,9 @@ impl Drop for Netlink {
 }
 
 impl Netlink {
-    fn open() -> io::Result<Netlink> {
+    pub fn open(protocol: i32) -> io::Result<Netlink> {
         // SAFETY: plain socket call
-        let fd = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, NETLINK_SOCK_DIAG) };
+        let fd = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, protocol) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -64,7 +64,7 @@ impl Netlink {
         Ok(socket)
     }
 
-    fn send(&self, kind: u16, flags: u16, body: &[u8]) -> io::Result<()> {
+    pub fn send(&self, kind: u16, flags: u16, body: &[u8]) -> io::Result<()> {
         let mut m = Vec::with_capacity(16 + body.len());
         m.extend(((16 + body.len()) as u32).to_ne_bytes());
         m.extend(kind.to_ne_bytes());
@@ -81,7 +81,7 @@ impl Netlink {
     }
 
     /// The messages of one read: their type and what follows their header.
-    fn receive(&self, buf: &mut [u8]) -> io::Result<Vec<(u16, Vec<u8>)>> {
+    pub fn receive(&self, buf: &mut [u8]) -> io::Result<Vec<(u16, Vec<u8>)>> {
         // SAFETY: buf is writable for its length
         let n = unsafe { libc::recv(self.0, buf.as_mut_ptr().cast(), buf.len(), 0) };
         if n < 0 {
@@ -107,7 +107,7 @@ fn messages(b: &[u8]) -> Vec<(u16, Vec<u8>)> {
 }
 
 /// The kernel's error in an NLMSG_ERROR (0: an acknowledgement).
-fn error_of(payload: &[u8]) -> io::Result<()> {
+pub(super) fn error_of(payload: &[u8]) -> io::Result<()> {
     let code = payload.get(..4).map_or(0, |b| i32::from_ne_bytes(b.try_into().unwrap()));
     if code == 0 { Ok(()) } else { Err(io::Error::from_raw_os_error(-code)) }
 }
@@ -125,7 +125,7 @@ fn destination(msg: &[u8]) -> Option<IpAddr> {
 
 /// The TCP connections, established or connecting, whose far end `wanted` takes.
 pub fn list(wanted: impl Fn(IpAddr) -> bool) -> io::Result<Vec<Open>> {
-    let netlink = Netlink::open()?;
+    let netlink = Netlink::open(NETLINK_SOCK_DIAG)?;
     let mut buf = vec![0u8; 1 << 16];
     let mut open = Vec::new();
     for family in [libc::AF_INET, libc::AF_INET6] {
@@ -150,7 +150,7 @@ pub fn list(wanted: impl Fn(IpAddr) -> bool) -> io::Result<Vec<Open>> {
 
 /// Closes the connections: how many it closed, and the last failure.
 pub fn destroy(open: &[Open]) -> (usize, Option<io::Error>) {
-    let netlink = match Netlink::open() {
+    let netlink = match Netlink::open(NETLINK_SOCK_DIAG) {
         Ok(n) => n,
         Err(e) => return (0, Some(e)),
     };

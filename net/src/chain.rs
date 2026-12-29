@@ -43,7 +43,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream, UdpSocket},
+    net::UdpSocket,
     sync::mpsc,
 };
 pub fn active(s: &Value) -> bool {
@@ -290,6 +290,8 @@ enum Leg {
 }
 #[derive(Clone)]
 pub struct Hop(Arc<Leg>);
+/// What waits between two hops at most: more only queues, before what comes after it
+const BETWEEN: usize = 32 << 10;
 fn other(e: impl ToString) -> io::Error {
     io::Error::other(e.to_string())
 }
@@ -383,11 +385,15 @@ impl Hop {
         Arc::new(move |to| {
             let hop = hop.clone();
             Box::pin(async move {
-                let (client, relay) = tcp_pair().await?;
+                let (client, near) = tokio::io::duplex(BETWEEN);
                 tokio::spawn(async move {
-                    let _ = hop.tcp(relay, to).await;
+                    // a hop's own connection: what its hello is like is for `inside` to say
+                    let _ = match hop.parts() {
+                        Some((c, o)) => relay::carry(c, o, &Target::Ip(to), near, false).await,
+                        None => hop.tcp(near, to).await,
+                    };
                 });
-                Ok(crate::roam::Roaming::still(client))
+                Ok(crate::roam::Roaming::near(client))
             })
         })
     }
@@ -415,6 +421,39 @@ impl Hop {
         });
         Ok((UdpSocket::from_std(a)?, peer))
     }
+    /// Datagrams to `to` as frames of TunSafe's on a stream, and those that come: a tunnel's through a proxy, whose stream says how
+    /// fast it takes them. A pair of sockets does not, and drops what it has no room for. None: this is no proxy.
+    pub(crate) fn frames(&self, to: SocketAddr) -> Option<(tokio::io::DuplexStream, mpsc::Receiver<Vec<u8>>, tokio::task::JoinHandle<()>)> {
+        self.parts()?;
+        let ((near, far), (down, came), hop) = (tokio::io::duplex(BETWEEN), mpsc::channel(256), self.clone());
+        let task = tokio::spawn(async move {
+            let (client, way) = hop.parts().expect("asked above");
+            let Ok((mut send, mut receive)) = client.open(way, &Target::Ip(to), true).await else { return };
+            let up = async {
+                let (mut read, mut frames) = (tokio::io::BufReader::with_capacity(BETWEEN, far), crate::tunsafe::Receive::default());
+                loop {
+                    send.put(&frames.packet(&mut read).await?);
+                    while send.has_room() && crate::tunsafe::whole(read.buffer()) {
+                        send.put(&frames.packet(&mut read).await?);
+                    }
+                    send.request().await?;
+                }
+            };
+            let down = async {
+                loop {
+                    let packets = receive.receive_all().await?;
+                    if packets.is_empty() {
+                        return Ok(());
+                    }
+                    for packet in packets {
+                        down.send(packet.to_vec()).await.map_err(other)?;
+                    }
+                }
+            };
+            let _: io::Result<()> = tokio::select! { r = up => r, r = down => r };
+        });
+        Some((near, came, task))
+    }
     async fn forward(&self, to: SocketAddr, socket: UdpSocket) -> io::Result<()> {
         if let Leg::Ip(ip) = &*self.0 {
             return ip.flows.send((to, socket)).await.map_err(other);
@@ -425,19 +464,33 @@ impl Hop {
         let last = Mutex::new(std::time::Instant::now());
         let up = async {
             loop {
-                let n = socket.recv(&mut buf).await?;
+                let mut n = socket.recv(&mut buf).await?;
                 *last.lock().unwrap() = std::time::Instant::now();
-                send.send(&buf[..n]).await?;
+                // a tunnel's packets come in bursts: all that are there go in one write
+                loop {
+                    send.put(&buf[..n]);
+                    match socket.try_recv(&mut buf) {
+                        Ok(next) if send.has_room() => n = next,
+                        Ok(next) => {
+                            send.put(&buf[..next]);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                send.request().await?;
             }
         };
         let down = async {
             loop {
-                let p = receive.receive().await?;
-                if p.is_empty() {
+                let packets = receive.receive_all().await?;
+                if packets.is_empty() {
                     return Ok(());
                 }
                 *last.lock().unwrap() = std::time::Instant::now();
-                socket.send(&p).await?;
+                for packets in packets.chunks(warp_link::BATCH) {
+                    warp_link::send_batch(&socket, packets).await?;
+                }
             }
         };
         let idle = async {
@@ -530,11 +583,12 @@ impl Hop {
 /// How long a name's address may take through a hop
 const LOOKUP: Duration = Duration::from_secs(20);
 impl Hop {
-    /// A name and a port as it takes them: a proxy looks the name up itself; for the others, the user's remote DNS through them.
+    /// A name and a port as it takes them: a proxy looks the name up itself; for the others, and one that is not to, the user's
+    /// remote DNS through them.
     pub async fn target(&self, settings: &Value, host: &str, port: u16) -> Result<Target, String> {
         Ok(match (host.parse::<IpAddr>(), self.parts()) {
             (Ok(ip), _) => Target::Ip(SocketAddr::new(ip, port)),
-            (_, Some(_)) if dns::hosted(host).is_none() => Target::Name(host.into(), port),
+            (_, Some((client, _))) if dns::hosted(host).is_none() && !(client.reads_names() && dns::remote_only()) => Target::Name(host.into(), port),
             _ => Target::Ip(SocketAddr::new(self.resolve(settings, host).await?, port)),
         })
     }
@@ -592,19 +646,6 @@ impl dns::Tunnel for Hop {
         tokio::spawn(async move { hop.carry(to, socket).await })
     }
 }
-pub async fn tcp_pair() -> io::Result<(TcpStream, TcpStream)> {
-    let l = TcpListener::bind("127.0.0.1:0").await?;
-    let a = TcpStream::connect(l.local_addr()?).await?;
-    let peer = a.local_addr()?;
-    loop {
-        let (b, from) = l.accept().await?;
-        if from == peer {
-            a.set_nodelay(true)?;
-            b.set_nodelay(true)?;
-            return Ok((a, b));
-        }
-    }
-}
 pub struct Chain {
     pub exit: Hop,
     first: Hop,
@@ -617,7 +658,7 @@ impl Chain {
     }
     pub async fn open(
         plan: &Plan,
-        ways: dns::Ways,
+        mut ways: dns::Ways,
         data: &Path,
         log: Log,
     ) -> Result<Arc<Self>, String> {
@@ -625,6 +666,9 @@ impl Chain {
         let servers = [remote, direct];
         // a test without the app's folder keeps nothing
         let folder = (!data.as_os_str().is_empty()).then(|| data.join("psiphon"));
+        if !plan.is_single() {
+            ways.tcp = crate::roam::little_waits(ways.tcp);
+        }
         let raw = Hop(Arc::new(Leg::Direct(ways)));
         let mut first = raw.clone();
         let mut last = raw;
@@ -638,6 +682,8 @@ impl Chain {
                 // the hop cuts what comes; ECH, and what is no cut with it, stays
                 let with = s["tls-tricks"]["ech-with"].as_str().filter(|w| *w != "fragment");
                 s["tls-tricks"] = serde_json::json!({ "enable-ech": s["tls-tricks"]["enable-ech"], "ech-with": with });
+            } else if nested {
+                inside(&mut s, &first);
             }
             let layer = match key.as_str() {
                 "fragment" => {
@@ -653,6 +699,7 @@ impl Chain {
                         if let Some(leg) = leg.take() {
                             first = Hop(Arc::new(leg));
                             s["wireguard-noise"] = Value::Null;
+                            inside(&mut s, &first);
                         }
                         leg = Some(match kind(entry) {
                             Kind::OpenVpn => {
@@ -766,6 +813,16 @@ impl Chain {
         }
     }
 }
+/// The TLS tricks of what goes through `hop`, where no filter sees it: none, but for a proxy. Its server may go by the name in a
+/// hello instead of the address it is told (Xray's sniffing, which all of Argo's do), so to another site where the name is made up.
+/// It reads one record: the name is in the second, unless Settings > Chain has that off.
+fn inside(s: &mut Value, hop: &Hop) {
+    let t = &s["tls-tricks"];
+    s["tls-tricks"] = serde_json::json!({
+        "enable-ech": t["enable-ech"], "ech-with": t["ech-with"],
+        "enable-fragment": hop.parts().is_some_and(|(client, _)| client.reads_names()) && s["chain-cut"] != false, "fragment-size": crate::fragment::BEFORE_NAME.to_string(), "fragment-max-split": "2",
+    });
+}
 async fn outbound(
     p: &Fixed,
     first: &Hop,
@@ -860,7 +917,7 @@ mod tests {
             tokio::time::timeout(
                     Duration::from_secs(8),
                     async {
-                        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                         let config = json!(
                             { "outbounds" : [{ "type" : "trojan", "server" : "127.0.0.1",
                             "server_port" : tcp.local_addr().unwrap().port(), "password"

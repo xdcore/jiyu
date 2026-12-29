@@ -44,6 +44,8 @@ const EACH: Duration = Duration::from_millis(100);
 const ONE: Duration = Duration::from_secs(15);
 /// A hello that a filter drops is never answered
 const HELLO: Duration = Duration::from_secs(4);
+/// So many in a row at most that only closed the connection, of the first through a hop: it is the hop that closes their port
+const SHUT: usize = 12;
 /// Before all of them are tried again
 const AGAIN: Duration = Duration::from_secs(5);
 /// What the servers' own addresses have before the CDN's edges, which carry less, are tried beside them
@@ -95,6 +97,33 @@ pub fn built_in() -> Vec<Server> {
     read_servers(BUILT_IN).unwrap_or_default()
 }
 
+/// Whether a filter sees a name of the user's choice by this protocol ("": any of them): in a hello, in the open request of Meek straight to a
+/// server, or on the way to Conduit's broker. By HTTP through a CDN it is the one the CDN knows the server by, and QUIC's hello is hidden.
+pub fn takes_name(protocol: &str) -> bool {
+    protocol.is_empty() || protocol == "TLS-OSSH" || CONDUIT.contains(&protocol) || protocol.contains("MEEK") && !(protocol.starts_with("FRONTED") && protocol.contains("HTTP-"))
+}
+
+/// The ports that servers have for a protocol, each with how many do, the most first; none for one that all have at the same.
+pub fn ports(protocol: &str) -> &'static [(u16, usize)] {
+    static ALL: std::sync::OnceLock<Vec<(&str, Vec<(u16, usize)>)>> = std::sync::OnceLock::new();
+    // Auto: the list is not read for nothing
+    if protocol.is_empty() {
+        return &[];
+    }
+    let all = ALL.get_or_init(|| {
+        let servers = built_in();
+        let of = |protocol: &'static str| {
+            let mut count = HashMap::new();
+            servers.iter().filter_map(|s| s.port_of(protocol)).for_each(|port| *count.entry(port).or_default() += 1);
+            let mut ports: Vec<(u16, usize)> = count.into_iter().collect();
+            ports.sort_by_key(|&(port, n)| (std::cmp::Reverse(n), port));
+            (protocol, ports)
+        };
+        STRAIGHT.map(of).into_iter().filter(|(_, ports)| ports.len() > 1).collect()
+    });
+    all.iter().find(|(name, _)| *name == protocol).map_or(&[], |(_, ports)| ports)
+}
+
 fn other(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
@@ -133,6 +162,8 @@ struct Options {
     /// "": any
     region: String,
     protocol: String,
+    /// the servers' that are tried, of a protocol that has several; 0: any
+    port: u16,
     server: String,
     /// the list the app got
     list: Vec<u8>,
@@ -151,6 +182,7 @@ impl Options {
             region: if region == "AUTO" { String::new() } else { region },
             // one it no longer has is any
             protocol: Some(text("protocol")).filter(|p| PROTOCOLS.contains(&p.as_str())).unwrap_or_default(),
+            port: p["port"].as_u64().and_then(|port| port.try_into().ok()).unwrap_or(0),
             server: text("server"),
             list: base64::engine::general_purpose::STANDARD.decode(text("server-list")).unwrap_or_default(),
             choice: edges::Choice::new(&text("edges"), &text("server-names"))?,
@@ -211,6 +243,8 @@ struct Finder {
     /// between two addresses that are new to this network, whoever looks for them; and the look for a broker's
     pace: tokio::sync::Mutex<tokio::time::Interval>,
     looking: tokio::sync::Mutex<()>,
+    /// a tunnel came up once
+    came: std::sync::atomic::AtomicBool,
 }
 
 impl Finder {
@@ -218,7 +252,7 @@ impl Finder {
         let mut pace = tokio::time::interval(edges::PACE);
         // never a burst for the time that nothing was looked for
         pace.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        Finder { place, options, failed: Mutex::default(), open: Mutex::default(), tactics: Mutex::default(), edges: Mutex::default(), posts: Mutex::default(), pace: pace.into(), looking: Default::default() }
+        Finder { place, options, failed: Mutex::default(), open: Mutex::default(), tactics: Mutex::default(), edges: Mutex::default(), posts: Mutex::default(), pace: pace.into(), looking: Default::default(), came: Default::default() }
     }
 
     /// Takes note of what did not come up.
@@ -229,8 +263,13 @@ impl Finder {
         (self.place.log)(0, format!("Psiphon: {}", failed.1));
     }
 
+    /// Every connection of the apps' is a channel of the one that is made here.
+    fn dial(&self) -> crate::mhr::Dial {
+        crate::roam::little_waits(self.place.hop.dial())
+    }
+
     fn outbound(&self, address: SocketAddr, tls: Option<Tls>) -> Outbound {
-        let mut way = Outbound::new(vec![address], tls, Transport::Tcp, self.place.hop.dial());
+        let mut way = Outbound::new(vec![address], tls, Transport::Tcp, self.dial());
         way.chain = Some(self.place.hop.clone());
         way
     }
@@ -257,7 +296,7 @@ impl Finder {
     /// whether it is for HTTP/2.
     async fn tls(&self, address: SocketAddr, name: &str, secret: Option<(&str, bool)>) -> io::Result<(Stream, bool)> {
         let there = self.open.lock().unwrap().remove(&address);
-        let tcp = match there { Some(tcp) => tcp, None => (self.place.hop.dial())(address).await? }.roams();
+        let tcp = match there { Some(tcp) => tcp, None => (self.dial())(address).await? }.roams();
         let mut ssl = crate::tls::unverified_ssl(name, self.options.hello)?;
         if let Some((key, timed)) = secret {
             crate::tls::set_random(&mut ssl, &passthrough(key, timed));
@@ -317,7 +356,11 @@ impl Finder {
         // of a server with no CDN it is what a filter sees: in the hello, or in the request itself
         let (at, name) = match &way.edge {
             Some((ip, name)) => (SocketAddr::new(*ip, if plain { 80 } else { 443 }), name.clone()),
-            None => (SocketAddr::new(s.ip.parse().map_err(other)?, s.port("meekserverport").ok_or_else(|| other("the server says no port for it"))?), self.name()),
+            None => {
+                let at = SocketAddr::new(s.ip.parse().map_err(other)?, s.port("meekserverport").ok_or_else(|| other("the server says no port for it"))?);
+                // a proxy's server may go by the name in an open request instead of the address, and no filter sees it there
+                (at, if plain && self.place.nested { s.ip.clone() } else { self.name() })
+            }
         };
         let host = s.hosts().first().map(ToString::to_string).filter(|_| way.edge.is_some());
         let config = meek::Config {
@@ -404,13 +447,16 @@ impl Finder {
         let learned = self.read(LEARNED);
         // the app's list may be older than the one built in
         let lists = [&o.list[..], BUILT_IN].map(|list| read_servers(list).unwrap_or_default());
-        let wanted = |s: &Server| if o.server.is_empty() { o.region.is_empty() || s.region == o.region } else { s.ip == o.server };
+        let port = if ports(&o.protocol).is_empty() { 0 } else { o.port };
+        let there = |s: &Server| (o.region.is_empty() || s.region == o.region) && (port == 0 || s.port_of(&o.protocol) == Some(port));
+        let wanted = |s: &Server| if o.server.is_empty() { there(s) } else { s.ip == o.server };
         let mut seen = HashSet::new();
         let all = [server_entries(&learned)].into_iter().chain(lists).flatten();
         let servers: Vec<_> = all.filter(|s| wanted(s) && s.runs(&o.protocol) && seen.insert(s.ip.clone())).map(Arc::new).collect();
         if servers.is_empty() {
             let place = match (&o.server[..], &o.region[..]) { ("", "") => String::new(), ("", region) => format!(" in {}", country(region)), (server, _) => format!(" at {server}") };
-            return Err(format!("no server{place} that runs {}", if o.protocol.is_empty() { "a protocol known here" } else { &o.protocol }));
+            let port = if port > 0 && o.server.is_empty() { format!(" on port {port}") } else { String::new() };
+            return Err(format!("no server{place} that runs {}{port}", if o.protocol.is_empty() { "a protocol known here" } else { &o.protocol }));
         }
         Ok(servers)
     }
@@ -469,7 +515,7 @@ impl Finder {
         // of the CDN's with any protocol: the scanner's, which finds what the servers' own entries name as well
         let fronted: Vec<_> = FRONTED.into_iter().filter(takes).filter(|p| !o.protocol.is_empty() || !self.place.nested && p.contains("-CDN")).collect();
         let behind: Vec<_> = servers.iter().filter(|s| fronted.iter().any(|p| s.runs(p))).cloned().collect();
-        let volunteers: Vec<_> = CONDUIT.into_iter().filter(takes).filter(|_| self.place.hop.here().is_some() && !self.place.nested).collect();
+        let volunteers: Vec<_> = CONDUIT.into_iter().filter(takes).filter(|_| !self.place.nested || !o.protocol.is_empty() && !self.place.hop.tcp_only()).collect();
         let reached: Vec<_> = servers.iter().filter(|s| s.signed.is_some() && volunteers.iter().any(|p| s.runs(p))).cloned().collect();
         let all = [&straight[..], &fronted, &volunteers].concat();
         let kept = self.kept(&servers, &all);
@@ -528,6 +574,8 @@ impl Finder {
         let tactics = self.tactics.lock().unwrap().clone();
         let open: Vec<_> = servers.iter().filter(|s| !self.options.server.is_empty() || !tactics.volunteers_only(s.text("providerid"))).cloned().collect();
         let servers = if open.is_empty() { servers } else { &open };
+        let chosen = self.place.nested && !self.options.protocol.is_empty();
+        let (nothing, mut shut) = (io::Error::from(io::ErrorKind::UnexpectedEof).to_string(), 0);
         loop {
             let mut plan = Plan { servers, protocols, first: self.kept(servers, protocols).into(), tries: HashMap::new(), tried: HashSet::new() };
             let (mut running, mut next) = (FuturesUnordered::new(), plan.next());
@@ -543,7 +591,15 @@ impl Finder {
                     }
                     Some((way, made)) = running.next() => match made {
                         Ok((mux, says)) => return Some(Found { way, mux, says }),
-                        Err(e) => self.count(&way, &e),
+                        Err(e) => {
+                            self.count(&way, &e);
+                            shut = if e.to_string() == nothing { shut + 1 } else { 0 };
+                            if shut == servers.len().clamp(3, SHUT) && chosen && !self.came.load(std::sync::atomic::Ordering::Relaxed) {
+                                let port = way.server.tcp_port(way.protocol).unwrap_or_default();
+                                self.count(&way.protocol, &other(format!("the hop before it closes port {port}. Choose another protocol, OSSH for one")));
+                                return None;
+                            }
+                        }
                     },
                 }
             }
@@ -625,6 +681,7 @@ impl Tunnel {
                 search.open.lock().unwrap().clear();
                 let tried = std::mem::take(&mut *search.failed.lock().unwrap()).0;
                 (search.place.log)(2, format!("Psiphon: connected by {} in {:.1} s, {tried} others tried", found.way, began.elapsed().as_secs_f32()));
+                search.came.store(true, std::sync::atomic::Ordering::Relaxed);
                 search.keep(&found);
                 tell.send_replace(Some(found.mux.clone()));
                 let to = found.way.edge.as_ref().map(|(ip, _)| *ip).or_else(|| found.way.server.ip.parse().ok());

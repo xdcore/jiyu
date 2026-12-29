@@ -476,7 +476,7 @@ pub fn tunnel() -> i32 {
         let mut line = String::new();
         stdin.read_line(&mut line).await.map_err(|e| e.to_string())?;
         let plan: Plan = serde_json::from_str(&line).map_err(|e| e.to_string())?;
-        jiyu_net::dns::set_hosts(&plan.settings);
+        jiyu_net::dns::set(&plan.settings);
         jiyu_net::congestion::set(&plan.settings);
         let mut byte = [0];
         let unwanted = stdin.read(&mut byte);

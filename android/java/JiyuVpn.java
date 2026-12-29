@@ -95,6 +95,11 @@ public final class JiyuVpn extends VpnService {
         return !config.isEmpty() && (proxyOnly(config) || prepare(context) == null) && start(context, config);
     }
 
+    /** What Jiyu's notifications are written on, in white or in black: Android sees to that. */
+    static int paper(Context context) {
+        return context.getSharedPreferences("jiyu", MODE_PRIVATE).getBoolean("dark", true) ? 0xff000000 : 0xffffffff;
+    }
+
     private Notification.Builder notification(String says) {
         int flags = PendingIntent.FLAG_IMMUTABLE;
         PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class), flags);
@@ -103,7 +108,7 @@ public final class JiyuVpn extends VpnService {
             new NotificationChannel(CHANNEL, "VPN", NotificationManager.IMPORTANCE_LOW));
         Notification.Builder notification = new Notification.Builder(this, CHANNEL)
             .setContentTitle(title.isEmpty() ? says : says + " to " + title).setOngoing(true).setOnlyAlertOnce(true)
-            .setShowWhen(false).setSmallIcon(R.drawable.status).setColor(0xff22d3ee).setContentIntent(open)
+            .setShowWhen(false).setSmallIcon(R.drawable.status).setColor(paper(this)).setColorized(true).setContentIntent(open)
             .addAction(new Notification.Action.Builder(null, "Disconnect", stop).build());
         // Android 12 holds one back for 10 s otherwise
         if (Build.VERSION.SDK_INT >= 31) notification.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);

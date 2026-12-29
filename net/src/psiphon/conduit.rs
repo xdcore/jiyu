@@ -353,7 +353,6 @@ pub(super) struct Volunteer {
 impl Finder {
     /// A stream to `server` that a volunteer's device carries.
     pub(super) async fn volunteer(self: &Arc<Self>, server: &Server, protocol: &str) -> io::Result<(Stream, Volunteer)> {
-        let udp = self.place.hop.here().ok_or_else(|| other("Conduit needs this device's own UDP"))?;
         let tactics = self.tactics.lock().unwrap().clone();
         let port = server.port(if protocol.ends_with("-OSSH") { "inproxyosshport" } else { "inproxysshport" }).ok_or_else(|| other("the server says no port for it"))?;
         let entry = server.signed.as_ref().and_then(|e| packed(e)).ok_or_else(|| other("the server's entry is not signed"))?;
@@ -366,8 +365,11 @@ impl Finder {
         let offering = async {
             let names = tactics.texts("InproxySTUNServerAddresses");
             let servers = self.stun(&names).await;
-            // a server of a network of its own is a test's
-            Offer::make(udp, &servers, server.ip.parse().is_ok_and(|ip| webrtc::private(&ip))).await
+            match self.place.hop.here() {
+                // a server of a network of its own is a test's
+                Some(udp) => Offer::make(udp, &servers, server.ip.parse().is_ok_and(|ip| webrtc::private(&ip))).await,
+                None => Offer::through(&self.place.hop, &servers).await,
+            }
         };
         let (begun, offer) = tokio::join!(self.broker(spec), offering);
         let (begun, offer) = (begun?, offer?);

@@ -1,4 +1,4 @@
-//! Settings > DNS > Hosts, of both apps: rows of a name and its address (jiyu_net::dns::set_hosts).
+//! Settings > DNS > Hosts, of both apps: rows of a name and its address (jiyu_net::dns::set).
 
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 

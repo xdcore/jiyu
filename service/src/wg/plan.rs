@@ -121,7 +121,7 @@ fn cidr(text: &str) -> Option<(IpAddr, u8)> {
 /// Compile the connection settings and routing policy before opening sockets.
 pub fn plan(start: &AdminBgStartRequest) -> Result<Plan, String> {
     let s: Value = serde_json::from_str(&start.settings_json).map_err(|e| format!("settings: {e}"))?;
-    jiyu_net::dns::set_hosts(&s);
+    jiyu_net::dns::set(&s);
     jiyu_net::congestion::set(&s);
     let tun = bool_of(&s, "enable-tun") && !start.proxy_only;
     let router = tun && bool_of(&s, "router-mode");

@@ -1,5 +1,5 @@
 //! The scan for a CDN's edges that Psiphon gets through, on the page of both apps: under the SNI that is set there, into the
-//! list of IPs to connect through.
+//! list of IPs to connect through. And what else the page has for the protocol picked.
 
 use jiyu_net::{argo, psiphon};
 use serde_json::Value;
@@ -40,6 +40,20 @@ pub fn bind(ui: &AppWindow, settings: impl Fn() -> Value + 'static) {
         }
     });
     ui.on_psiphon_scan_stop(move || drop(running.borrow_mut().take()));
+}
+
+/// What the protocol picked has to choose: its ports, after Auto, with `port` the one, and whether a name.
+pub fn show_choices(ui: &AppWindow, protocol: &str, port: u16) {
+    let ports = psiphon::ports(protocol);
+    let labels = ports.iter().map(|(port, n)| format!("{port}  ({n} server{})", if *n == 1 { "" } else { "s" }).into());
+    ui.set_psiphon_port_labels(ModelRc::new(VecModel::from_iter(std::iter::once(SharedString::from("Auto")).chain(labels))));
+    ui.set_psiphon_takes_name(psiphon::takes_name(protocol));
+    ui.set_psiphon_port(ports.iter().position(|p| p.0 == port).map_or(0, |i| i as i32 + 1));
+}
+
+/// The port picked there; 0 is Auto.
+pub fn port(ui: &AppWindow, protocol: &str) -> u16 {
+    usize::try_from(ui.get_psiphon_port() - 1).ok().and_then(|i| psiphon::ports(protocol).get(i)).map_or(0, |p| p.0)
 }
 
 fn note(ui: &AppWindow, text: &str, failed: bool) {

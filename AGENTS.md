@@ -11,7 +11,7 @@ app, its Go core and Psiphon went in December 2026. Talk to the owner in Persian
 
 ## Jiyu
 
-UI in English only, blue/black neon theme. `cargo build` with `~/.cargo/bin` on the PATH. Crates:
+UI in English only. Its look is the system's, dark or light and in its colour, and black (AMOLED) and white without one (`src/look.rs`). `cargo build` with `~/.cargo/bin` on the PATH. Crates:
 
 - `src/`, `ui/app.slint`: the Linux app. Android compiles the same `AppWindow`.
   At a login it comes up before the panel does: the tray waits for the panel's watcher (`panel` in `main.rs`; Slint gives up on it
@@ -55,6 +55,14 @@ is an error that names it.
 - `tun.rs`: the listener is on a second TUN in a network namespace of its own (`apart`), as a host firewall such as ufw drops
   connections into the first. `redirect.rs`: this host's own TCP never enters the TUN, an nftables rule sends it over `lo` to a
   listener on 127.0.0.1 (as sing-box's auto_redirect); the TUN's way is left for what the host forwards and where that rule is refused.
+- `direct.rs`: what a rule sends direct goes by the kernel's routes, past the engine. nftables counts it for Home, and the connection tracking,
+  by a mark of ours, says each connection's bytes for the Traffic page.
+- A proxy's server may go by the name it reads in a hello instead of the address it is told (Xray's sniffing with `destOverride`; all of
+  Argo's do, in TLS and HTTP, not in QUIC), so to its own DNS (a leak) or, where the name is made up, to another site. It reads one TLS
+  record: `fragment::in_two` puts the name in the second, at no cost in time. `relay::relay` does so for the apps (Settings > DNS, Sites by Remote DNS
+  alone, `dns::remote_only`), `chain::inside` for a hop in another (Settings > Chain; it also takes the user's own tricks off there, which are
+  for a filter). Test: `against.sh behind_a_proxy`. Argo's servers also refuse ports 22, 23 and 80, and Vercel's two usual addresses
+  (`argo::instead`).
 - The kill switch works with direct rules through its nft sets `direct4`/`direct6`, filled while the engine runs.
 
 ### The shared code, `net/src/`
@@ -112,10 +120,13 @@ is an error that names it.
   ways (`SEND=8`), and on one that loses (`LOSS=1%`).
 - Psiphon: `psiphon.rs` searches (a server for each protocol in turn, 10 a second, those through the CDN 2 s later, what worked
   before first; what is learned in the data folder's `psiphon/`: `servers`, `worked.json`), then SSH (`ssh.rs`, hidden, with
-  `Keep::psiphon`: its servers cap a new channel's window at 128 KB, and close one whose client half-closes). `entry.rs`: the signed list
-  and what an entry says. `meek.rs`: SSH in requests, which the server takes one after another: through a CDN one waits there
+  `Keep::psiphon`: its servers cap a new channel's window at 128 KB, and close one whose client half-closes). An upload is kept short of the wire, or a page beside it waits 2.3 s for 1 (100 ms, 4 Mbit up): little in the kernel
+  (`roam::little_waits`), in SSH (`Keep::waiting`) and between two hops of a chain (`BETWEEN`), all three or none is of use. `entry.rs`: the signed list
+  and what an entry says. A server has one port for each protocol, so a port that is picked (`ports`: OSSH and QUIC-OSSH alone have several) is a choice of
+  servers; a name is asked for only where a filter sees it (`takes_name`), as no server goes by it. `meek.rs`: SSH in requests, which the server takes one after another: through a CDN one waits there
   while another is answered, never more, as two on their way may change places; a broken connection's are asked again from the byte that
-  came (`Range`). `conduit.rs`: by a volunteer's device, which a broker finds. `tactics.rs`: which protocols its servers say get
+  came (`Range`). `conduit.rs`: by a volunteer's device, which a broker finds; behind a hop with UDP too, only when
+  picked (`Offer::through`, as a hard NAT). `tactics.rs`: which protocols its servers say get
   through here, which names, which brokers; new ones come with every handshake, the first are built in.
 - `psiphon/edges.rs`, the CDN scanner, of a connect and of the page (`scan`, `src/edges.rs`: a real tunnel through each address, until 20
   work). `CDNS`: Akamai, which most fronted servers are behind, Fastly, and Cloudflare with one, each with its official ranges. An edge of
@@ -143,7 +154,7 @@ is an error that names it.
   apps' side: no pace, no small windows), `Far` or `Careful`. Test a change with `service/tests/stack.sh`, both `apps` and `lines`, the vendored
   crate's own 428 tests from a copy with their dev-dependencies, and `stack::tests::no_packet_breaks_it` with other seeds.
 - DNS: `dns.rs`, the user's two servers, the address says the way (UDP, `tcp://`, `tls://`, `quic://`, `https://`, `h3://`, `local`, `dhcp://`), that
-  way alone, each question sent once. `fake_dns.rs`. Hosts (Settings > DNS) is a static of each process, `dns::set_hosts`, before every
+  way alone, each question sent once. `fake_dns.rs`. Hosts (Settings > DNS) is a static of each process, `dns::set`, before every
   server: `Client::ask` and `answered` look there first, `dns::system` in the place of `lookup_host`, and a chain, which leaves names to
   its server, sends the address of one that is there. A name is itself alone, `*.name` those under it. A new place that looks a name up
   goes by one of these. MHR takes names only, so not Hosts.
@@ -185,7 +196,9 @@ is an error that names it.
   listener, a stream of Android's engine), whichever profile, and an error while there is none; under MHR it takes the certificates of this
   install's own CA too (`own_ca`). An app's own sockets are past the tunnel otherwise
   (`argo::past_tunnel`).
-- `import/`: share links, base64 lists, Clash, Xray and sing-box JSON, WireGuard and OpenVPN files, to one JSON.
+- `import/`: share links, base64 lists, Clash, Xray and sing-box JSON, WireGuard and OpenVPN files, to one JSON. A list of whole configs, as panels
+  answer v2rayNG with, is read as Hiddify does: each has tags of its own, its server the name of its `remarks`. What cannot be read is left out.
+- `pool::rests`: the app's allocator gives back what it took, as the window rests most of its time; without it each URL test left 5 MB and more.
 
 The page a config is edited on is `src/configs.rs` (each protocol's fields, a test asks the engine to take every one) and
 `src/form.rs` (a draft till Save), of both apps: a new option of a protocol goes in its list there.
@@ -240,6 +253,7 @@ good for an hour from its first use. Never look for it, or for a key, in Jiyu's 
 - Against Xray: `against_xray`, `vless_against_xray` in `net/src/relay.rs`. A real TUN: `unshare -rn <jiyu-service's test binary>
   --ignored real_tun`. Argo live: `cargo test -p jiyu-net argo_live -- --ignored --nocapture`, with `PAST_TUNNEL=1` past a running VPN,
   `SPOOF='{"enabled":true,"mode":"ttl","domain":"www.speedtest.net"}'` through the spoof.
+  A chain on the internet as a SOCKS proxy, to measure: `net/examples/chain.rs`.
   A subscription's real servers: `links_for_the_engine` (`net/src/import/v2ray.rs`), then `live` in `wg/proxy.rs`.
 
 ## Features, and where they are
@@ -248,16 +262,19 @@ Android's side of each is the file of the same name in `android/src/`.
 
 | Feature | Where |
 |---|---|
-| DNS: only the user's two servers | `net/src/dns.rs` |
+| The look: theme and colour of the system or of the user's choice, the logo with them: window, panel, dock (`~/.local/share/icons`), Android's themed icon | `src/look.rs` (both apps), `Theme` in `ui/app.slint`, `android/res/drawable/icon.xml` |
+| Fonts of our own, the system's for what they lack; the lion and sun on Iran's flag | `src/fonts.rs` (both apps), `assets/fonts/make.py` |
+| Who a subscription is asked for as: Jiyu, v2rayNG, v2rayN, Hiddify, sing-box or the user's own | `fetch::AGENTS`, `src/agents.rs` (both apps) |
+| DNS: only the user's two servers, for a proxy's server too | `net/src/dns.rs`, `relay::relay` |
 | Hosts: names with addresses of the user's, before any server, for fetches too | `net/src/dns.rs`, `src/hosts.rs` (the page, both apps) |
 | Net tools: DNS, TCP, HTTP and ping, Direct or Proxy | `net/src/tools.rs`, `src/tools.rs` (the page, both apps) |
 | BBR: a loss does not slow what TCP sends | `net/src/congestion.rs`, `service/src/wg/net.rs` |
 | Fewer ACKs: a download by TCP leaves the upload free, in every protocol | `net/src/roam.rs`, `net/src/acks.rs` |
 | UDP noise (stored as `wireguard-noise`; `stun` in a new install), the only noise source: WireGuard, WARP, the QUIC protocols, mKCP, OpenVPN; not AmneziaWG, DNS or Psiphon | `net/src/noise.rs` |
 | An idle or slept-through tunnel made again, noise before every handshake | `net/src/warp_link.rs`, `service/src/wg/tunnel.rs` |
-| Chain hops (Psiphon, Tor, WARP, Proton, Argo, Config; the unblocker also Fragment), built-ins WARP, Psiphon, Tor, Proton, MHR, Fragment, DNSTT, Argo | `net/src/chain.rs`; `src/store.rs` `Chain` (the Config hop is the config picked last under Mine), `src/argo.rs` `BUILTINS` |
+| Chain (Settings > Chain): hops (Psiphon, Tor, WARP, Proton, Argo, Config; the unblocker also Fragment), built-ins WARP, Psiphon, Tor, Proton, MHR, Fragment, DNSTT, Argo | `net/src/chain.rs`; `src/store.rs` `Chain` (the Config hop is the config picked last under Mine), `src/argo.rs` `BUILTINS` |
 | Fingerprint for every handshake: Chrome 114 to 155, Firefox 102 to 148; Auto is this system's browser; a name gone since is Auto | `net/src/tls.rs`, `src/utls.rs` (the page, both apps) |
-| Psiphon: options, servers by country and protocol (rows as Proton's), tests, an SNI and IPs of the user's for the CDN, the scan of a CDN | `net/src/psiphon.rs`, `src/psiphon.rs`; `src/countries.rs`, `src/edges.rs` (both apps) |
+| Psiphon: options (region, protocol, its port, the SNI), servers by country and protocol (rows as Proton's), tests, IPs of the user's for the CDN, the scan of a CDN | `net/src/psiphon.rs`, `src/psiphon.rs`; `src/countries.rs`, `src/edges.rs` (both apps) |
 | Tor: the kind of bridge, bridges of the user's, new ones from its service, the exit's country | `net/src/tor.rs`, `src/tor.rs` (the page, both apps) |
 | Proton VPN: SRP login, CAPTCHA, 2FA, server list (cached) with loads and scores (`apply_status`, after ProtonVPN/proton-vpn-binary-status), Test, Smart location, WireGuard UDP/TCP/TLS, secrets sealed (Android Keystore); on Android a new login speaks as Proton's Android app with the phone's real details and can make a guest account, desktops stay its Windows app | `src/proton.rs` (account in its own owner-only `proton.json`), `src/proton_api.rs`, `src/captcha.rs` (WebKitGTK's window in a process of its own), `net/src/proton.rs` |
 | TLS tricks: ClientHello fragment (tiny records, or method SNI cut) and TCP segment fragment, apart, each with a max split; presets; ECH for Argo | `net/src/fragment.rs`, `src/tricks.rs`, `net/src/ech.rs` |
@@ -267,7 +284,7 @@ Android's side of each is the file of the same name in `android/src/`.
 | Kill switch (nftables, the app and the engine exempt by cgroup) and TCP terminate on connect | `service/src/killswitch.rs`, `wg/terminate.rs` |
 | Kill switch on Android: the system's Always-on VPN with its block, which exempts Jiyu's own sockets, so direct rules work; `addDisallowedApplication` for another app would cut it off | `android/java/JiyuVpn.java` (`killSwitch`, `onStartCommand`) |
 | Download route of subscriptions, server lists and Proton's API: direct, proxy (the connection that runs), fragment, WARP, Tor, DNSTT, MHR | `net/src/fetch.rs` |
-| Traffic: the connections each second, with program and pid, domain, direct / proxy / block | `service/src/wg/api.rs`, `src/main.rs` |
+| Traffic: the connections each second, with program and pid, domain, direct / proxy / block | `service/src/wg/api.rs`, `direct.rs`, `src/main.rs` |
 | `jiyu open`: a tunnel for a program's tests, by a password good for an hour, with the time left and Revoke on the Inbound page; Linux alone | `src/agent.rs` |
 | URL test of Home and the config list, only on a tap | `net/src/url_test.rs`, `src/url_test.rs` |
 | DNSTT: DNS tunnels, a config for each protocol from a link or by hand (in `dns_tunnels.json`), spread over 1, 8, 12 or 16 resolvers; the resolver scanner (Global, a file, by hand; test domain, speed limit) and bank, saved as txt for other apps | `net/src/dnstt.rs`, `slipstream.rs`, `soar.rs`, `masterdns.rs`, `tunnel_links.rs`, `net/src/resolvers.rs`; `src/tunnels.rs`, `src/resolvers.rs` (the page, both apps) |

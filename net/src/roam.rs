@@ -2,11 +2,13 @@
 //! for that one's, so a connection moved to another thread is wholly that thread's. And the switch Fewer ACKs of Settings > Inbound:
 //! a download's acknowledgements leave a slow line's upload free (`Pace`).
 
+use crate::mhr::Dial;
 use std::io::{self, IoSlice};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::runtime::{Handle, Id};
 use tokio::time::{Instant, Sleep};
@@ -68,18 +70,25 @@ pub struct Roaming {
     /// the runtime it is on; None: it stays where it was made
     home: Option<Id>,
     pace: Option<Box<Pace>>,
+    /// no socket but memory, in the place of all that: a stream into another hop of a chain
+    near: Option<DuplexStream>,
 }
 
 impl Roaming {
     /// `stream`, of the runtime this is called on.
     pub fn new(stream: TcpStream) -> Roaming {
-        Roaming { stream: Some(stream), home: Some(Handle::current().id()), pace: None }
+        Roaming { stream: Some(stream), home: Some(Handle::current().id()), pace: None, near: None }
     }
 
     /// One that stays on its runtime till `roams`: the tasks of two threads may each have a half of it (Proton's TCP), which would take
     /// it from each other for ever.
     pub fn still(stream: TcpStream) -> Roaming {
-        Roaming { stream: Some(stream), home: None, pace: None }
+        Roaming { stream: Some(stream), home: None, pace: None, near: None }
+    }
+
+    /// The near end of a stream of this process's own, which goes anywhere as it is.
+    pub fn near(stream: DuplexStream) -> Roaming {
+        Roaming { stream: None, home: None, pace: None, near: Some(stream) }
     }
 
     /// The same over the network, whose reads are as the switch Fewer ACKs says.
@@ -119,6 +128,9 @@ impl std::os::fd::AsRawFd for Roaming {
 
 impl AsyncRead for Roaming {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        if let Some(near) = &mut self.near {
+            return Pin::new(near).poll_read(cx, buf);
+        }
         self.as_mut().here()?;
         let Roaming { stream: Some(stream), pace, .. } = self.get_mut() else { return Poll::Pending };
         let Some(pace) = pace else { return Pin::new(stream).poll_read(cx, buf) };
@@ -142,11 +154,17 @@ impl AsyncRead for Roaming {
 }
 
 impl AsyncWrite for Roaming {
-    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        if let Some(near) = &mut self.near {
+            return Pin::new(near).poll_write(cx, buf);
+        }
         self.here()?.poll_write(cx, buf)
     }
 
-    fn poll_write_vectored(self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[IoSlice<'_>]) -> Poll<io::Result<usize>> {
+    fn poll_write_vectored(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[IoSlice<'_>]) -> Poll<io::Result<usize>> {
+        if let Some(near) = &mut self.near {
+            return Pin::new(near).poll_write_vectored(cx, bufs);
+        }
         self.here()?.poll_write_vectored(cx, bufs)
     }
 
@@ -154,13 +172,38 @@ impl AsyncWrite for Roaming {
         true
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Some(near) = &mut self.near {
+            return Pin::new(near).poll_flush(cx);
+        }
         self.here()?.poll_flush(cx)
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Some(near) = &mut self.near {
+            return Pin::new(near).poll_shutdown(cx);
+        }
         self.here()?.poll_shutdown(cx)
     }
+}
+
+/// Little of what `dial`'s streams send waits in the kernel, where nothing can go before it any more: for one that carries many
+/// connections at once, where an upload's bytes would be before another's question.
+pub fn little_waits(dial: Dial) -> Dial {
+    Arc::new(move |to| {
+        let stream = dial(to);
+        Box::pin(async move {
+            let stream = stream.await?;
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if let Some(tcp) = &stream.stream {
+                use std::os::fd::AsRawFd;
+                let least: libc::c_int = 16 << 10;
+                // SAFETY: setsockopt with an int
+                unsafe { libc::setsockopt(tcp.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_NOTSENT_LOWAT, (&raw const least).cast(), 4) };
+            }
+            Ok(stream)
+        })
+    })
 }
 
 #[cfg(test)]
@@ -228,6 +271,25 @@ mod tests {
         });
         server.join().unwrap();
         assert!(got == sent, "{} of {}", got.len(), sent.len());
+    }
+
+    /// One between two hops: all that was said before its end arrives, and the answer after it.
+    #[tokio::test]
+    async fn a_near_stream_ends_one_way_at_a_time() {
+        let (near, mut far) = tokio::io::duplex(1000);
+        let mut near = Roaming::near(near);
+        let server = tokio::spawn(async move {
+            let mut got = vec![];
+            far.read_to_end(&mut got).await.unwrap();
+            far.write_all(&got).await.unwrap();
+        });
+        let said: Vec<u8> = (0..900u32).map(|i| i as u8).collect();
+        near.write_all(&said).await.unwrap();
+        near.shutdown().await.unwrap();
+        let mut back = vec![];
+        near.read_to_end(&mut back).await.unwrap();
+        assert_eq!(back, said);
+        server.await.unwrap();
     }
 
     /// Its halves on two threads at once, as Proton's TCP has them: neither takes the socket from the other.

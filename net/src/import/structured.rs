@@ -15,8 +15,10 @@ pub(super) fn document(input: &str) -> Result<Option<Value>, String> {
     if !looks_structured || input.lines().find(|line| !line.trim().is_empty() && !line.trim().starts_with('#')).is_some_and(|s| s.contains("://") && !s.contains(": ")) {
         return Ok(None);
     }
-    if let Ok(value) = serde_json::from_str(&remove_comments(input)) {
-        return Ok(Some(value));
+    let plain = remove_comments(input);
+    // one, or some lists after another
+    if let Ok(mut all) = serde_json::Deserializer::from_str(&plain).into_iter().collect::<Result<Vec<Value>, _>>() && !all.is_empty() {
+        return Ok(Some(if all.len() == 1 { all.remove(0) } else { all.into_iter().flat_map(|v| if let Value::Array(v) = v { v } else { vec![v] }).collect() }));
     }
     if input.len() > 4 << 20 {
         return Err("The YAML profile exceeds 4 MiB.".into());
@@ -64,26 +66,47 @@ fn remove_comments(input: &str) -> String {
     out
 }
 
+/// A config, or a list of them: of proxies, of links, or of whole configs, as panels answer v2rayNG with one of Xray's for each server.
+/// What cannot be read is left out; Err: nothing could.
 pub(super) fn parse(value: Value) -> Result<Profile, String> {
-    let mut result = Profile::default();
-    match value {
-        Value::Array(values) => {
-            for value in values {
-                result.extend(parse_object(value)?)?;
-            }
+    let Value::Array(values) = value else { return parse_object(value) };
+    let (mut read, mut error) = (Vec::new(), None);
+    for value in values {
+        let whole = value["outbounds"].is_array() || value["endpoints"].is_array() || value["proxies"].is_array();
+        match if let Value::String(links) = &value { link::parse(links) } else { parse_object(value) } {
+            Ok(profile) => read.push((whole, profile)),
+            Err(e) => { error.get_or_insert(e); }
         }
-        value => result = parse_object(value)?,
     }
+    // beside the servers' own configs there is often one of them all ("Automatic"), where they have no names
+    let same = |o: &Value| { let mut o = o.clone(); o["tag"] = Value::Null; o.to_string() };
+    let unnamed = |o: &Value| o["tag"].as_str().and_then(|t| t.strip_prefix("proxy")).is_some_and(|n| n.trim_start_matches('-').bytes().all(|b| b.is_ascii_digit()));
+    let named: HashSet<_> = read.iter().flat_map(|(_, p)| &p.outbounds).filter(|o| !unnamed(o)).map(same).collect();
+    let (mut result, mut taken) = (Profile::default(), HashSet::new());
+    for (whole, mut profile) in read {
+        if whole {
+            let through: HashSet<_> = profile.outbounds.iter().map(|o| text(&o["detour"])).collect();
+            profile.outbounds.retain(|o| if matches!(o["type"].as_str(), Some("direct" | "block")) { through.contains(&text(&o["tag"])) } else { !unnamed(o) || !named.contains(&same(o)) });
+            // a tag is its own config's, and so is what goes through it
+            avoid_existing_tags(&mut taken, &mut profile);
+        }
+        result.extend(profile)?;
+    }
+    if result.is_empty() && let Some(e) = error { return Err(e) }
     Ok(result)
 }
 
 fn parse_object(value: Value) -> Result<Profile, String> {
-    let mut result = Profile::default();
+    let (mut result, mut error) = (Profile::default(), None);
     if let Some(proxies) = value.get("proxies") {
         for proxy in proxies.as_array().ok_or("Clash proxies must be a list.")? {
             if proxy["type"].as_str().is_some_and(crate::proxy::removed) { continue; }
-            result.push(clash(proxy)?)?;
+            match clash(proxy) {
+                Ok(out) => result.push(out)?,
+                Err(e) => { error.get_or_insert(e); }
+            }
         }
+        if result.is_empty() && let Some(e) = error { return Err(e) }
         if let Some(groups) = value.get("proxy-groups") {
             for group in groups.as_array().ok_or("Clash proxy groups must be a list.")? {
                 let Some(members) = group["proxies"].as_array() else { continue };
@@ -114,8 +137,9 @@ fn parse_object(value: Value) -> Result<Profile, String> {
             let items = value[key].as_array().ok_or_else(|| format!("{key} must be a list."))?;
             for item in items {
                 if item.get("protocol").is_some() {
-                    if let Some(out) = xray(item, value["remarks"].as_str())? {
-                        result.push(out)?;
+                    match xray(item, value["remarks"].as_str()) {
+                        Ok(out) => out.map_or(Ok(()), |out| result.push(out))?,
+                        Err(e) => { error.get_or_insert(e); }
                     }
                 } else {
                     let item = wireguard::normalize(item.clone())?;
@@ -130,12 +154,23 @@ fn parse_object(value: Value) -> Result<Profile, String> {
                 }
             }
         }
+        if result.is_empty() && let Some(e) = error { return Err(e) }
+        if let Some(name) = value["remarks"].as_str().map(str::trim).filter(|n| !n.is_empty()) { name_server(&mut result, name); }
     } else if value.get("protocol").is_some() {
         if let Some(item) = xray(&value, None)? { result.push(item)?; }
     } else {
         result.push(wireguard::normalize(value)?)?;
     }
     Ok(result)
+}
+
+/// The name of a config of Xray's is its server's, when it has one alone; what that one goes through keeps its own.
+fn name_server(config: &mut Profile, name: &str) {
+    let through: HashSet<_> = config.outbounds.iter().map(|o| text(&o["detour"])).collect();
+    let mut servers = config.outbounds.iter_mut().chain(&mut config.endpoints).filter(|o| crate::config::is_proxy(o) && !through.contains(&text(&o["tag"])));
+    if let (Some(server), None) = (servers.next(), servers.next()) {
+        server["tag"] = json!(name);
+    }
 }
 
 fn xray(item: &Value, remarks: Option<&str>) -> Result<Option<Value>, String> {
@@ -325,14 +360,13 @@ pub(super) fn number_duplicates<'a>(items: impl Iterator<Item = &'a mut Value>) 
     }
 }
 
-pub(super) fn avoid_existing_tags(existing: &Profile, next: &mut Profile) {
+/// Gives `next` tags of its own, beside those `taken`, which then has them too.
+pub(super) fn avoid_existing_tags(taken: &mut HashSet<String>, next: &mut Profile) {
     number_duplicates(next.endpoints.iter_mut().chain(&mut next.outbounds));
-    let mut taken: HashSet<_> = existing.endpoints.iter().chain(&existing.outbounds)
-        .map(|item| text(&item["tag"])).collect();
     let names: Vec<_> = next.endpoints.iter().chain(&next.outbounds).map(|v| text(&v["tag"])).collect();
     let conflicts: Vec<_> = names.into_iter().filter(|name| !taken.insert(name.clone())).collect();
     let renamed: HashMap<_, _> = conflicts.into_iter().map(|name| {
-        let tag = free_tag(&name, 2, &mut taken);
+        let tag = free_tag(&name, 2, taken);
         (name, tag)
     }).collect();
     next.ipv6 = next.ipv6.drain().map(|(tag, carries)| {

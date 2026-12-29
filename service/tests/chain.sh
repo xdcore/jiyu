@@ -24,7 +24,7 @@ svc=$!
 trap 'kill "$svc" 2>/dev/null || true; wait "$svc" || true; tail -12 /run/log' EXIT
 for i in {1..50}; do nc -z 127.0.0.1 18030 && break; sleep 0.1; done
 export CONFIG='{"outbounds":[{"type":"trojan","server":"127.0.0.1","server_port":38655,"password":"test"}]}'
-export SETTINGS='{"enable-tun":true,"chain-status":"unblocker","unblocker":{"mode":"fragment"},"remote-dns-address":"1.1.1.1","direct-dns-address":"1.1.1.1"}'
+export SETTINGS='{"enable-tun":true,"chain-status":"unblocker","unblocker":{"mode":"fragment"},"remote-dns-address":"1.1.1.1","direct-dns-address":"1.1.1.1","route-rule":{"rules":[{"enabled":true,"list_order":1,"name":"d","outbound":"direct","ip_cidr":["198.51.100.0/24"]}]}}'
 probe=target/debug/examples/probe
 "$probe" start
 ip link show tun-jiyu
@@ -43,7 +43,20 @@ with socket.create_server(('127.0.0.1',38655)) as server:
             assert app.recv(4,socket.MSG_WAITALL)==b'pong'
 print('Rust Chain TCP round trip OK')
 PY
+# what a rule sends direct goes by the kernel, which counts it, with its program
+python3 -c '
+import socket,time
+s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.connect(("198.51.100.9",9000))
+for _ in range(20): s.send(bytes(1000)); time.sleep(0.1)' & app=$!
+sleep 1
+"$probe" streams >/run/streams
+grep "connection: python3.* pid $app 198.51.100.9 direct" /run/streams
+wait $app
+"$probe" streams >/run/streams
+[ "$(sed -n 's/^total up \([0-9]*\) .*/\1/p' /run/streams)" -ge 20000 ]
+[ "$(cat /proc/sys/net/netfilter/nf_conntrack_acct)" = 1 ]
 "$probe" stop
+[ "$(cat /proc/sys/net/netfilter/nf_conntrack_acct)" = 0 ]
 if ip link show tun-jiyu 2>/dev/null; then exit 1; fi
 export SETTINGS='{"enable-tun":true,"chain-status":"unblocker","unblocker":{"mode":"invalid"}}'
 if "$probe" start; then exit 1; fi

@@ -110,6 +110,14 @@ impl Server {
         self.tcp_ports.iter().find(|p| p.0 == protocol).or(self.tcp_ports.first()).map(|p| p.1)
     }
 
+    /// The one port it has for a protocol that goes to its own address.
+    pub fn port_of(&self, protocol: &str) -> Option<u16> {
+        match protocol {
+            "QUIC-OSSH" => self.port("sshobfuscatedquicport").filter(|_| self.runs(protocol)),
+            _ => self.tcp_ports.iter().find(|p| p.0 == protocol).map(|p| p.1),
+        }
+    }
+
     /// The CDN in front of it, where there is one.
     pub fn cdn(&self) -> &'static Cdn {
         // a new one is taken for the one that most are behind
@@ -244,6 +252,7 @@ mod tests {
         let ports = [("OSSH", 443), ("TLS-OSSH", 8443), ("SHADOWSOCKS-OSSH", 554), ("UNFRONTED-MEEK-HTTPS-OSSH", 8443)];
         assert_eq!(s.tcp_ports, ports.map(|(p, port)| (p.to_string(), port)));
         assert!(s.runs("") && s.runs("QUIC-OSSH") && !s.runs("SSH"));
+        assert_eq!(["OSSH", "TLS-OSSH", "SSH", "QUIC-OSSH"].map(|p| s.port_of(p)), [Some(443), Some(8443), None, None]);
         assert_eq!((s.tcp_port("TLS-OSSH"), s.tcp_port("QUIC-OSSH")), (Some(8443), Some(443)));
         assert_eq!(servers[1].tcp_port(""), Some(22));
     }
@@ -262,6 +271,21 @@ mod tests {
         z.write_all(package.to_string().as_bytes()).unwrap();
         assert!(read_servers(&z.finish().unwrap()).unwrap_err().contains("sign"));
         assert!(read_servers(b"<html>").is_err());
+    }
+
+    #[test]
+    fn ports_are_of_the_protocols_that_have_several() {
+        let ossh = super::super::ports("OSSH");
+        assert!(ossh.len() > 10 && ossh.iter().any(|p| p.0 == 53) && ossh.is_sorted_by_key(|p| std::cmp::Reverse(p.1)), "{ossh:?}");
+        assert!(super::super::ports("QUIC-OSSH").len() > 5);
+        assert!(["", "SSH", "TLS-OSSH", "FRONTED-MEEK-OSSH", "INPROXY-WEBRTC-OSSH"].iter().all(|p| super::super::ports(p).is_empty()));
+    }
+
+    #[test]
+    fn a_name_is_for_those_where_a_filter_sees_it() {
+        let none: Vec<_> = PROTOCOLS.into_iter().filter(|p| !super::super::takes_name(p)).collect();
+        assert_eq!(none, ["SSH", "OSSH", "CONJURE-OSSH", "SHADOWSOCKS-OSSH", "FRONTED-MEEK-HTTP-OSSH", "FRONTED-MEEK-CDN-HTTP-OSSH", "QUIC-OSSH"]);
+        assert!(super::super::takes_name(""));
     }
 
     #[test]

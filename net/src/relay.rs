@@ -99,6 +99,11 @@ impl Client {
         }
     }
 
+    /// Whether its server may go by the name in a hello, instead of the address it is told, as Xray's do.
+    pub(crate) fn reads_names(&self) -> bool {
+        !matches!(self, Client::Other(p) if !p.tunnels())
+    }
+
     /// The longest datagram the servers take.
     pub(crate) fn datagram(&self) -> usize {
         match self {
@@ -142,8 +147,17 @@ async fn quiet(last: &Mutex<Instant>, idle: Duration) {
     }
 }
 
-/// A TCP connection carried both ways: `local`'s bytes to `target` through `outbound`, and back.
+/// A TCP connection carried both ways: `local`'s bytes to `target` through `outbound`, and back. It is an app's, whose site's name the
+/// server gets to read only where the user has it so (Settings > DNS).
 pub async fn relay<L>(client: &Client, outbound: &Outbound, target: &Target, local: L) -> io::Result<()>
+where
+    L: AsyncRead + AsyncWrite + Unpin,
+{
+    carry(client, outbound, target, local, client.reads_names() && crate::dns::remote_only()).await
+}
+
+/// `unread`: a hello goes in two records.
+pub(crate) async fn carry<L>(client: &Client, outbound: &Outbound, target: &Target, local: L, unread: bool) -> io::Result<()>
 where
     L: AsyncRead + AsyncWrite + Unpin,
 {
@@ -153,7 +167,11 @@ where
         _ => true,
     };
     let half_closed = if half_closes { HALF_CLOSED } else { NOT_HALF_CLOSED };
-    let (mut send, mut receive) = client.open(outbound, target, false).await?;
+    let elsewhere = match target {
+        Target::Ip(to) => (outbound.instead)(*to).map(Target::Ip),
+        _ => None,
+    };
+    let (mut send, mut receive) = client.open(outbound, elsewhere.as_ref().unwrap_or(target), false).await?;
     let (mut local_read, mut local_write) = tokio::io::split(local);
     let last = Mutex::new(Instant::now());
     let up = async {
@@ -161,6 +179,10 @@ where
         let mut first = tokio::time::timeout(FIRST, buf.fill(&mut local_read, SEND)).await.ok();
         if first.is_none() {
             send.request().await?;
+        } else if unread && let Some(hello) = crate::fragment::in_two(buf.bytes()) {
+            first = None;
+            send.send(&hello).await?;
+            buf.take(buf.len());
         }
         loop {
             let n = match first.take() {
@@ -225,9 +247,15 @@ pub async fn relay_udp(client: &Client, outbound: &Outbound, mut flow: UdpFlow, 
     let up = async {
         while let Some(datagram) = flow.datagrams.recv().await {
             *last.lock().unwrap() = Instant::now();
-            if datagram.len() <= client.datagram() {
-                send.send(&datagram).await?;
+            // all that are there go in one write
+            let mut next = Some(datagram);
+            while let Some(datagram) = next {
+                if datagram.len() <= client.datagram() {
+                    send.put(&datagram);
+                }
+                next = if send.has_room() { flow.datagrams.next() } else { None };
             }
+            send.request().await?;
         }
         Ok(())
     };

@@ -1,4 +1,5 @@
 mod agent;
+mod agents;
 mod argo;
 mod captcha;
 mod configs;
@@ -6,9 +7,11 @@ mod core;
 mod countries;
 mod edges;
 mod fetch;
+mod fonts;
 mod form;
 mod hosts;
 mod logs;
+mod look;
 mod mhr_ca;
 mod pings;
 mod profile;
@@ -95,11 +98,19 @@ fn main() -> Result<(), slint::PlatformError> {
     if let Some(code) = agent::command(&args[1..], &socket) {
         std::process::exit(code);
     }
+    jiyu_net::pool::rests();
     // two workers are plenty for a few gRPC streams and a download, not one per CPU
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio runtime");
     let _rt = rt.enter();
     // one Jiyu per user: a second start shows the first one's window and quits
     let Some(listener) = alone(&socket) else { return Ok(()) };
+    tokio::spawn(async {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            jiyu_net::pool::give_back(2 << 20);
+        }
+    });
+    fonts::own()?;
     let ui = AppWindow::new()?;
     ui.set_app_version(env!("CARGO_PKG_VERSION").into());
     ui.set_inbound_bbr_kernel(jiyu_net::congestion::kernel_has_bbr());
@@ -187,6 +198,19 @@ fn main() -> Result<(), slint::PlatformError> {
     // the rule the rule page shows, by its place in the list
     let current: Arc<Mutex<usize>> = Arc::default();
     show_settings(&ui, &settings.lock().unwrap());
+    ui.on_look_changed({
+        let weak = ui.as_weak();
+        move || look::changed(&weak.unwrap())
+    });
+    tokio::spawn({
+        let weak = ui.as_weak();
+        async move {
+            if let Err(e) = look::follow(weak.clone()).await {
+                eprintln!("the system's theme: {e}");
+                let _ = weak.upgrade_in_event_loop(|ui| ui.invoke_look());
+            }
+        }
+    });
     // debug builds: JIYU_OPEN=page[:section] (as app.slint numbers them) opens there, to screenshot a
     // page without clicking to it
     if cfg!(debug_assertions) {
@@ -194,6 +218,7 @@ fn main() -> Result<(), slint::PlatformError> {
         page.map(|p| ui.set_page(p));
         section.map(|s| ui.set_section(s));
     }
+    agents::bind(&ui);
     ui.set_route_labels(ModelRc::new(VecModel::from(profile::ROUTES.iter().map(|r| SharedString::from(r.1)).collect::<Vec<_>>())));
     show_profiles(&ui, &profiles.lock().unwrap());
 
@@ -361,6 +386,8 @@ fn main() -> Result<(), slint::PlatformError> {
             }
             // Psiphon's region filters its servers, its protocol which ones it can reach
             if psiphon_changed {
+                let (protocol, port) = { let s = settings.lock().unwrap(); (s.psiphon.protocol.clone(), s.psiphon.port) };
+                edges::show_choices(&ui, &protocol, port);
                 refresh_psiphon(&ui, &psiphon_state, &settings);
             }
             if region_changed {
@@ -487,7 +514,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let ui = weak.unwrap();
             // the dialog adds, or replaces the profile it edits
             let editing = usize::try_from(ui.get_editing()).ok();
-            let user_agent = ui.get_dialog_user_agent().to_string();
+            let user_agent = agents::read(&ui);
             let route = profile::ROUTES.get(ui.get_dialog_route() as usize).map_or("", |r| r.0).to_string();
             ui.set_add_error(if route.is_empty() { "Checking…".into() } else { "Checking… (a tunnel's route takes a while to come up)".into() });
             let settings = settings.lock().unwrap().clone();
@@ -566,7 +593,7 @@ fn main() -> Result<(), slint::PlatformError> {
             ui.set_dialog_name(item.name.as_str().into());
             // a subscription is edited as its link
             ui.set_dialog_content(if item.url.is_empty() { item.content.as_str() } else { item.url.as_str() }.into());
-            ui.set_dialog_user_agent(item.user_agent.as_str().into());
+            agents::show(&ui, &item.user_agent);
             ui.set_dialog_route(profile::ROUTES.iter().position(|r| r.0 == item.route).unwrap_or(0) as i32);
             ui.set_add_error("".into());
         }
@@ -886,6 +913,7 @@ async fn panel() -> zbus::Result<()> {
 fn tray(ui: &AppWindow) -> Result<(), slint::PlatformError> {
     let tray = Tray::new()?;
     tray.set_state(ui.get_state());
+    look::in_panel(&tray, ui);
     tray.on_dashboard({
         let weak = ui.as_weak();
         move || {
@@ -971,7 +999,7 @@ fn set_state(ui: &AppWindow, state: &str, text: &str) {
 
 /// What this process's own sockets and lookups go by.
 fn here(s: &store::Settings) {
-    jiyu_net::dns::set_hosts(&serde_json::json!({ "hosts": s.hosts }));
+    jiyu_net::dns::set(&serde_json::json!({ "hosts": s.hosts, "remote-dns-only": s.remote_dns_only }));
     jiyu_net::congestion::set(&serde_json::json!({ "bbr": s.inbound.bbr, "fewer-acks": s.inbound.fewer_acks }));
 }
 
@@ -1323,7 +1351,7 @@ fn show_settings(ui: &AppWindow, s: &store::Settings) {
     ui.set_argo_route(profile::ROUTES.iter().position(|r| r.0 == s.argo.fetch_route).unwrap_or(0) as i32);
     ui.set_region_labels(ModelRc::new(VecModel::from(REGIONS.iter().map(|r| SharedString::from(r.1)).collect::<Vec<_>>())));
     ui.set_argo_region(REGIONS.iter().position(|r| r.0 == s.region).unwrap_or(0) as i32);
-    ui.set_dark(s.dark);
+    look::show(ui, if s.theme.is_empty() && !s.dark { "light" } else { &s.theme }, &s.colour);
     ui.set_start_on_login(s.start_on_login);
     ui.set_url_test(s.url_test.as_str().into());
     let presets: Vec<SharedString> = URL_PRESETS.iter().map(|&u| u.into()).collect();
@@ -1344,6 +1372,7 @@ fn show_settings(ui: &AppWindow, s: &store::Settings) {
     ui.set_remote_dns(s.remote_dns.as_str().into());
     ui.set_direct_dns(s.direct_dns.as_str().into());
     ui.set_fake_dns(s.fake_dns);
+    ui.set_remote_only(s.remote_dns_only);
     let levels: Vec<SharedString> = NOISE_LEVELS.iter().map(|&l| l.into()).collect();
     ui.set_noise_levels(ModelRc::new(VecModel::from(levels)));
     hosts::show(ui, s.hosts.clone());
@@ -1430,7 +1459,8 @@ fn read_settings(ui: &AppWindow, s: &mut store::Settings) {
     s.mhr.worker_url = ui.get_mhr_worker().trim().to_string();
     s.mhr.front = ui.get_mhr_front().trim().to_string();
     s.mhr.server_names = lines(ui.get_mhr_names());
-    s.dark = ui.get_dark();
+    let (theme, colour) = look::read(ui);
+    (s.theme, s.colour) = (theme.into(), colour.into());
     s.start_on_login = ui.get_start_on_login();
     // a preset is the address itself; Custom is the field, which starts from the preset before it
     if let Some(&preset) = URL_PRESETS[..URL_PRESETS.len() - 1].get(ui.get_url_test_index() as usize) {
@@ -1441,6 +1471,7 @@ fn read_settings(ui: &AppWindow, s: &mut store::Settings) {
     s.remote_dns = ui.get_remote_dns().trim().to_string();
     s.direct_dns = ui.get_direct_dns().trim().to_string();
     s.fake_dns = ui.get_fake_dns();
+    s.remote_dns_only = ui.get_remote_only();
     s.hosts = hosts::read(ui);
     s.noise_level = NOISE_LEVELS.get(ui.get_noise_index() as usize).unwrap_or(&"off").to_string();
     s.noise_count = ui.get_noise_count().trim().to_string();
@@ -1609,6 +1640,7 @@ fn show_warp_psiphon(ui: &AppWindow, s: &store::Settings) {
     ui.set_psiphon_region(psiphon::REGIONS.iter().position(|r| r.0 == p.region).unwrap_or(0) as i32);
     ui.set_psiphon_protocol_labels(strings(std::iter::once("Auto").chain(psiphon::PROTOCOLS).map(psiphon::called).collect()));
     ui.set_psiphon_protocol(psiphon::PROTOCOLS.iter().position(|&x| x == p.protocol).map_or(0, |i| i as i32 + 1));
+    edges::show_choices(ui, &p.protocol, p.port);
     ui.set_psiphon_route(profile::ROUTES.iter().position(|r| r.0 == p.fetch_route).unwrap_or(0) as i32);
     tor::show(ui, &serde_json::to_value(&s.tor).unwrap_or_default(), &store::data_dir());
     ui.set_psiphon_edges(p.edges.as_str().into());
@@ -1646,6 +1678,7 @@ fn read_warp_psiphon(ui: &AppWindow, s: &mut store::Settings) {
     let p = &mut s.psiphon;
     p.region = psiphon::REGIONS.get(ui.get_psiphon_region() as usize).map_or("AUTO", |r| r.0).into();
     p.protocol = usize::try_from(ui.get_psiphon_protocol() - 1).ok().and_then(|i| psiphon::PROTOCOLS.get(i)).map_or("", |x| x).into();
+    p.port = edges::port(ui, &p.protocol);
     p.fetch_route = profile::ROUTES.get(ui.get_psiphon_route() as usize).map_or("", |r| r.0).into();
     p.edges = ui.get_psiphon_edges().trim().to_string();
     p.server_names = ui.get_psiphon_names().trim().to_string();
@@ -2217,9 +2250,10 @@ fn show_logs(ui: &AppWindow, logs: &logs::Shared) {
     }
 }
 
-/// Home's quick settings: the chain's hop, its modes, and what it does.
+/// Settings > Chain: its hop, the hop's modes, and what it does.
 fn show_chain(ui: &AppWindow, s: &store::Settings) {
     let labels = |l: &[(&str, &str)]| ModelRc::new(VecModel::from(l.iter().map(|x| SharedString::from(x.1)).collect::<Vec<_>>()));
+    ui.set_chain_cut(s.chain.cut);
     ui.set_chain_status_labels(labels(&store::CHAIN_STATUSES));
     ui.set_chain_status(store::CHAIN_STATUSES.iter().position(|x| x.0 == s.chain.status).unwrap_or(0) as i32);
     let modes = store::chain_modes(&s.chain.status);
@@ -2251,7 +2285,7 @@ fn show_chain(ui: &AppWindow, s: &store::Settings) {
 
 fn read_chain(ui: &AppWindow, s: &mut store::Settings) {
     let status = store::CHAIN_STATUSES.get(ui.get_chain_status() as usize).map_or("off", |x| x.0);
-    // the modes shown are the old hop's until Home shows the new one's
+    // the modes shown are the old hop's until the page shows the new one's
     if status == s.chain.status {
         if let Some(m) = store::chain_modes(status).get(ui.get_chain_mode() as usize) {
             match status {
@@ -2262,6 +2296,7 @@ fn read_chain(ui: &AppWindow, s: &mut store::Settings) {
         }
     }
     s.chain.status = status.into();
+    s.chain.cut = ui.get_chain_cut();
 }
 
 /// Settings > Proton's protocol, port, Stealth SNI and route.

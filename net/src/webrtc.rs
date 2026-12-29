@@ -148,6 +148,8 @@ pub(crate) struct Offer {
     /// the kinds of addresses in it: "host", "srflx"
     pub kinds: Vec<&'static str>,
     sockets: Vec<UdpSocket>,
+    /// a tunnel before it, which gives each address of theirs a socket of its own
+    through: Option<crate::chain::Hop>,
     identity: crate::tls::Identity,
     ufrag: String,
     pwd: String,
@@ -168,17 +170,8 @@ impl Offer {
     /// those too). `udp`: past a tunnel, if one is there.
     pub async fn make(udp: &crate::dns::Udp, servers: &[SocketAddr], all: bool) -> io::Result<Offer> {
         let anywhere: [SocketAddr; 2] = ["1.1.1.1:3478".parse().expect("one"), "[2606:4700:4700::1111]:3478".parse().expect("one")];
-        let (mut sockets, mut candidates, mut kinds) = (vec![], vec![], vec![]);
-        let mut add = |kind: &'static str, at: SocketAddr, n: usize| {
-            let weight = if kind == "host" { 126u32 } else { 100 };
-            let priority = (weight << 24) + ((65535 - n as u32) << 8) + 255;
-            let related = match (kind, at.is_ipv4()) { ("host", _) => "", (_, true) => " raddr 0.0.0.0 rport 9", (_, false) => " raddr :: rport 9" };
-            let line = format!("a=candidate:{} 1 udp {priority} {} {} typ {kind}{related}\r\n", crc32fast::hash(format!("{kind}{}", at.ip()).as_bytes()), at.ip(), at.port());
-            if !candidates.contains(&line) {
-                candidates.push(line);
-                if !kinds.contains(&kind) { kinds.push(kind) }
-            }
-        };
+        let (mut sockets, mut addresses) = (vec![], vec![]);
+        let mut add = |kind: &'static str, at: SocketAddr, n: usize| addresses.push((kind, at, n));
         for (n, to) in anywhere.into_iter().enumerate() {
             let Ok(socket) = udp(servers.iter().copied().find(|s| s.is_ipv4() == to.is_ipv4()).unwrap_or(to)) else { continue };
             crate::warp_link::roomy(&socket);
@@ -205,6 +198,35 @@ impl Offer {
         if sockets.is_empty() {
             return Err(other("this device has no network for UDP"));
         }
+        Offer::new(&addresses, nat, sockets, None)
+    }
+
+    /// The same behind a tunnel, whose address is what one of `servers` says of it: a port for each address it goes to, so the hard NAT.
+    pub async fn through(hop: &crate::chain::Hop, servers: &[SocketAddr]) -> io::Result<Offer> {
+        let mut asked: futures_util::stream::FuturesUnordered<_> = servers.iter().filter(|s| s.is_ipv4()).map(|&server| async move {
+            let (socket, peer) = hop.socket(server).ok()?;
+            reflexive(&socket, &[peer]).await.first().copied()
+        }).collect();
+        while let Some(seen) = futures_util::StreamExt::next(&mut asked).await {
+            if let Some(at) = seen {
+                return Offer::new(&[("srflx", at, 0)], Nat::Hard, vec![], Some(hop.clone()));
+            }
+        }
+        Err(other("no STUN server answers through the hop before it"))
+    }
+
+    fn new(addresses: &[(&'static str, SocketAddr, usize)], nat: Nat, sockets: Vec<UdpSocket>, through: Option<crate::chain::Hop>) -> io::Result<Offer> {
+        let (mut candidates, mut kinds) = (vec![], vec![]);
+        for &(kind, at, n) in addresses {
+            let weight = if kind == "host" { 126u32 } else { 100 };
+            let priority = (weight << 24) + ((65535 - n as u32) << 8) + 255;
+            let related = match (kind, at.is_ipv4()) { ("host", _) => "", (_, true) => " raddr 0.0.0.0 rport 9", (_, false) => " raddr :: rport 9" };
+            let line = format!("a=candidate:{} 1 udp {priority} {} {} typ {kind}{related}\r\n", crc32fast::hash(format!("{kind}{}", at.ip()).as_bytes()), at.ip(), at.port());
+            if !candidates.contains(&line) {
+                candidates.push(line);
+                if !kinds.contains(&kind) { kinds.push(kind) }
+            }
+        }
         let group = btls::ec::EcGroup::from_curve_name(btls::nid::Nid::X9_62_PRIME256V1).map_err(other)?;
         let key = btls::ec::EcKey::generate(&group).and_then(|k| k.private_key_to_der()).map_err(other)?;
         let identity = crate::tls::Identity::self_signed(&key)?;
@@ -217,7 +239,7 @@ impl Offer {
             candidates.concat(),
             fingerprint(&identity.cert)?,
         );
-        Ok(Offer { sdp, nat, kinds, sockets, identity, ufrag, pwd })
+        Ok(Offer { sdp, nat, kinds, sockets, through, identity, ufrag, pwd })
     }
 
     /// The channel, once it is open: `label` its name, and whether what is lost is sent again, all in its order.
@@ -446,7 +468,12 @@ impl Peer {
             began: now,
             heard: now,
         };
-        for to in std::mem::take(&mut peer.theirs.addresses) {
+        for mut to in std::mem::take(&mut peer.theirs.addresses) {
+            if let Some(hop) = &offer.through {
+                let Ok((socket, near)) = hop.socket(to) else { continue };
+                peer.sockets.push(socket);
+                to = near;
+            }
             peer.pair(to, now);
         }
         Ok(peer)
@@ -454,7 +481,8 @@ impl Peer {
 
     /// Checks an address of theirs, once.
     fn pair(&mut self, to: SocketAddr, now: Instant) {
-        let Some(socket) = self.sockets.iter().position(|s| s.local_addr().is_ok_and(|a| a.is_ipv4() == to.is_ipv4())) else { return };
+        // of a tunnel's, the last is this address' own
+        let Some(socket) = self.sockets.iter().rposition(|s| s.local_addr().is_ok_and(|a| a.is_ipv4() == to.is_ipv4())) else { return };
         if self.pairs.len() < 32 && !self.pairs.iter().any(|p| p.to == to) {
             let after = CHECK / 10 * self.pairs.iter().filter(|p| p.sent == 0).count() as u32;
             self.pairs.push(Pair { socket, to, id: random_bytes(12).try_into().expect("12 bytes"), next: now + after, sent: 0 });

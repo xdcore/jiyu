@@ -1,6 +1,6 @@
 [package]
 name = "jiyu-service"
-version = "1.0.2"
+version = "1.0.3"
 authors = ["XD", "Claude"]
 edition = "2024"
 

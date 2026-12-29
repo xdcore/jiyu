@@ -61,11 +61,11 @@ pub fn is_link(input: &str) -> bool {
     !input.contains('\n') && (input.starts_with("https://") || input.starts_with("http://"))
 }
 
-/// `mode`: the fetch route a subscription is downloaded by, with these settings, ready for it, and the app's folder.
-pub async fn import(input: String, mode: &str, settings: Value, data: &Path) -> Result<(String, Vec<Value>), String> {
+/// `agent`: who a subscription is asked for as, as a profile keeps it; `mode`: the fetch route it is downloaded by, with these settings, ready for it, and the app's folder.
+pub async fn import(input: String, agent: &str, mode: &str, settings: Value, data: &Path) -> Result<(String, Vec<Value>), String> {
     let input = input.trim();
     if is_link(input) {
-        let headers = [("user-agent", fetch::SUBSCRIPTION_AGENT.to_owned()), ("accept", "*/*".into())];
+        let headers = [("user-agent", fetch::agent(agent).to_owned()), ("accept", "*/*".into())];
         let name = fetch::ROUTES.iter().rev().find(|r| mode.starts_with(r.0)).map_or("Direct", |r| r.1);
         let route = fetch::Route::open(&settings, mode, &data.join("warp.json")).await.map_err(|e| format!("{name}: {e}"))?;
         let (status, _, body) = route.get(input, &headers, Duration::from_secs(30)).await
@@ -86,7 +86,6 @@ mod tests {
 
     #[test]
     fn panel_links_reach_the_engine() {
-        assert!(fetch::SUBSCRIPTION_AGENT.starts_with("Jiyu/"));
         let key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([1; 1184]);
         let link = format!("vless://b831381d-6324-4d53-ad4f-8cda48b30811@h.test:443?encryption=mlkem768x25519plus.native.0rtt.{key}&security=none&type=xhttp&headerType=none&path=%2Fpath&host=c.test&mode=stream-up&extra=%7B%22xPaddingBytes%22%3A%22100-1000%22%7D#A");
         let body = base64::engine::general_purpose::STANDARD.encode(format!("{link}\ntrojan://t@h.test:443#B"));
@@ -132,7 +131,7 @@ mod tests {
     #[ignore]
     async fn panel_response() {
         let input = std::fs::read_to_string(std::env::var("LINKS").unwrap()).unwrap();
-        let (_, list) = import(input, "", Value::Null, Path::new("")).await.unwrap();
+        let (_, list) = import(input, "", "", Value::Null, Path::new("")).await.unwrap();
         let mut xhttp = 0;
         for o in &list {
             if o["transport"]["type"] == "xhttp" {

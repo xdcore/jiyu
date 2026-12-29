@@ -636,6 +636,13 @@ where
     if (200..300).contains(&status) { Ok(body) } else { Err(format!("the server answered HTTP {status}")) }
 }
 
+/// Its servers refuse the two addresses that Vercel has its customers' own domains at, so none of those sites opens; each of Vercel's
+/// addresses serves all of them (2026-12-29).
+fn instead(to: SocketAddr) -> Option<SocketAddr> {
+    let refused = ["76.76.21.21", "216.198.79.1"].iter().any(|ip| to.ip() == ip.parse::<IpAddr>().expect("one"));
+    refused.then(|| SocketAddr::new([76, 76, 21, 22].into(), to.port()))
+}
+
 /// A session at a server: the tunnel.
 pub struct Session {
     conn: Conn,
@@ -658,7 +665,9 @@ impl Session {
             Transport::WebSocket { path: conn.ws_path.clone(), host, headers: conn.headers.clone(), early: None }
         };
         let client = Client::Vmess(vmess::Client::new(&conn.uuid, "none", false)?);
-        Ok(Session { client, way: Outbound::new(vec![SocketAddr::new(ip, conn.port)], Some(tls), transport, reach.dial.clone()), conn, hello: o.hello })
+        let mut way = Outbound::new(vec![SocketAddr::new(ip, conn.port)], Some(tls), transport, reach.dial.clone());
+        way.instead = instead;
+        Ok(Session { client, way, conn, hello: o.hello })
     }
 
     /// The tunnel's two parts, for what rides on it.

@@ -43,7 +43,7 @@ pub fn hops(content: &str) -> Result<Vec<Value>, String> {
     let mut hops = vec![(*first).clone()];
     loop {
         let through = text(hops.last().expect("one at least"), "detour").to_string();
-        if through.is_empty() || entries(&config).any(|(_, e)| text(e, "tag") == through && text(e, "type") == "direct") {
+        if through.is_empty() || entries(&config).any(|(_, e)| text(e, "tag") == through && text(e, "type") == "direct" && text(e, "detour").is_empty()) {
             return Ok(hops);
         }
         let next = all.iter().find(|e| text(e, "tag") == through).ok_or_else(|| format!("It goes through {through}, which is not in the profile"))?;
@@ -60,7 +60,8 @@ mod tests {
 
     #[test]
     fn a_config_and_what_it_goes_through() {
-        let profile = json!({"outbounds": [{"type": "direct", "tag": "d"}, {"type": "ss", "tag": "a", "detour": "b"}, {"type": "x", "tag": "e", "detour": "d"}, {"type": "x", "tag": "f", "detour": "gone"}],
+        let profile = json!({"outbounds": [{"type": "direct", "tag": "d"}, {"type": "ss", "tag": "a", "detour": "b"}, {"type": "x", "tag": "e", "detour": "d"}, {"type": "x", "tag": "f", "detour": "gone"},
+            {"type": "direct", "tag": "on", "detour": "b"}, {"type": "x", "tag": "g", "detour": "on"}],
             "endpoints": [{"type": "warp", "tag": "b", "detour": "c"}, {"type": "warp", "tag": "c"}]});
         let of = |list: &'static str, i: usize| single(&profile, list, &profile[list][i]);
         let tags = |config: Value| hops(&config.to_string()).map(|h| h.iter().map(|e| text(e, "tag").to_string()).collect::<Vec<_>>());
@@ -69,6 +70,7 @@ mod tests {
         assert_eq!(tags(of("endpoints", 1)).unwrap(), ["c"]);
         assert_eq!(tags(of("outbounds", 2)).unwrap(), ["e"], "through the direct outbound: straight");
         assert!(tags(of("outbounds", 3)).unwrap_err().contains("gone"), "never without its detour");
+        assert!(tags(of("outbounds", 5)).is_err(), "a direct outbound that goes on through another is no way straight");
         assert!(tags(profile.clone()).is_err(), "two of them");
         let turns = json!({"outbounds": [{"type": "x", "tag": "a", "detour": "b"}, {"type": "x", "tag": "b", "detour": "c"}, {"type": "x", "tag": "c", "detour": "b"}]});
         assert!(tags(turns).unwrap_err().contains("itself"));

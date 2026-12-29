@@ -131,6 +131,7 @@ pub(crate) fn show_chain(ui: &AppWindow, saved: &Value) {
 const INBOUND_MODES: &[&str] = &["proxy", "vpn"];
 
 pub(crate) fn show(ui: &AppWindow, value: &Value) {
+    crate::look::show(ui, value["theme"].as_str().unwrap_or_default(), value["colour"].as_str().unwrap_or_default());
     ui.set_inbound_mtu(number(&value["wireguard-mtu"]));
     ui.set_inbound_modes(labels(["Proxy only", "VPN"]));
     ui.set_inbound_mode_index(position(INBOUND_MODES, &value["inbound-mode"], 1));
@@ -147,6 +148,8 @@ pub(crate) fn show(ui: &AppWindow, value: &Value) {
     ui.set_inbound_lan(flag(&value["allow-connection-from-lan"]));
     ui.set_inbound_lan_port(value["lan-sharing-port"].as_u64().unwrap_or(12338).to_string().into());
     ui.set_fake_dns(flag(&value["enable-fake-dns"]));
+    ui.set_remote_only(value["remote-dns-only"] != false);
+    ui.set_chain_cut(value["chain-cut"] != false);
     ui.set_chain_status(CHAIN_STATUSES.iter().position(|p| value["chain-status"] == p.0).unwrap_or(0) as i32);
     let modes = chain_modes(value["chain-status"].as_str().unwrap_or("off"));
     let field = if ui.get_chain_status() == 1 { "extra-security" } else { "unblocker" };
@@ -260,6 +263,7 @@ pub(crate) fn show(ui: &AppWindow, value: &Value) {
     let p = was.as_ref().unwrap_or(p);
     ui.set_psiphon_region(REGIONS.iter().position(|r| Some(r.0) == p["region"].as_str()).unwrap_or_default() as i32);
     ui.set_psiphon_protocol(PROTOCOLS.iter().position(|&x| Some(x) == p["protocol"].as_str()).map_or(0, |i| i as i32 + 1));
+    crate::edges::show_choices(ui, p["protocol"].as_str().unwrap_or_default(), p["port"].as_u64().unwrap_or_default() as u16);
     ui.set_psiphon_route(route_index(p["route"].as_str().unwrap_or_default()));
     ui.set_psiphon_pinned(text(&p["server"]));
     ui.set_psiphon_edges(text(&p["edges"]));
@@ -279,6 +283,7 @@ pub(crate) fn snapshot(ui: &AppWindow) -> Value {
     let psiphon = json!({
         "region": REGIONS.get(ui.get_psiphon_region() as usize).map_or("AUTO", |r| r.0),
         "protocol": psiphon_protocol.unwrap_or_default(),
+        "port": crate::edges::port(ui, psiphon_protocol.unwrap_or_default()),
         "server": ui.get_psiphon_pinned().as_str(),
         "edges": ui.get_psiphon_edges().trim(),
         "server-names": ui.get_psiphon_names().trim(),
@@ -400,7 +405,11 @@ pub(crate) fn snapshot(ui: &AppWindow) -> Value {
         },
     });
     // apart: one more key overflows json!'s recursion
+    let (theme, colour) = crate::look::read(ui);
+    (settings["theme"], settings["colour"]) = (theme.into(), colour.into());
     settings["fewer-acks"] = ui.get_inbound_fewer_acks().into();
+    settings["remote-dns-only"] = ui.get_remote_only().into();
+    settings["chain-cut"] = ui.get_chain_cut().into();
     settings
 }
 

@@ -17,7 +17,7 @@ pub const MARK: u32 = 0x4a59;
 pub const TABLE: u32 = 0x4a59;
 /// ip rule priorities, before the main table's and apart from sing-tun's (9000 on)
 const PRIORITY: u32 = 8650;
-const NFT_TABLE: &str = "jiyu_engine";
+pub(super) const NFT_TABLE: &str = "jiyu_engine";
 /// The engine's DNS server, on the TUN: resolved asks it every name.
 pub const DNS_IP: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(172, 19, 0, 53));
 
@@ -33,7 +33,7 @@ pub(super) fn run(program: &str, args: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-fn nft(ruleset: &str) -> Result<(), String> {
+pub(super) fn nft(ruleset: &str) -> Result<(), String> {
     let mut child = Command::new("nft").args(["-f", "-"]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| format!("nft: {e}"))?;
     child.stdin.take().unwrap().write_all(ruleset.as_bytes()).map_err(|e| e.to_string())?;
     let output = child.wait_with_output().map_err(|e| e.to_string())?;
@@ -190,6 +190,7 @@ pub fn down() {
             }
         }
     }
+    super::direct::stop();
     let table = TABLE.to_string();
     for family in ["-4", "-6"] {
         for priority in [PRIORITY, PRIORITY + 1] {
@@ -233,7 +234,7 @@ const NLM_F_REPLACE: u16 = 0x100;
 const NLM_F_CREATE: u16 = 0x400;
 const NLMSG_ERROR: u16 = 2;
 
-fn attr(buf: &mut Vec<u8>, kind: u16, data: &[u8]) {
+pub(super) fn attr(buf: &mut Vec<u8>, kind: u16, data: &[u8]) {
     let len = 4 + data.len();
     buf.extend((len as u16).to_ne_bytes());
     buf.extend(kind.to_ne_bytes());

@@ -209,6 +209,11 @@ impl Receive {
     }
 }
 
+/// Whether a whole frame is at the start of `there`.
+pub(crate) fn whole(there: &[u8]) -> bool {
+    there.first_chunk::<2>().is_some_and(|h| there.len() >= 2 + (usize::from(h[0] & 0x3f) << 8 | usize::from(h[1])))
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

@@ -80,6 +80,20 @@ async fn step(step: &str, admin: &mut HiddifyAdminBgClient<tonic::service::inter
                 Err(e) => println!("no delay: {}", e.message()),
             }
         }
+        // what Home and the Traffic page show, each second, for SECONDS
+        "speeds" => {
+            let seconds = std::env::var("SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(8);
+            let mut info = core.get_system_info_stream(Empty {}).await.expect("the numbers").into_inner();
+            let mut list = core.connections_info(Empty {}).await.expect("the connections").into_inner();
+            for _ in 0..seconds {
+                let (Ok(Some(all)), Ok(Some(each))) = (info.message().await, list.message().await) else { break };
+                let (up, down) = each.items.iter().fold((0, 0), |sum, c| (sum.0 + c.upload_speed, sum.1 + c.download_speed));
+                for c in each.items.iter().filter(|c| c.kind == "direct") {
+                    println!("direct: {} pid {} {} up {} down {}", c.process, c.pid, c.host, c.upload, c.download);
+                }
+                println!("speed KB/s up {} down {}, of the connections up {} down {}", all.uplink / 1000, all.downlink / 1000, up / 1000, down / 1000);
+            }
+        }
         "stop" => {
             let began = Instant::now();
             let stopped = admin.stop(Empty {}).await.expect("stop").into_inner().message;

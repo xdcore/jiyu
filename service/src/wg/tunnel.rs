@@ -57,6 +57,8 @@ pub struct FlowStat {
     pub ended: bool,
     pub pid: Option<u32>,
     pub process: String,
+    /// by a rule that only the engine can judge: it goes direct from here
+    pub direct: bool,
 }
 
 /// What the API reads: totals, connections, the names behind addresses.
@@ -65,6 +67,8 @@ pub struct Stats {
     pub up: AtomicU64,
     pub down: AtomicU64,
     pub flows: Mutex<HashMap<Flow, FlowStat>>,
+    /// what the kernel counted last of what goes direct by its routes (`direct`)
+    pub direct: Mutex<(u64, u64)>,
     pub names: Mutex<HashMap<IpAddr, String>>,
     /// lookups a rule refused, for the Traffic page: name and when
     pub blocked: Mutex<Vec<(String, Instant)>>,
@@ -74,6 +78,11 @@ impl Stats {
     /// A connection taken with no packet seen, anew should its addresses have been another's.
     pub(super) fn began(&self, flow: Flow) {
         self.flows.lock().unwrap().insert(flow, FlowStat { seen: Some(Instant::now()), ..Default::default() });
+    }
+
+    fn goes_direct(&self, protocol: u8, from: SocketAddr, to: SocketAddr) {
+        let flow = Flow { protocol, src: from.ip(), src_port: from.port(), dst: to.ip(), dst_port: to.port() };
+        self.flows.lock().unwrap().entry(flow).or_default().direct = true;
     }
 
     pub(super) fn outgoing(&self, flow: Flow, bytes: usize, ended: bool) {
@@ -642,6 +651,9 @@ impl Shared {
         } else {
             (Vec::new(), FlowAction::Proxy)
         };
+        if matches!(action, FlowAction::Direct | FlowAction::DirectFragment) {
+            self.stats.goes_direct(packet::TCP, from, to);
+        }
         (jiyu_net::mhr::Rewind::new(prefix, stream), action)
     }
 
@@ -681,6 +693,7 @@ impl Shared {
             );
             match action {
                 FlowAction::Direct | FlowAction::DirectFragment => {
+                    self.stats.goes_direct(packet::UDP, from, to);
                     let socket = marked_udp(target).map_err(|e| e.to_string())?;
                     flow.dst = target;
                     jiyu_net::tun::forward_udp(flow, socket).await;
@@ -1569,6 +1582,9 @@ impl Running {
                 return Err(e);
             }
         };
+        if let Err(e) = super::direct::start() {
+            eprintln!("{}: what goes direct is not counted: {e}", crate::SERVICE);
+        }
         let tun_index = netlink.index(TUN)?;
         let link = match peer.transport {
             Transport::Udp => Link::Udp(marked_udp(address).map_err(|e| {

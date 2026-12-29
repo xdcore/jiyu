@@ -668,6 +668,57 @@ async fn mux_of_xray() {
     tokio::time::timeout(Duration::from_secs(1), chain.exit.udp(flow)).await.expect("QUIC left to TCP at once").unwrap();
 }
 
+/// Behind an Xray that goes by the names it reads, as Argo's servers do: Psiphon under a name that is no site's, WireGuard, and an app's
+/// own connection. And one that closes a port says so soon.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "target/servers"]
+async fn behind_a_proxy_that_reads_names() {
+    let at = echo_on("0.0.0.0:0").await;
+    let (port, wg) = (free(), free());
+    let freedom = json!({"protocol": "freedom", "settings": {"finalRules": [{"action": "allow"}]}});
+    let config = json!({"log": {"loglevel": "info"}, "outbounds": [freedom, {"protocol": "blackhole", "tag": "shut"}],
+        "routing": {"rules": [{"type": "field", "port": "2001", "outboundTag": "shut"}]},
+        "inbounds": [{"listen": LOCAL, "port": port, "protocol": "vless", "settings": {"clients": [{"id": ID}], "decryption": "none"},
+            "sniffing": {"enabled": true, "destOverride": ["http", "tls", "quic"]}}]});
+    let _xray = Server::start(&(servers() + "/xray"), &["run", "-c"], config, port).await;
+    let vless = json!({"type": "vless", "tag": "p", "server": LOCAL, "server_port": port, "uuid": ID});
+    let _server = sing_box(vec![], vec![json!({"type": "wireguard", "tag": "w", "address": ["10.5.0.1/24"], "listen_port": wg, "private_key": A.0,
+        "peers": [{"public_key": B.1, "allowed_ips": ["10.5.0.2/32"]}]})]).await;
+    let mut inner = wireguard(wg, A.1, B.0, "10.5.0.2/32", Value::Null);
+    inner["detour"] = "p".into();
+    carries(json!([inner, vless]), "10.5.0.1", at, &[4, 1200], "WireGuard through a proxy").await;
+
+    let (_psiphond, dir) = psiphond("10.99.0.13", &["TLS-OSSH:2003", "SSH:2001"]).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let folder = dir.join("client");
+    std::fs::create_dir_all(folder.join("psiphon")).unwrap();
+    std::fs::write(folder.join("psiphon/servers"), entry(&dir)).unwrap();
+    let through = async |protocol: &str| {
+        let settings = json!({"chain-status": "extra_security", "extra-security": {"mode": "psiphon"}, "unblocker": {"psiphon": {"protocol": protocol, "server": "10.99.0.13"}}});
+        let plan = Plan::new(&settings, &json!({"outbounds": [vless]}).to_string()).unwrap();
+        Chain::open(&plan, crate::dns::Ways::plain(), &folder, crate::chain::quiet()).await
+    };
+    let chain = through("TLS-OSSH").await.unwrap();
+    streams(&chain.exit, SocketAddr::new([10, 99, 0, 1].into(), at.0.port()), "Psiphon in TLS through a proxy").await;
+    let why = tokio::time::timeout(TEN * 2, through("SSH")).await.expect("said soon").err().unwrap();
+    assert!(why.contains("the hop before it closes port 2001"), "{why}");
+
+    let chain = open(&vless, &json!({})).await.unwrap();
+    let hello = [&[22u8, 3, 1, 1, 0][..], &[1, 0, 0, 252, 3, 3], &[7; 32], &[0, 0, 2, 0x13, 1, 1, 0, 0, 209, 0, 0, 0, 14, 0, 12, 0, 0, 9], b"no.a.test", &[0, 21, 0, 187], &[0; 187]].concat();
+    for alone in [true, false] {
+        crate::dns::set(&json!({"remote-dns-only": alone}));
+        let (mut app, ours) = tokio::io::duplex(1 << 16);
+        let (exit, to) = (chain.exit.clone(), SocketAddr::new([127, 0, 0, 1].into(), at.0.port()));
+        tokio::spawn(async move { exit.tcp(ours, to).await });
+        app.write_all(&hello).await.unwrap();
+        let mut back = vec![0; hello.len() + 5];
+        let came = tokio::time::timeout(Duration::from_secs(3), app.read_exact(&mut back)).await;
+        assert_eq!(matches!(came, Ok(Ok(_))), alone, "the echo has it in two records, or the server looked for its name");
+        assert!(!alone || back[..5] == [22, 3, 1, 0, 100] && back[105..110] == [22, 3, 1, 0, 156]);
+    }
+    crate::dns::set(&json!({}));
+}
+
 /// v2ray-plugin's server is V2Ray itself: WebSocket, in TLS or not, to a door that leads to Shadowsocks; Mux's connections
 /// ask for its own name.
 #[tokio::test(flavor = "multi_thread")]

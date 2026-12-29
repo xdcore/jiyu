@@ -11,9 +11,7 @@ use std::time::Duration;
 use url::Url;
 
 // Keep a profile's explicit override. Servers that detect sing-box can omit XHTTP entirely.
-pub use jiyu_net::fetch::{ROUTES, SUBSCRIPTION_AGENT as USER_AGENT};
-
-/// The ways a subscription is downloaded (the core's fetch routes): its value, its label.
+pub use jiyu_net::fetch::ROUTES;
 
 /// The subscription a line links to, with the name the link gives: an http(s) URL, or a deep link
 /// of Hiddify's schemes (hiddify://install-config?url=…, v2ray://…?url=…).
@@ -31,6 +29,7 @@ pub fn subscription(input: &str) -> Option<(String, String)> {
             // hiddify://<url>#name
             None => {
                 let rest = input.strip_prefix("hiddify://")?;
+                let rest = rest.strip_prefix("import/").unwrap_or(rest);
                 let url = rest.split('#').next()?.to_string();
                 url.starts_with("http").then(|| (url, fragment(&link)))
             }
@@ -50,7 +49,7 @@ fn fragment(link: &Url) -> String {
 /// they drop others, the profile's route's way (crate::fetch, as the core's FetchUrl); straight, then
 /// with Firefox's too. Returns the body and the headers, names in lower case.
 pub async fn download(settings: &crate::store::Settings, url: &str, user_agent: &str, route: &str) -> Result<(String, HashMap<String, String>), String> {
-    let user_agent = if user_agent.trim().is_empty() { USER_AGENT } else { user_agent.trim() };
+    let user_agent = jiyu_net::fetch::agent(user_agent);
     let core_error = match crate::fetch::download(settings, url, user_agent, route, Duration::from_secs(30)).await {
         Ok((body, headers)) => return Ok((String::from_utf8_lossy(&body).into_owned(), headers)),
         Err(e) => e,
@@ -303,6 +302,7 @@ mod tests {
         let s = |i: &str| subscription(i).map(|(u, n)| format!("{u} {n}"));
         assert_eq!(s("https://sub.example.com/x/y#me"), Some("https://sub.example.com/x/y#me ".into()));
         assert_eq!(s("hiddify://install-config?url=https%3A%2F%2Fa.example%2Fs#Home"), Some("https://a.example/s Home".into()));
+        assert_eq!(s("hiddify://import/https://a.example/s?x=1#Home"), Some("https://a.example/s?x=1 Home".into()));
         assert_eq!(s("v2rayng://install-config?url=https://a.example/s&name=N"), Some("https://a.example/s N".into()));
         assert_eq!(s("vless://uuid@host:443#a"), None);
         assert_eq!(s("https://a.example/1\nhttps://a.example/2"), None);

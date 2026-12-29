@@ -358,8 +358,14 @@ pub fn roomy(socket: &impl std::os::fd::AsRawFd) {
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub fn roomy<S>(_: &S) {}
 
-/// A UDP way to `to` through `hop`.
-async fn udp(hop: &Hop, to: SocketAddr) -> Result<Wire, String> {
+/// A UDP way to `to` through `hop`; `plain`: for WireGuard's own messages.
+async fn udp(hop: &Hop, to: SocketAddr, plain: bool) -> Result<Wire, String> {
+    if hop.tcp_only() {
+        return Err("The hop before it carries TCP only".into());
+    }
+    if plain && let Some((write, receive, task)) = hop.frames(to) {
+        return Ok(Wire::Stream(StreamWire { receive, write: Box::new(write), frame: Default::default(), task }));
+    }
     let (socket, peer) = hop.socket(to).map_err(|e| e.to_string())?;
     roomy(&socket);
     socket.connect(peer).await.map_err(|e| e.to_string())?;
@@ -492,9 +498,7 @@ pub(crate) async fn proton_via(settings:&Value,hop:&Hop)->Result<Link,String>{
             let address = crate::dns::system(&peer.host, peer.port).await
                 .map_err(|e| e.to_string())?.into_iter().next().ok_or("No Proton server address.")?;
             let link = if peer.transport == Transport::Udp {
-                let (udp,address) = hop.socket(address).map_err(|e| e.to_string())?;
-                udp.connect(address).await.map_err(|e| e.to_string())?;
-                Wire::Udp(udp)
+                udp(hop, address, true).await?
             } else {
                 let tcp = (hop.dial())(address).await.map_err(|e| e.to_string())?;
                 let tls = peer.hello.map(|hello| (peer.server_name.as_str(), hello));
@@ -853,9 +857,9 @@ fn reserve(reserved: Option<[u8; 3]>, message: &mut [u8]) {
     }
 }
 
-const BATCH: usize = 16;
+pub(crate) const BATCH: usize = 16;
 
-async fn send_batch(socket: &tokio::net::UdpSocket, mut packets: &[Vec<u8>]) -> std::io::Result<()> {
+pub(crate) async fn send_batch(socket: &tokio::net::UdpSocket, mut packets: &[impl std::ops::Deref<Target = [u8]>]) -> std::io::Result<()> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     while packets.len() > 1 {
         use std::os::fd::AsRawFd;
@@ -891,11 +895,11 @@ async fn send_batch(socket: &tokio::net::UdpSocket, mut packets: &[Vec<u8>]) -> 
 /// on a flow of its own: what they look like may be the very thing a filter drops, and the server knows nothing of them.
 async fn shaken(hop: &Hop, to: SocketAddr, keys: &Keypair, addresses: Vec<(IpAddr, u8)>, noise: Option<&Noise>) -> Result<Link, String> {
     if !keys.awg.as_ref().is_some_and(|a| a.pretends()) {
-        return wireguard(udp(hop, to).await?, keys, addresses, noise, SHAKE).await;
+        return wireguard(udp(hop, to, keys.awg.is_none()).await?, keys, addresses, noise, SHAKE).await;
     }
     let mut why = String::new();
     for seconds in [1, 1, 2, 2] {
-        match wireguard(udp(hop, to).await?, keys, addresses.clone(), noise, Duration::from_secs(seconds)).await {
+        match wireguard(udp(hop, to, false).await?, keys, addresses.clone(), noise, Duration::from_secs(seconds)).await {
             Ok(link) => return Ok(link),
             Err(e) => why = e,
         }
@@ -969,8 +973,8 @@ async fn measured(tunn: &mut Tunn, messages: &mut Messages, src: Ipv4Addr) -> Op
     found.most
 }
 
-/// `carry` on a stream (Proton's TCP and Stealth): it reads on while a write waits for the line.
-async fn carry_stream(mut tunn: Tunn, mut unanswered: u32, link: &mut StreamWire, up: &mut Up, down: &Sender<Vec<u8>>) {
+/// `carry` on a stream (Proton's TCP and Stealth, any through a proxy): it reads on while a write waits for the line.
+async fn carry_stream(mut tunn: Tunn, mut unanswered: u32, reserved: Option<[u8; 3]>, link: &mut StreamWire, up: &mut Up, down: &Sender<Vec<u8>>) {
     use crate::tunsafe::{SOME, Waiting};
     use tokio::io::AsyncWriteExt;
     let mut out = vec![0u8; 65536 + 64];
@@ -987,6 +991,7 @@ async fn carry_stream(mut tunn: Tunn, mut unanswered: u32, link: &mut StreamWire
                 if let TunnResult::WriteToNetwork(b) = tunn.encapsulate(&packet, &mut out) {
                     // with no session it is an initiation
                     unanswered += u32::from(b.first() == Some(&1));
+                    reserve(reserved, b);
                     link.frame.frame_into(b, &mut frames);
                 }
             }
@@ -1005,7 +1010,10 @@ async fn carry_stream(mut tunn: Tunn, mut unanswered: u32, link: &mut StreamWire
             },
             () = async { tokio::time::sleep_until(held.unwrap()).await }, if held.is_some() && frames.is_empty() => {}
             packet = link.receive.recv() => {
-                let Some(packet) = packet else { return };
+                let Some(mut packet) = packet else { return };
+                if reserved.is_some() && packet.len() >= 4 {
+                    packet[1..4].fill(0);
+                }
                 let mut r = tunn.decapsulate(None, &packet, &mut out);
                 if matches!(packet.first(), Some(1 | 2)) && matches!(r, TunnResult::WriteToNetwork(_)) {
                     unanswered = 0;
@@ -1014,6 +1022,7 @@ async fn carry_stream(mut tunn: Tunn, mut unanswered: u32, link: &mut StreamWire
                 loop {
                     match r {
                         TunnResult::WriteToNetwork(b) => {
+                            reserve(reserved, b);
                             link.frame.frame_into(b, &mut frames);
                             r = tunn.decapsulate(None, &[], &mut out);
                         }
@@ -1032,6 +1041,7 @@ async fn carry_stream(mut tunn: Tunn, mut unanswered: u32, link: &mut StreamWire
                         if unanswered >= TRIES { return }
                         unanswered += 1;
                     }
+                    reserve(reserved, b);
                     link.frame.frame_into(b, &mut frames);
                 }
             }
@@ -1048,7 +1058,7 @@ fn slept(tunn: &Tunn, shaken: Duration) -> bool {
 /// through the session's life.
 async fn carry(mut tunn: Tunn, mut messages: Messages, rekey: Option<Duration>, up: &mut Up, down: &Sender<Vec<u8>>) {
     if let Wire::Stream(link) = &mut messages.wire {
-        return carry_stream(tunn, messages.unanswered, link, up, down).await;
+        return carry_stream(tunn, messages.unanswered, messages.reserved, link, up, down).await;
     }
     let (mut out, mut buf) = (vec![0u8; 65536 + 64], vec![0u8; 65536]);
     let mut tick = tokio::time::interval(Duration::from_millis(250));

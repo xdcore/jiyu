@@ -137,6 +137,18 @@ pub fn give_back(most: usize) {
     }
 }
 
+/// For a process that rests most of its time, as the app's window does: what a test or a list took goes back to the system as it is
+/// freed. The allocator else keeps a heap for each thread, and after the first large buffer the next ones in them. Before its threads.
+pub fn rests() {
+    // SAFETY: these set numbers of the allocator's
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 1);
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 128 << 10);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, 512 << 10);
+    }
+}
+
 /// Writes what is in `out`, all of it.
 pub fn drain<S: AsyncWrite + Unpin>(io: &mut S, out: &mut Buffer, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
     while !out.is_empty() {

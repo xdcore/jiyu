@@ -472,7 +472,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), async {
             let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("trojan://password@{}?security=none", peer.local_addr().unwrap());
-            let (_, entries) = profiles::import(url, "", serde_json::Value::Null, std::path::Path::new("")).await.unwrap();
+            let (_, entries) = profiles::import(url, "", "", serde_json::Value::Null, std::path::Path::new("")).await.unwrap();
             let content = profiles::single(&entries[0]);
             let mut settings = serde_json::json!({"remote-dns-address":"tcp://192.0.2.1:5353"});
             let routing = Arc::new(Routing::new(&settings, std::path::Path::new(".")).unwrap());
@@ -514,7 +514,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(8), async {
             let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("trojan://password@{}?security=none", peer.local_addr().unwrap());
-            let (_, entries) = profiles::import(url, "", serde_json::Value::Null, std::path::Path::new("")).await.unwrap();
+            let (_, entries) = profiles::import(url, "", "", serde_json::Value::Null, std::path::Path::new("")).await.unwrap();
             let content = profiles::single(&entries[0]);
             let (app, tun) = UnixDatagram::pair().unwrap();
             let fd = OwnedFd::from(tun.into_std().unwrap());

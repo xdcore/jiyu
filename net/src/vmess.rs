@@ -534,7 +534,17 @@ impl<W: AsyncWrite + Unpin> Sender<W> {
         self.request().await
     }
 
-    /// Sends the request alone, when nothing goes with it.
+    /// Puts a datagram with what `request` sends: one write for all that are there.
+    pub(crate) fn put(&mut self, datagram: &[u8]) {
+        self.body.chunk(datagram, &mut self.out);
+    }
+
+    /// Whether more may go with it.
+    pub(crate) fn has_room(&self) -> bool {
+        self.out.len() < CHUNK
+    }
+
+    /// Sends the request alone, when nothing goes with it, and what was put.
     pub(crate) async fn request(&mut self) -> io::Result<()> {
         let sent = self.upstream.write_all(self.out.bytes()).await;
         self.out.clear();

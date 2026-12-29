@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- White on black; monochrome is what a launcher with themed icons colours itself (Android 13) -->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background><color android:color="#ff000000"/></background>
+    <foreground android:drawable="@drawable/mark"/>
+    <monochrome android:drawable="@drawable/mark"/>
+</adaptive-icon>

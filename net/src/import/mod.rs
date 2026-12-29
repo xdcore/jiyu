@@ -35,6 +35,10 @@ impl Profile {
         Ok(())
     }
 
+    fn is_empty(&self) -> bool {
+        self.outbounds.is_empty() && self.endpoints.is_empty()
+    }
+
     fn extend(&mut self, profile: Self) -> Result<(), String> {
         if self.outbounds.len() + self.endpoints.len() + profile.outbounds.len() + profile.endpoints.len() > MAX_ENTRIES {
             return Err("The profile contains too many entries.".into());
@@ -54,14 +58,12 @@ pub fn parse(input: &str) -> Result<Value, String> {
 
 /// Each source is parsed independently, so a subscription can contain a mix of formats.
 pub fn parse_sources<'a>(inputs: impl IntoIterator<Item = &'a str>) -> Result<Value, String> {
-    let mut result = Profile::default();
+    let (mut result, mut taken) = (Profile::default(), std::collections::HashSet::new());
     let mut error = None;
     for input in inputs {
         match read(input) {
             Ok(mut profile) => {
-                if !result.outbounds.is_empty() || !result.endpoints.is_empty() {
-                    structured::avoid_existing_tags(&result, &mut profile);
-                }
+                structured::avoid_existing_tags(&mut taken, &mut profile);
                 result.extend(profile)?;
             }
             Err(e) => {
@@ -71,7 +73,7 @@ pub fn parse_sources<'a>(inputs: impl IntoIterator<Item = &'a str>) -> Result<Va
             }
         }
     }
-    if result.outbounds.is_empty() && result.endpoints.is_empty() {
+    if result.is_empty() {
         return Err(error.unwrap_or_else(|| "No supported proxy or endpoint found.".into()));
     }
     structured::number_duplicates(result.endpoints.iter_mut().chain(&mut result.outbounds));
@@ -123,6 +125,10 @@ fn read_text(input: &str) -> Result<Profile, String> {
     }
     if let Some(tor) = bridges(input) {
         return single(tor);
+    }
+    // a panel's page, for a browser or for a client it does not know
+    if input.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("<html") || s.eq_ignore_ascii_case("<!doc")) {
+        return Err("The link gave a web page, not a subscription: try another user agent.".into());
     }
     if let Some(value) = structured::document(input)? {
         return structured::parse(value);
@@ -195,6 +201,48 @@ mod tests {
         assert_eq!(outbounds[3]["detour"], outbounds[2]["tag"]);
         assert_ne!(outbounds[0]["tag"], outbounds[2]["tag"]);
         assert!(parse("trojan://p@front.test -> unknown://back.test").is_err());
+    }
+
+    /// What Marzban, 3x-ui and others answer v2rayNG with: Xray's configs, a list of them.
+    #[test]
+    fn a_list_of_whole_configs() {
+        let vless = |host: &str, tag: &str, through: &str| json!({"protocol": "vless", "tag": tag, "settings": {"vnext": [{"address": host, "port": 443, "users": [{"id": "b831381d-6324-4d53-ad4f-8cda48b30811", "encryption": "none"}]}]},
+            "streamSettings": {"network": "tcp", "sockopt": {"dialerProxy": through}}});
+        let (free, block) = (json!({"protocol": "freedom", "tag": "direct"}), json!({"protocol": "blackhole", "tag": "block"}));
+        let list = json!([
+            {"remarks": "Automatic", "outbounds": [vless("a.test", "proxy", ""), vless("b.test", "proxy-2", ""), vless("only.test", "proxy-3", ""), free, block]},
+            {"remarks": "🇩🇪 A", "outbounds": [vless("a.test", "proxy", ""), free, block]},
+            {"remarks": "B", "outbounds": [vless("b.test", "proxy", ""), free, block]},
+            {"remarks": "C", "outbounds": [vless("c.test", "proxy", "hop"), vless("hop1.test", "hop", ""), free]},
+            {"remarks": "D", "outbounds": [vless("d.test", "proxy", "hop"), vless("hop2.test", "hop", "")]},
+            {"remarks": "E", "outbounds": [vless("e.test", "proxy", "fragment"), {"protocol": "freedom", "tag": "fragment"}]},
+            {"remarks": "new", "outbounds": [{"protocol": "of tomorrow", "tag": "proxy"}]},
+            "trojan://p@link.test:443#F",
+        ]);
+        let of = |text: &str| parse(text).unwrap();
+        let read = of(&list.to_string());
+        let run = |tag: &str| {
+            let entry = read["outbounds"].as_array().unwrap().iter().find(|o| o["tag"].as_str().unwrap().starts_with(tag)).unwrap_or_else(|| panic!("{tag}"));
+            let hops = crate::config::hops(&crate::config::single(&read, "outbounds", entry).to_string()).unwrap();
+            hops.iter().map(|h| h["server"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!((run("🇩🇪 A"), run("B"), run("E"), run("F")), (vec!["a.test".into()], vec!["b.test".into()], vec!["e.test".into()], vec!["link.test".into()]));
+        assert_eq!((run("C"), run("D")), (vec!["c.test".into(), "hop1.test".into()], vec!["d.test".into(), "hop2.test".to_string()]), "each through its own hop");
+        let proxies = read["outbounds"].as_array().unwrap().iter().filter(|o| crate::config::is_proxy(o)).count();
+        assert_eq!((run("proxy-3"), proxies), (vec!["only.test".into()], 9), "of the one of them all, only what has no config of its own");
+        // two lists on a page, and in base64
+        let two = format!("{}\n{}", json!([list[1]]), json!([list[2]]));
+        for text in [two.clone(), base64::engine::general_purpose::STANDARD.encode(two)] {
+            assert_eq!(of(&text)["outbounds"].as_array().unwrap().iter().map(|o| o["tag"].as_str().unwrap()).collect::<Vec<_>>(), ["🇩🇪 A", "B"]);
+        }
+        assert!(parse(&json!([list[6]]).to_string()).unwrap_err().contains("of tomorrow"));
+        assert!(parse("<!DOCTYPE html><html><body>Sign in</body></html>").unwrap_err().contains("web page"));
+    }
+
+    #[test]
+    fn a_proxy_that_is_not_known_leaves_the_others() {
+        let clash = "proxies:\n  - {name: a, type: mystery, server: h.test, port: 1}\n  - {name: b, type: trojan, server: h.test, port: 1, password: p}\n";
+        assert_eq!(parse(clash).unwrap()["outbounds"].as_array().unwrap().iter().map(|o| &o["tag"]).collect::<Vec<_>>(), ["b"]);
     }
 
     #[test]

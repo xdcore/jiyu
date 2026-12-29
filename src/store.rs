@@ -7,12 +7,17 @@ use std::path::PathBuf;
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct Settings {
+    /// how it looks (crate::look); "" before there was more than `dark`, which only says then
+    pub theme: String,
     pub dark: bool,
+    pub colour: String,
     pub start_on_login: bool,
     pub url_test: String,
     pub remote_dns: String,
     pub direct_dns: String,
     pub fake_dns: bool,
+    /// a proxy's server gets to read no site's name, so that it does not ask its own DNS for it
+    pub remote_dns_only: bool,
     /// names and the addresses the user gave them, before any DNS server (crate::hosts)
     pub hosts: crate::hosts::Hosts,
     /// The core's UDP noise level (`wireguard-noise`): off, light, …, custom.
@@ -42,7 +47,7 @@ pub struct Settings {
     pub tor: Tor,
     /// Proton's profile settings; the account itself is crate::proton's, apart from the settings.
     pub proton: Proton,
-    /// The chain's hop around the profile that connects: Home's quick settings.
+    /// The chain's hop around the profile that connects.
     pub chain: Chain,
     /// The cores' log level (crate::logs::LEVELS); their lines reach the Logs page, a file only
     /// while log_to_disk.
@@ -81,11 +86,13 @@ pub struct Chain {
     /// each hop's mode, a chain_modes key
     pub extra_security: String,
     pub unblocker: String,
+    /// the inner hop's ClientHello in two pieces, for a proxy that would go by the name in it
+    pub cut: bool,
 }
 
 impl Default for Chain {
     fn default() -> Self {
-        Chain { status: "off".into(), extra_security: "warp".into(), unblocker: "psiphon".into() }
+        Chain { status: "off".into(), extra_security: "warp".into(), unblocker: "psiphon".into(), cut: true }
     }
 }
 
@@ -205,6 +212,8 @@ pub struct Psiphon {
     pub region: String,
     /// the one protocol it runs (crate::psiphon::PROTOCOLS); "" every one it can
     pub protocol: String,
+    /// the port of the servers it tries, where the protocol has several (jiyu_net::psiphon::ports); 0 any
+    pub port: u16,
     /// the IP of the one server it connects to; "" Psiphon picks
     pub server: String,
     /// how its server list is got while not connected: a fetch route, "" direct
@@ -219,6 +228,7 @@ impl Default for Psiphon {
         Self {
             region: "AUTO".into(),
             protocol: String::new(),
+            port: 0,
             server: String::new(),
             fetch_route: String::new(),
             edges: String::new(),
@@ -483,12 +493,15 @@ impl Default for Settings {
     // Hiddify's defaults; custom noise starts from the balanced preset
     fn default() -> Self {
         Self {
+            theme: String::new(),
             dark: true,
+            colour: String::new(),
             start_on_login: false,
             url_test: "https://1.1.1.1".into(),
             remote_dns: "1.1.1.1".into(),
             direct_dns: "1.1.1.1".into(),
             fake_dns: false,
+            remote_dns_only: true,
             hosts: Vec::new(),
             noise_level: "stun".into(),
             noise_count: "4".into(),
@@ -631,6 +644,8 @@ impl Settings {
         }
         // both hops' modes, as Hiddify sends them; the status says which one runs
         v["chain-status"] = json!(self.chain.status);
+        v["chain-cut"] = json!(self.chain.cut);
+        v["remote-dns-only"] = json!(self.remote_dns_only);
         // the cores' lines reach Jiyu over LogListener, which writes them only while asked (crate::logs)
         v["log-level"] = json!(self.log_level);
         v["log-file"] = json!("/dev/null");
@@ -705,6 +720,7 @@ impl Settings {
         let mut psiphon = json!({
             "region": p.region,
             "protocol": p.protocol,
+            "port": p.port,
             "server": p.server,
             "edges": p.edges,
             "server-names": p.server_names,
@@ -746,7 +762,7 @@ pub struct Profile {
     pub content: String,
     /// The subscription it was downloaded from, or "" for one given as it is.
     pub url: String,
-    /// The subscription's download: its user agent ("" the app's) and fetch route ("" straight).
+    /// The subscription's download: its user agent (one of `fetch::AGENTS` by its name, "" the app's, or the user's own) and fetch route ("" straight).
     pub user_agent: String,
     pub route: String,
     /// What the subscription says is used and left.
@@ -914,6 +930,10 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&s.core_json(false)).unwrap();
         assert_eq!((v["chain-status"].as_str(), v["extra-security"]["mode"].as_str(), v["unblocker"]["mode"].as_str()), (Some("off"), Some("warp"), Some("psiphon")));
         assert_eq!(s.chain_hop(), None);
+        // both on, for who comes from a version without them too
+        let old: Settings = serde_json::from_str(r#"{"chain": {"status": "unblocker"}}"#).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&old.core_json(false)).unwrap();
+        assert_eq!((&v["chain-cut"], &v["remote-dns-only"]), (&json!(true), &json!(true)));
         s.chain.status = "extra_security".into();
         s.warp.tunnel = "warp_masque".into();
         s.chain_profile = "{\"outbounds\":[]}".into();

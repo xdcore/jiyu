@@ -139,8 +139,16 @@ impl Ways {
 /// Settings > DNS > Hosts, this process's: the addresses the user gave some names, before any server is asked.
 static HOSTS: Mutex<Vec<(String, IpAddr)>> = Mutex::new(Vec::new());
 
-/// Takes the settings' "hosts", pairs of a name (or *.name, for those under it) and an address; one that is no such pair is left out.
-pub fn set_hosts(settings: &serde_json::Value) {
+/// Settings > DNS > Sites by Remote DNS alone, a static too (relay::relay).
+static REMOTE_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub(crate) fn remote_only() -> bool {
+    REMOTE_ONLY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Takes the settings' switch for that, and their "hosts", pairs of a name (or *.name, for those under it) and an address; one that is no such pair is left out.
+pub fn set(settings: &serde_json::Value) {
+    REMOTE_ONLY.store(settings["remote-dns-only"] != false, std::sync::atomic::Ordering::Relaxed);
     let pair = |pair: &serde_json::Value| Some((pair[0].as_str()?.trim().trim_end_matches('.').to_ascii_lowercase(), pair[1].as_str()?.trim().parse().ok()?));
     *HOSTS.lock().unwrap() = settings["hosts"].as_array().into_iter().flatten().filter_map(pair).filter(|(name, _)| is_host(name)).collect();
 }
@@ -651,7 +659,7 @@ mod tests {
     #[tokio::test]
     async fn hosts_go_before_every_server() {
         let ip = |s: &str| s.parse::<IpAddr>().unwrap();
-        set_hosts(&serde_json::json!({"hosts": [["Tube.hosts.test ", " 192.0.2.7"], ["tube.hosts.test", "2001:db8::7"], ["*.tube.hosts.test", "192.0.2.8"], ["*.hosts.test", "192.0.2.9"],
+        set(&serde_json::json!({"hosts": [["Tube.hosts.test ", " 192.0.2.7"], ["tube.hosts.test", "2001:db8::7"], ["*.tube.hosts.test", "192.0.2.8"], ["*.hosts.test", "192.0.2.9"],
             ["six.hosts.test", "2001:db8::6"], ["bad", "192.0.2.1"], ["bad.hosts.example", "nonsense"], "nonsense", ["", ""]]}));
         assert_eq!(HOSTS.lock().unwrap().len(), 5);
         assert_eq!(hosted("TUBE.hosts.test."), Some(vec![ip("192.0.2.7"), ip("2001:db8::7")]));

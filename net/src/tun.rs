@@ -237,6 +237,11 @@ impl Datagrams {
             None => self.inner.recv().await,
         }
     }
+
+    /// One that is there already.
+    pub fn next(&mut self) -> Option<Vec<u8>> {
+        self.first.take().or_else(|| self.inner.try_recv().ok())
+    }
 }
 
 impl UdpFlow {

@@ -28,8 +28,9 @@ trap 'rm -rf "$work"' EXIT
 libs="$work/lib/arm64-v8a"
 mkdir -p "$work"/{classes,gen,res/drawable-nodpi} "$libs"
 cp -r android/res/. "$work/res/"
-cp assets/icon.png "$work/res/drawable-nodpi/icon.png"
-cp assets/tray.png "$work/res/drawable-nodpi/tile.png"
+cp assets/mark.png "$work/res/drawable-nodpi/mark.png"
+# one for the status bar and the Quick Settings' tile: solid, as the logo's thin line fades that small
+cp assets/solid.png "$work/res/drawable-nodpi/status.png"
 "$tools/aapt2" compile --dir "$work/res" -o "$work/res.zip"
 "$tools/aapt2" link -I "$platform" --manifest android/AndroidManifest.xml --java "$work/gen" \
     -o "$work/unsigned.apk" "$work/res.zip"

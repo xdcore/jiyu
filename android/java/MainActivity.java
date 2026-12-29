@@ -3,6 +3,7 @@ package com.hiddify.hiddify;
 import android.Manifest;
 import android.app.NativeActivity;
 import android.content.pm.PackageManager;
+import android.content.res.Configuration;
 import android.os.Build;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
@@ -51,7 +52,7 @@ public final class MainActivity extends NativeActivity {
     }
 
     private void styleBars(boolean dark) {
-        int background = dark ? 0xff0a0e15 : 0xfff2f6fa;
+        int background = dark ? 0xff000000 : 0xffffffff;
         getWindow().setStatusBarColor(background);
         getWindow().setNavigationBarColor(background);
         View decor = getWindow().getDecorView();
@@ -134,8 +135,11 @@ public final class MainActivity extends NativeActivity {
                 return JiyuVpn.killSwitch(this) ? "yes" : "";
             case "network-dns":
                 return JiyuVpn.networkDns(this);
-            case "get-theme":
-                return prefs().getBoolean("dark", true) ? "dark" : "light";
+            // the system's: dark or light, and the colour it takes of the wallpaper
+            case "look": {
+                boolean night = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+                return (night ? "dark " : "light ") + Integer.toHexString(Build.VERSION.SDK_INT >= 31 ? getColor(android.R.color.system_accent1_500) : 0);
+            }
             case "proton-active-profile":
                 return "Connected".equals(JiyuVpn.state) ? JiyuVpn.profile : "";
             case "proton-device":

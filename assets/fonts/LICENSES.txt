@@ -1,0 +1,6 @@
+NotoSans-*.ttf, NotoSansArabic-*.ttf: the Noto Project Authors, SIL Open Font License 1.1 (https://openfontlicense.org)
+DejaVuSans.ttf: Bitstream Vera and Arev fonts' licenses, DejaVu's changes in the public domain (https://dejavu-fonts.github.io/License.html)
+Emoji.ttf: made by make.py of
+  Twemoji Mozilla 0.7.0 (https://github.com/mozilla/twemoji-colr): art by Twitter, Inc and other contributors, CC BY 4.0
+  (https://creativecommons.org/licenses/by/4.0/); changed: another flag of Iran, no names of glyphs
+  "State flag of Iran (1964-1980).svg" of Wikimedia Commons, public domain

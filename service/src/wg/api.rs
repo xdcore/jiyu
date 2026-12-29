@@ -1,7 +1,7 @@
 //! The engine's API Jiyu calls while connected, answered by the Rust engine itself: its state, its
 //! traffic each second, its connections (with their program, looked up only while watched), its log.
 
-use super::tunnel::Running;
+use super::{direct, tunnel::Running};
 use crate::proto::hcommon::Empty;
 use crate::proto::hcore::core_server::Core;
 use crate::proto::hcore::{ConnectionInfo, ConnectionList, CoreInfoResponse, CoreStates, LogMessage, LogRequest, SystemInfo};
@@ -27,8 +27,18 @@ fn rss() -> i64 {
 }
 
 impl Api {
+    /// The apps' bytes, up and down: through the tunnel, and direct.
+    fn total(&self) -> (u64, u64) {
+        let stats = &self.0.stats;
+        let mut past = stats.direct.lock().unwrap();
+        if let Ok(now) = direct::bytes() {
+            *past = now;
+        }
+        (stats.up.load(Ordering::Relaxed) + past.0, stats.down.load(Ordering::Relaxed) + past.1)
+    }
+
     fn info(&self, last: &mut (u64, u64)) -> SystemInfo {
-        let (up, down) = (self.0.stats.up.load(Ordering::Relaxed), self.0.stats.down.load(Ordering::Relaxed));
+        let (up, down) = self.total();
         let speed = ((up - last.0) as i64, (down - last.1) as i64);
         *last = (up, down);
         let flows = self.0.stats.flows.lock().unwrap().len() as i32;
@@ -45,6 +55,14 @@ impl Api {
             ..Default::default()
         }
     }
+}
+
+/// A direct connection: its program, what it had when it was first seen, and a second ago.
+struct Direct {
+    pid: u32,
+    process: String,
+    since: (u64, u64),
+    last: (u64, u64),
 }
 
 /// The program behind each local port, from /proc: the sockets' inodes, then the processes holding them.
@@ -134,8 +152,7 @@ impl Core for Api {
     }
 
     async fn get_system_info(&self, _: Request<Empty>) -> Result<Response<SystemInfo>, Status> {
-        let total = (self.0.stats.up.load(Ordering::Relaxed), self.0.stats.down.load(Ordering::Relaxed));
-        let mut last = total;
+        let mut last = self.total();
         Ok(Response::new(self.info(&mut last)))
     }
 
@@ -143,7 +160,7 @@ impl Core for Api {
         let (tx, rx) = tokio::sync::mpsc::channel(4);
         let api = Api(self.0.clone());
         tokio::spawn(async move {
-            let mut last = (api.0.stats.up.load(Ordering::Relaxed), api.0.stats.down.load(Ordering::Relaxed));
+            let mut last = api.total();
             let mut tick = tokio::time::interval(Duration::from_secs(1));
             tick.tick().await;
             while !*api.0.ended.borrow() {
@@ -161,11 +178,16 @@ impl Core for Api {
         let running = self.0.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(1));
+            // the direct ones that were here a second ago; None: before the first look
+            let mut past: Option<HashMap<_, Direct>> = None;
             while !*running.ended.borrow() {
                 tick.tick().await;
                 let stats = &running.stats;
                 // the programs of the connections not looked up yet, outside the lock
-                let wanted: Vec<(u8, u16)> = stats.flows.lock().unwrap().iter().filter(|(_, s)| s.pid.is_none()).map(|(f, _)| (f.protocol, f.src_port)).collect();
+                let went_direct = direct::connections().unwrap_or_default();
+                let mut wanted: Vec<(u8, u16)> = stats.flows.lock().unwrap().iter().filter(|(_, s)| s.pid.is_none()).map(|(f, _)| (f.protocol, f.src_port)).collect();
+                let known = |flow| past.as_ref().is_some_and(|p| p.contains_key(flow));
+                wanted.extend(went_direct.iter().filter(|c| !known(&c.flow)).map(|c| (c.flow.protocol, c.flow.src_port)));
                 let found = if wanted.is_empty() { HashMap::new() } else { tokio::task::spawn_blocking(move || programs(&wanted, None).into_iter().map(|(key, (pid, path))| {
                     let name = path.file_name().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
                     (key, (pid, name))
@@ -178,13 +200,14 @@ impl Core for Api {
                         s.pid = Some(pid);
                         s.process = process;
                     }
-                    if s.ended {
+                    // its last bytes are told once more
+                    if s.ended && (s.up, s.down) == (s.last_up, s.last_down) {
                         continue;
                     }
                     items.push(ConnectionInfo {
                         process: s.process.clone(),
                         host: names.get(&flow.dst).cloned().unwrap_or_else(|| flow.dst.to_string()),
-                        kind: "proxy".into(),
+                        kind: if s.direct { "direct" } else { "proxy" }.into(),
                         upload: s.up as i64,
                         download: s.down as i64,
                         upload_speed: (s.up - s.last_up) as i64,
@@ -193,6 +216,30 @@ impl Core for Api {
                     });
                     (s.last_up, s.last_down) = (s.up, s.down);
                 }
+                let (first, mut before) = (past.is_none(), past.take().unwrap_or_default());
+                past = Some(went_direct.into_iter().map(|c| {
+                    // a new one of the same ports counts from nothing again
+                    let mut seen = before.remove(&c.flow).filter(|s| s.last.0 <= c.up && s.last.1 <= c.down).unwrap_or_else(|| {
+                        let (pid, process) = found.get(&(c.flow.protocol, c.flow.src_port)).cloned().unwrap_or_default();
+                        // what one had before the first look may be of long before the VPN
+                        let since = if first { (c.up, c.down) } else { (0, 0) };
+                        Direct { pid, process, since, last: since }
+                    });
+                    if !c.ended || (c.up, c.down) != seen.last {
+                        items.push(ConnectionInfo {
+                            process: seen.process.clone(),
+                            host: names.get(&c.flow.dst).cloned().unwrap_or_else(|| c.flow.dst.to_string()),
+                            kind: "direct".into(),
+                            upload: (c.up - seen.since.0) as i64,
+                            download: (c.down - seen.since.1) as i64,
+                            upload_speed: (c.up - seen.last.0) as i64,
+                            download_speed: (c.down - seen.last.1) as i64,
+                            pid: seen.pid,
+                        });
+                    }
+                    seen.last = (c.up, c.down);
+                    (c.flow, seen)
+                }).collect());
                 for (name, _) in stats.blocked.lock().unwrap().iter() {
                     items.push(ConnectionInfo { host: name.clone(), kind: "block".into(), ..Default::default() });
                 }

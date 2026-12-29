@@ -305,6 +305,19 @@ impl<S: AsyncRead + Unpin> AsyncRead for Layer<S> {
     }
 }
 
+/// What a proxy's server that goes by the name in a hello, instead of the address it is told, reads of one (Xray's sniffing, which all
+/// of Argo's servers do): its first record. The name is after these bytes.
+pub const BEFORE_NAME: usize = 100;
+
+/// The bytes a hello begins with, in two records; None: they begin none, or one that is in pieces already.
+pub fn in_two(bytes: &[u8]) -> Option<Vec<u8>> {
+    let (&[22, 3, version, a, b], rest) = bytes.split_first_chunk::<5>()? else { return None };
+    let left = usize::from(u16::from_be_bytes([a, b])).checked_sub(BEFORE_NAME).filter(|n| *n > 0)? as u16;
+    let (before, after) = rest.split_at_checked(BEFORE_NAME)?;
+    let head = |n: u16| [&[22, 3, version][..], &n.to_be_bytes()].concat();
+    Some([&head(BEFORE_NAME as u16), before, &head(left), after].concat())
+}
+
 /// Where the SNI cut splits a ClientHello record: halfway into the name's second-level label (the
 /// "example" of www.example.com), 0 when the record has no server name (h_sni_cut.go sniCut).
 fn sni_cut(record: &[u8]) -> usize {
@@ -354,6 +367,21 @@ fn sni_cut(record: &[u8]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hello_in_two_records() {
+        let hello = |n: u16| [&[22, 3, 1][..], &n.to_be_bytes(), &(0..n).map(|i| i as u8).collect::<Vec<_>>()].concat();
+        let whole = hello(500);
+        let two = in_two(&whole).unwrap();
+        assert_eq!((&two[..5], &two[105..110], two.len()), (&[22, 3, 1, 0, 100][..], &[22, 3, 1, 1, 144][..], whole.len() + 5));
+        assert_eq!([&two[5..105], &two[110..]].concat(), whole[5..]);
+        // the rest of it may come later, and more after it
+        assert_eq!(in_two(&whole[..300]).unwrap(), two[..305]);
+        assert_eq!(in_two(&[&whole[..], b"more"].concat()).unwrap(), [&two[..], b"more"].concat());
+        for none in [&hello(100)[..], &whole[..104], b"GET / HTTP/1.1\r\n", b"", &two] {
+            assert_eq!(in_two(none), None);
+        }
+    }
     use serde_json::json;
     use tokio::io::AsyncWriteExt;
 

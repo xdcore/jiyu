@@ -10,10 +10,13 @@ Clash, WireGuard and OpenVPN configs); the General, DNS, Routing (LAN and Iran d
 Chocolate4U's rule-sets downloaded by the app), UDP noise and MHR settings. A profile's configs are listed
 one by one, as in v2rayNG: one is picked, edited on its own page (a field for each of its protocol's options, the
 transport's, TLS's and AmneziaWG's), and only it runs when connected.
-Subscriptions show their traffic and days left, and download with their own user agent (Linux) through
+Subscriptions show their traffic and days left, and download as the app the user picks (Jiyu, v2rayNG, v2rayN, Hiddify, sing-box, or any
+user agent), as panels answer each another way, through
 Direct, Proxy, Fragment, WARP, Tor, DNSTT or MHR. Argo's and Psiphon's server lists and Proton's API take the same routes: Tor's
 goes by the settings of its page, DNSTT's by the tunnel picked on its own, and Proxy through Jiyu's own connection, a built-in profile's too,
 only while that is on.
+
+The window and the logo take the system's theme and colour, or those picked in Settings > General: black and white, or one of nine.
 
 Settings > DNS has a Hosts table: a name (or `*.name`, for all under it) and the address to use for it, before any DNS server is asked.
 Settings > Net tools asks a DNS server of your choice for a domain, opens a TCP connection, shows what a site answers over HTTP, or pings,
@@ -280,10 +283,14 @@ connected it is the connection itself that is tested.
 
 ### Chain on Linux and Android
 
-Open the side menu, select **Unblocker** to reach the profile through another hop,
+In Settings > Chain, select **Unblocker** to reach the profile through another hop,
 or **Extra security** to use the added hop as the exit. Choose **Off** to connect
 with the selected profile alone. To use **Config**, select a server under **Mine**
-before switching to a built-in profile. The gear opens the selected hop's settings.
+before switching to a built-in profile. Its Settings button opens the selected hop's page.
+**Fragment inside the chain** (on by default) sends the second hop's ClientHello through the
+first in two TLS records: a proxy that goes by the name in a hello, as Argo's servers do, else
+takes it to another site. Argo's servers close ports 22 and 80, so Psiphon's SSH and
+Unfronted Meek (HTTP) do not go through them.
 Reconnect after changing the route. The Proton server test checks the server directly.
 
 The shared Rust chain engine (`net/src/chain.rs`) takes VPN traffic through the
@@ -478,3 +485,6 @@ the run's Artifacts for 14 days (`.github/workflows/build.yml`).
 ## Authors
 
 XD and Claude.
+
+The fonts in `assets/fonts` are Noto Sans, DejaVu Sans and Twemoji (Twitter and other contributors, by Mozilla,
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), its flag of Iran changed): see `LICENSES.txt` there.

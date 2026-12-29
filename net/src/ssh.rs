@@ -52,9 +52,13 @@ const ROOM: u32 = 2 << 20;
 const MESSAGE: u32 = 32 << 10;
 /// The most a channel's room grows to, on a way that is long and fast, and what a new one has of that at once
 const MOST_ROOM: u32 = 8 << 20;
-const FIRST_ROOM: u32 = 512 << 10;
+const FIRST_ROOM: u32 = 1 << 20;
 /// What waits to be written before the apps' writes do
 const WAITING: usize = 128 << 10;
+/// The same where the way below keeps little too (`roam::little_waits`), so that an upload does not hold up the other channels; and a
+/// write that waits for no upload's: a request, a key
+const LITTLE: usize = 32 << 10;
+const SHORT: usize = 2 << 10;
 const HANDSHAKE: Duration = Duration::from_secs(20);
 /// How long a connection no app is on is kept
 const IDLE: Duration = Duration::from_secs(60);
@@ -603,7 +607,11 @@ impl Link {
                 continue;
             }
             shown = link.read.data.len();
-            if shown > 8192 || link.read.data.fill(&mut link.io, pool::SIZE).await? == 0 {
+            let ended = shown <= 8192 && link.read.data.fill(&mut link.io, pool::SIZE).await? == 0;
+            if ended && shown == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            if shown > 8192 || ended {
                 return Err(other("not an SSH server"));
             }
         };
@@ -710,6 +718,8 @@ pub(crate) struct Keep {
     quiet: Duration,
     answer: Duration,
     room: u32,
+    /// what waits to be written before the apps' longer writes do
+    waiting: usize,
     /// what goes over requests and their answers is told how the channels do. A close goes with what is sent next there, as
     /// it would keep that waiting for a way there and back
     turns: Option<Arc<Turns>>,
@@ -735,7 +745,7 @@ pub(crate) struct Turns {
 
 impl Default for Keep {
     fn default() -> Keep {
-        Keep { idle: Some(IDLE), quiet: Duration::from_secs(15), answer: Duration::from_secs(8), room: ROOM, turns: None, half_closes: true, relay: None }
+        Keep { idle: Some(IDLE), quiet: Duration::from_secs(15), answer: Duration::from_secs(8), room: ROOM, waiting: WAITING, turns: None, half_closes: true, relay: None }
     }
 }
 
@@ -743,7 +753,9 @@ impl Keep {
     /// Psiphon's: its servers let a new channel have 128 KB, whatever is asked, and more only once it is there; and they
     /// close one whose client has no more to say, its answer still on the way.
     pub fn psiphon(answer: Duration, turns: Option<Arc<Turns>>, relay: Option<Relay>) -> Keep {
-        Keep { idle: None, quiet: Duration::from_secs(crate::sealed::between(50, 80).into()), answer, room: 128 << 10, turns, half_closes: false, relay }
+        // a request has room for all that
+        let waiting = if turns.is_some() { WAITING } else { LITTLE };
+        Keep { idle: None, quiet: Duration::from_secs(crate::sealed::between(50, 80).into()), answer, room: 128 << 10, waiting, turns, half_closes: false, relay }
     }
 }
 
@@ -1062,7 +1074,8 @@ impl Mux {
 
     fn start(link: Link, keep: Keep, answers: VecDeque<(Instant, Answered)>) -> Arc<Mux> {
         let (now, idle, answer) = (Instant::now(), keep.idle, keep.answer);
-        let size = if keep.turns.is_some() { keep.room * 2 } else { keep.room };
+        // till the way is known, as much as one with a good line needs to begin
+        let size = if keep.turns.is_some() { keep.room * 2 } else { keep.room.max(FIRST_ROOM) };
         let state = State { out: link.out, keep, answers, trip: link.trip, size, held: vec![], later: vec![], relayed: vec![], busy: false, channels: HashMap::new(), next: 0, driver: None, writers: vec![], over: None, heard: now, asked: None, used: now };
         let mux = Arc::new(Mux(Mutex::new(state), tokio::sync::Notify::new()));
         let mut driver = Driver { mux: mux.clone(), io: link.io, read: link.read, kex: link.kex, sending: Buffer::default(), flushed: true, tick: tokio::time::interval(Duration::from_secs(4)) };
@@ -1203,7 +1216,7 @@ impl AsyncWrite for Connection {
         if let Some(why) = &s.over {
             return Poll::Ready(Err(other(why)));
         }
-        let full = s.busy || s.out.data.len() >= WAITING;
+        let full = s.busy || s.out.data.len() >= if data.len() <= SHORT { WAITING } else { s.keep.waiting };
         let c = s.channels.get_mut(&self.id).expect("ours");
         let Some(theirs) = c.theirs.filter(|_| !c.closed && !c.end_sent) else {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));

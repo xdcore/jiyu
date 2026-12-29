@@ -1,4 +1,4 @@
-import { LineEdit, Switch, ComboBox, ScrollView, TextEdit, Button, Palette, ProgressIndicator, CheckBox, ListView } from "std-widgets.slint";
+import { LineEdit, ComboBox, ScrollView, TextEdit, Button, Palette, ProgressIndicator, CheckBox, ListView } from "std-widgets.slint";
 
 // A config of the selected profile, as its list shows it.
 export struct ConfigItem {
@@ -155,14 +155,20 @@ export struct TrafficRow {
 // Blue on black, from the logo; light mode keeps the same blues.
 export global Theme {
     in-out property <bool> dark: true;
-    out property <color> bg: dark ? #0a0e15 : #f2f6fa;
-    out property <color> surface: dark ? #101722 : #ffffff;
-    out property <color> border: dark ? #1b2838 : #d3dee9;
-    out property <color> text: dark ? #e6eef5 : #0d1622;
+    // the system's colour; with none, or a grey, all is black and white
+    in-out property <color> tint: transparent;
+    property <bool> plain: tint.alpha == 0 || tint.to-oklch().chroma < 0.04;
+    // black where it is off, on a phone's AMOLED
+    out property <color> bg: dark ? #000000 : #ffffff;
+    out property <color> surface: dark ? #0d0d0d : #f5f5f5;
+    out property <color> border: dark ? #2a2a2a : #dadada;
+    out property <color> text: dark ? #ffffff : #000000;
     out property <color> placeholder: dark ? #ffffff70 : #00000066;
-    out property <color> muted: dark ? #7d8da1 : #5b6b7e;
-    out property <color> accent: #22d3ee;
-    out property <color> accent2: #1e90e8;
+    out property <color> muted: dark ? #9c9c9c : #616161;
+    // the tint, as light or as dark as it takes to be read on the background
+    out property <color> accent: plain ? text
+        : oklch(dark ? max(tint.to-oklch().lightness, 0.6) : min(tint.to-oklch().lightness, 0.6), tint.to-oklch().chroma, tint.to-oklch().hue);
+    out property <color> on-accent: accent.to-oklch().lightness > 0.7 ? #000000 : #ffffff;
     out property <color> danger: #ff5c7a;
     out property <color> ok: #34d399;
     out property <color> warn: #fbbf24;
@@ -193,6 +199,7 @@ export global Icons {
     out property <string> language: "M 12 2.02 C 6.47 2.02 2.02 6.47 2.02 12 C 2.02 17.53 6.47 21.98 12 21.98 C 17.53 21.98 21.98 17.53 21.98 12 C 21.98 6.47 17.53 2.02 12 2.02 Z M 18.94 8.02 L 15.98 8.02 C 15.66 6.75 15.19 5.53 14.58 4.45 C 16.45 5.06 17.95 6.33 18.94 8.02 Z M 12 4.03 C 12.84 5.25 13.5 6.56 13.92 8.02 L 10.08 8.02 C 10.5 6.56 11.16 5.25 12 4.03 Z M 4.27 14.02 C 4.08 13.36 3.98 12.7 3.98 12 C 3.98 11.3 4.08 10.64 4.27 9.98 L 7.64 9.98 C 7.55 10.64 7.5 11.3 7.5 12 C 7.5 12.7 7.55 13.36 7.64 14.02 Z M 5.06 15.98 L 8.02 15.98 C 8.34 17.25 8.81 18.47 9.42 19.55 C 7.55 18.94 6.05 17.67 5.06 15.98 Z M 8.02 8.02 L 5.06 8.02 C 6.05 6.33 7.55 5.06 9.42 4.45 C 8.81 5.53 8.34 6.75 8.02 8.02 Z M 12 19.97 C 11.16 18.75 10.5 17.44 10.08 15.98 L 13.92 15.98 C 13.5 17.44 12.84 18.75 12 19.97 Z M 14.34 14.02 L 9.66 14.02 C 9.56 13.36 9.52 12.7 9.52 12 C 9.52 11.3 9.56 10.64 9.66 9.98 L 14.34 9.98 C 14.44 10.64 14.48 11.3 14.48 12 C 14.48 12.7 14.44 13.36 14.34 14.02 Z M 14.58 19.55 C 15.19 18.47 15.66 17.25 15.98 15.98 L 18.94 15.98 C 17.95 17.67 16.45 18.94 14.58 19.55 Z M 16.36 14.02 C 16.45 13.36 16.5 12.7 16.5 12 C 16.5 11.3 16.45 10.64 16.36 9.98 L 19.73 9.98 C 19.92 10.64 20.02 11.3 20.02 12 C 20.02 12.7 19.92 13.36 19.73 14.02 Z M 24 24";
     out property <string> refresh: "M 17.67 6.33 C 16.03 4.73 13.69 3.8 11.16 4.03 C 7.5 4.41 4.5 7.41 4.08 11.06 C 3.52 15.89 7.27 20.02 12 20.02 C 15.19 20.02 17.95 18.14 19.22 15.42 C 19.55 14.77 19.03 14.02 18.33 14.02 C 17.95 14.02 17.58 14.2 17.44 14.53 C 16.31 16.97 13.59 18.52 10.64 17.86 C 8.39 17.34 6.61 15.56 6.14 13.31 C 5.3 9.42 8.25 6 12 6 C 13.64 6 15.14 6.7 16.22 7.78 L 14.72 9.28 C 14.06 9.94 14.53 11.02 15.42 11.02 L 18.98 11.02 C 19.55 11.02 20.02 10.55 20.02 9.98 L 20.02 6.42 C 20.02 5.53 18.94 5.06 18.28 5.72 Z M 24 24";
     out property <string> speed: "M 19.45 9.98 C 19.27 10.31 19.22 10.69 19.41 11.02 C 19.64 11.58 19.83 12.19 19.92 12.8 C 20.16 14.44 19.92 16.08 19.22 17.53 C 19.03 17.86 18.7 18.09 18.33 18.05 L 5.67 18.05 C 5.3 18.09 4.97 17.86 4.78 17.53 C 3.47 14.91 3.75 11.72 5.44 9.33 C 7.17 6.94 10.08 5.67 12.98 6.05 C 13.73 6.14 14.44 6.33 15.09 6.61 C 15.42 6.8 15.8 6.75 16.12 6.56 C 16.41 6.33 16.59 6 16.55 5.62 C 16.5 5.25 16.27 4.92 15.94 4.78 C 12 3.09 7.36 4.12 4.5 7.36 C 1.64 10.59 1.17 15.28 3.33 18.98 C 3.7 19.59 4.36 20.02 5.06 20.02 L 18.94 20.02 C 19.64 20.02 20.3 19.64 20.67 18.98 C 22.22 16.27 22.41 12.98 21.19 10.12 C 21.05 9.8 20.72 9.56 20.39 9.52 C 20.02 9.52 19.64 9.7 19.45 9.98 Z M 10.59 12.61 C 9.8 13.36 9.8 14.62 10.59 15.42 C 11.39 16.22 12.66 16.22 13.41 15.42 L 19.08 6.94 Z M 24 24";
+    out property <string> chain: "M3.9,12c0,-1.71 1.39,-3.1 3.1,-3.1h4L11,7L7,7c-2.76,0 -5,2.24 -5,5s2.24,5 5,5h4v-1.9L7,15.1c-1.71,0 -3.1,-1.39 -3.1,-3.1zM8,13h8v-2L8,11v2zM17,7h-4v1.9h4c1.71,0 3.1,1.39 3.1,3.1s-1.39,3.1 -3.1,3.1h-4L13,17h4c2.76,0 5,-2.24 5,-5s-2.24,-5 -5,-5z";
     out property <string> bolt: "M 10.69 21 C 10.31 21 10.03 20.67 10.08 20.34 L 11.02 14.02 L 7.5 14.02 C 6.61 14.02 7.17 13.27 7.17 13.22 C 8.44 10.97 10.36 7.69 12.84 3.28 C 12.94 3.09 13.12 3 13.36 3 C 13.69 3 13.97 3.33 13.92 3.66 L 13.03 9.98 L 16.5 9.98 C 16.92 9.98 17.16 10.17 16.92 10.64 C 13.64 16.41 11.72 19.73 11.16 20.72 C 11.06 20.91 10.88 21 10.69 21 Z M 24 24";
     // the WARP page: Material's cloud, on a 24 grid
     out property <string> warp: "M19.35 10.04C18.67 6.59 15.64 4 12 4 9.11 4 6.6 5.64 5.35 8.04 2.34 8.36 0 10.91 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96z";
@@ -206,6 +213,102 @@ export global Icons {
     out property <string> argo: "M55.4,19.3c-1.3,-2.6 -3,-5.2 -5,-7.7c-1.1,-1.3 -2.3,-2.5 -3.5,-3.6c4.6,1.8 8.4,3.3 8.6,3.4C55.6,11.4 55.8,14.6 55.4,19.3L55.4,19.3zM34.8,3.4c4.3,2.3 8.5,6.5 11.7,12c4.2,7.3 5.5,15 3.9,20.5c-1.7,-4.9 -4.5,-10 -8.5,-14.7C34.9,12.8 26.1,7.7 18.4,6.6C24.4,4.3 30.6,2 30.9,2C31,2 32.5,2.5 34.8,3.4L34.8,3.4zM29.1,62c-17.5,-6.8 -21.9,-29.8 -22.8,-42.3c6.3,2.6 12.8,8.5 17.5,16.6C29.1,45.3 30.8,54.9 29.1,62L29.1,62zM6.2,16.6c-0.1,-3.2 0,-5.2 0.1,-5.3c0.1,-0.1 3.5,-1.5 7.7,-3.1C21.8,9 30.8,15.7 36.9,26.1c6.7,11.6 7.6,24.2 2.8,31c0.2,-7.9 -3.4,-17.5 -10.5,-25.9C22.3,23.1 13.8,17.9 6.2,16.6L6.2,16.6z";
     // MHR's Google G (hiddify-app assets/images/google_g.svg), on a 58 grid from -5
     out property <string> mhr: "M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z";
+}
+
+// Slint's own switch and button have the theme's colour paler than the rest of the page.
+component Switch inherits Rectangle {
+    in property <bool> enabled: true;
+    in-out property <bool> checked;
+    in property <string> label;
+    callback toggled();
+    function toggle() {
+        if root.enabled {
+            root.checked = !root.checked;
+            root.toggled();
+        }
+    }
+    min-width: 40px;
+    max-width: 40px;
+    min-height: 20px;
+    accessible-role: switch;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-action-default => { root.toggle(); }
+    forward-focus: keys;
+    keys := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if event.text == " " || event.text == "\n" {
+                root.toggle();
+                return accept;
+            }
+            reject
+        }
+    }
+    Rectangle {
+        y: (parent.height - self.height) / 2;
+        width: 40px;
+        height: 20px;
+        border-radius: 10px;
+        border-width: root.checked && !keys.has-focus ? 0px : keys.has-focus ? 2px : 1px;
+        border-color: keys.has-focus ? Theme.text : Theme.muted;
+        background: root.checked ? Theme.accent.with-alpha(root.enabled ? 1 : 0.4) : transparent;
+        Rectangle {
+            x: root.checked ? 24px : 4px;
+            y: 4px;
+            width: 12px;
+            height: 12px;
+            border-radius: 6px;
+            background: root.checked ? Theme.on-accent : Theme.muted;
+            animate x { duration: 120ms; }
+        }
+    }
+    TouchArea {
+        enabled: root.enabled;
+        clicked => { root.toggle(); }
+    }
+}
+
+// The button that does what its dialog or page is for; not while it is only there to stop that.
+component MainButton inherits Rectangle {
+    in property <bool> enabled: true;
+    in property <bool> primary: true;
+    property <color> back: root.primary ? Theme.accent : Theme.border;
+    in property <string> text;
+    callback clicked();
+    min-width: max(80px, label.min-width + 24px);
+    min-height: 32px;
+    border-radius: 4px;
+    border-width: keys.has-focus ? 2px : 0px;
+    border-color: Theme.text;
+    background: !root.enabled ? root.back.with-alpha(0.3) : touch.pressed ? root.back.darker(30%) : touch.has-hover ? root.back.darker(12%) : root.back;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    forward-focus: keys;
+    keys := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if event.text == " " || event.text == "\n" {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+    label := Text {
+        text: root.text;
+        color: root.primary ? Theme.on-accent : Theme.text;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
 }
 
 // A section's icon in the theme: Hiddify's icon in the accent colour on a faint accent tile, lit while active.
@@ -519,6 +622,7 @@ component RuleCard inherits Rectangle {
         VerticalLayout {
             alignment: center;
             Switch {
+                label: root.item.name;
                 checked: root.item.enabled;
                 toggled => { root.toggled(self.checked); }
             }
@@ -571,6 +675,7 @@ component SwitchRow inherits HorizontalLayout {
         vertical-alignment: center;
     }
     Switch {
+        label: root.text;
         enabled: root.enabled;
         checked <=> root.checked;
         toggled => { root.toggled(); }
@@ -798,7 +903,7 @@ component PowerButton inherits Rectangle {
     width: 76px;
     height: 76px;
     border-radius: self.width / 2;
-    background: on ? @linear-gradient(135deg, Theme.accent 0%, Theme.accent2 100%) : Theme.surface;
+    background: on ? @linear-gradient(135deg, Theme.accent 0%, Theme.accent.darker(30%) 100%) : Theme.surface;
     border-width: on ? 0px : 2px;
     border-color: Theme.accent;
     drop-shadow-color: on || busy ? Theme.accent.with-alpha(0.7) : Theme.accent.with-alpha(0.15);
@@ -811,7 +916,7 @@ component PowerButton inherits Rectangle {
         viewbox-width: 24;
         viewbox-height: 24;
         commands: "M 12 3 L 12 12 M 6.3 6.3 A 8 8 0 1 0 17.7 6.3";
-        stroke: root.on ? #06121c : Theme.accent;
+        stroke: root.on ? Theme.on-accent : Theme.accent;
         stroke-width: 2.4px;
         fill: transparent;
     }
@@ -1303,6 +1408,9 @@ export component AppWindow inherits Window {
             root.menu-open = false;
         } else if root.section == 4 && root.in-section {
             root.section = 3;
+        } else if root.chain-back && root.in-section {
+            root.section = 17;
+            root.chain-back = false;
         } else if root.in-section && !root.argo-back-home {
             root.section = -1;
         } else if root.page != 0 {
@@ -1315,24 +1423,42 @@ export component AppWindow inherits Window {
         return true;
     }
 
-    in-out property <bool> dark <=> Theme.dark;
-    init => {
+    // as the system, dark or light; and in the system's colour, black and white alone, or another of the list
+    in-out property <int> theme;
+    in property <[string]> theme-labels;
+    in-out property <int> colour;
+    in property <[string]> colour-labels;
+    in property <[color]> colours;
+    in property <bool> system-dark: true;
+    in property <color> system-accent: transparent;
+    out property <bool> dark: root.theme == 0 ? root.system-dark : root.theme == 1;
+    out property <color> accent: Theme.accent;
+    property <color> tint: root.colour == 0 ? root.system-accent : root.colours[root.colour];
+    callback look-changed();
+    public function look() {
+        Theme.dark = root.dark;
+        Theme.tint = root.tint;
         Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light;
+        root.look-changed();
+    }
+    init => {
+        root.look();
         back-keys.focus();
     }
-    changed dark => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
+    changed dark => { root.look(); }
+    changed tint => { root.look(); }
 
     // 0 home, 1 settings, 2 config, 3 traffic
     in-out property <int> page: 0;
     in-out property <bool> menu-open: false;
     in property <string> app-version;
-    // in settings: -1 the list of sections, 0 general, 1 DNS, 2 UDP noise, 3 routing, 5 MHR, 6 inbound, 7 fragment, 8 uTLS, 9 Argo, 10 WARP, 11 Psiphon, 12 Proton, 13 the spoof, 14 DNSTT, 15 Tor, 16 the net tools; the menu always opens the list
+    // in settings: -1 the list of sections, 0 general, 1 DNS, 2 UDP noise, 3 routing, 5 MHR, 6 inbound, 7 fragment, 8 uTLS, 9 Argo, 10 WARP, 11 Psiphon, 12 Proton, 13 the spoof, 14 DNSTT, 15 Tor, 16 the net tools, 17 the chain; the menu always opens the list
     in-out property <int> section: -1;
     // a built-in profile's page was opened from Home's Edit: its back goes there
     in-out property <bool> argo-back-home;
     property <bool> in-section: root.page == 1 && root.section >= 0;
     // 4 is a rule of the routing page, whose back goes to the routing page
-    property <[string]> section-titles: ["GENERAL", "DNS", "UDP NOISE", "ROUTING", "RULE", "MHR", "INBOUND", "FRAGMENT", "UTLS", "ARGO", "WARP", "PSIPHON", "PROTON", "SPOOF", "DNSTT", "TOR", "NET TOOLS"];
+    property <[string]> section-titles: ["GENERAL", "DNS", "UDP NOISE", "ROUTING", "RULE", "MHR", "INBOUND", "FRAGMENT", "UTLS", "ARGO", "WARP", "PSIPHON", "PROTON", "SPOOF", "DNSTT", "TOR", "NET TOOLS", "CHAIN"];
 
     // home
     in property <[string]> profiles;
@@ -1374,6 +1500,9 @@ export component AppWindow inherits Window {
     in property <bool> profile-remote;
     callback edit-profile();
     callback update-profile();
+    // who it is asked for as: one of these, the last the user's own text
+    in property <[string]> agent-labels;
+    in-out property <int> dialog-agent;
     in-out property <string> dialog-user-agent;
     in-out property <int> dialog-route;
     in property <[string]> route-labels;
@@ -1462,6 +1591,10 @@ export component AppWindow inherits Window {
     in-out property <int> psiphon-region;
     in property <[string]> psiphon-protocol-labels;
     in-out property <int> psiphon-protocol;
+    // Auto, then those of the protocol, where its servers have several
+    in property <bool> psiphon-takes-name: true;
+    in property <[string]> psiphon-port-labels;
+    in-out property <int> psiphon-port;
     in-out property <int> psiphon-route;
     in-out property <string> psiphon-edges;
     in-out property <string> psiphon-names;
@@ -1510,7 +1643,7 @@ export component AppWindow inherits Window {
     callback tor-changed();
     callback tor-get();
 
-    // Home's quick settings (src/store.rs Chain): one hop around the profile that connects, extra security
+    // Settings > Chain (src/store.rs Chain): one hop around the profile that connects, extra security
     // after it or the unblocker before it. Changes call settings-changed().
     // index of chain-status-labels: Off, Extra security, Unblocker
     in-out property <int> chain-status;
@@ -1521,6 +1654,9 @@ export component AppWindow inherits Window {
     // the settings section of the hop's mode, -1 none (Config)
     in property <int> chain-edit-section: -1;
     in property <string> chain-note;
+    in-out property <bool> chain-cut: true;
+    // the page of a hop was opened from the chain's
+    property <bool> chain-back;
 
     // Settings > Proton (src/proton.rs). Signed out: the login form, then the 2FA code when Proton asks;
     // the CAPTCHA opens in a window of its own (proton-captcha while it is open).
@@ -1642,6 +1778,7 @@ export component AppWindow inherits Window {
     changed section => { root.section-opened(); }
     changed page => { root.section-opened(); }
     function section-opened() {
+        if !root.in-section { root.chain-back = false; }
         if root.android-ui { back-keys.focus(); }
         if root.page == 1 && root.section == 5 { root.mhr-ca-open(); }
         if root.page == 1 && root.section == 9 && (!root.android-ui || root.android-argo-servers-ready) {
@@ -1687,6 +1824,7 @@ export component AppWindow inherits Window {
     callback download-rule-sets();
     in-out property <string> remote-dns;
     in-out property <string> direct-dns;
+    in-out property <bool> remote-only: true;
     in-out property <bool> fake-dns;
     in-out property <[HostRow]> hosts;
     pure callback host-name-ok(string) -> bool;
@@ -1854,7 +1992,7 @@ export component AppWindow inherits Window {
                         root.editing = -1;
                         root.dialog-name = "";
                         root.dialog-content = clipboard.text;
-                        root.dialog-user-agent = "";
+                        root.dialog-agent = 0;
                         root.dialog-route = 0;
                         root.adding = true;
                         root.add-profile("", root.dialog-content);
@@ -1887,7 +2025,6 @@ export component AppWindow inherits Window {
             padding: 12px;
             padding-bottom: 8px;
             spacing: 10px;
-            alignment: start;
             if !root.in-section && root.page != 2: Hamburger {
                 clicked => { root.menu-open = true; }
             }
@@ -1898,6 +2035,7 @@ export component AppWindow inherits Window {
                 alignment: center;
                 Image {
                     source: @image-url("../assets/logo-mark.png");
+                    colorize: Theme.accent;
                     height: 30px;
                     width: 26px;
                 }
@@ -1909,6 +2047,9 @@ export component AppWindow inherits Window {
                 font-weight: 700;
                 letter-spacing: 5px;
                 vertical-alignment: center;
+                // all the room there is: on Android it kept the width of the page's before, and SETTINGS was SETT
+                horizontal-stretch: 1;
+                overflow: elide;
             }
         }
         Rectangle {
@@ -2005,7 +2146,7 @@ export component AppWindow inherits Window {
                             root.editing = -1;
                             root.dialog-name = "";
                             root.dialog-content = "";
-                            root.dialog-user-agent = "";
+                            root.dialog-agent = 0;
                             root.dialog-route = 0;
                             root.add-error = "";
                             root.adding = true;
@@ -2109,6 +2250,7 @@ export component AppWindow inherits Window {
                     spacing: 14px;
                     Image {
                         source: @image-url("../assets/logo-mark.png");
+                        colorize: Theme.accent;
                         height: 150px;
                         opacity: root.state == "on" ? 1 : 0.3;
                         animate opacity { duration: 400ms; }
@@ -2546,9 +2688,8 @@ export component AppWindow inherits Window {
                     text: "Cancel";
                     clicked => { root.navigate-back(); }
                 }
-                Button {
+                MainButton {
                     text: "Save";
-                    primary: true;
                     clicked => { root.config-save(); }
                 }
             }
@@ -2566,6 +2707,12 @@ export component AppWindow inherits Window {
                     icon: Icons.general;
                     description: root.android-ui ? "Theme, URL test" : "Theme, start on login, URL test";
                     clicked => { root.section = 0; }
+                }
+                SectionRow {
+                    title: "Chain";
+                    icon: Icons.chain;
+                    description: root.chain-status == 0 ? "One more hop before or after the profile" : root.chain-status-labels[root.chain-status] + ": " + root.chain-mode-labels[root.chain-mode];
+                    clicked => { root.section = 17; }
                 }
                 SectionRow {
                     title: "DNS";
@@ -2673,10 +2820,21 @@ export component AppWindow inherits Window {
                 // the page's own height, not stretched to the window's
                 alignment: start;
                 if root.section == 0: Card {
-                    SwitchRow {
-                        text: "Dark mode";
-                        checked <=> root.dark;
-                        toggled => { root.settings-changed(); }
+                    Field {
+                        label: "Theme";
+                        ComboBox {
+                            model: root.theme-labels;
+                            current-index <=> root.theme;
+                            selected => { root.settings-changed(); }
+                        }
+                    }
+                    Field {
+                        label: "Colour, of the logo too";
+                        ComboBox {
+                            model: root.colour-labels;
+                            current-index <=> root.colour;
+                            selected => { root.settings-changed(); }
+                        }
                     }
                     if !root.android-ui: SwitchRow {
                         text: "Start when I log in";
@@ -3017,13 +3175,18 @@ export component AppWindow inherits Window {
                     }
                     HorizontalLayout {
                         alignment: end;
-                        Button {
+                        MainButton {
                             text: "Save";
-                            primary: true;
                             enabled: root.profiles-editable;
                             clicked => { root.save-android-dns(); }
                         }
                     }
+                    SwitchRow {
+                        text: "Sites by Remote DNS alone";
+                        checked <=> root.remote-only;
+                        toggled => { root.settings-changed(); }
+                    }
+                    Note { text: "A proxy's server may read each site's name and ask its own DNS for it, which a DNS leak test shows: Argo's do, and many of Xray's. On, it goes to the address that your Remote DNS gave: the site's ClientHello reaches it in two pieces. Turn it off if a site does not open with it."; }
                     SwitchRow {
                         text: "Fake DNS";
                         checked <=> root.fake-dns;
@@ -3042,6 +3205,12 @@ export component AppWindow inherits Window {
                         text <=> root.direct-dns;
                         edited => { root.settings-changed(); }
                     }
+                    SwitchRow {
+                        text: "Sites by Remote DNS alone";
+                        checked <=> root.remote-only;
+                        toggled => { root.settings-changed(); }
+                    }
+                    Note { text: "A proxy's server may read each site's name and ask its own DNS for it, which a DNS leak test shows: Argo's do, and many of Xray's. On, it goes to the address that your Remote DNS gave: the site's ClientHello reaches it in two pieces. Turn it off if a site does not open with it."; }
                     SwitchRow {
                         text: "Fake DNS";
                         checked <=> root.fake-dns;
@@ -3125,9 +3294,8 @@ export component AppWindow inherits Window {
                             text: root.tool-way == 0 ? "From this device, past Jiyu's connection." : root.route-note;
                         }
                     }
-                    Button {
+                    MainButton {
                         text: root.tool-busy ? "Testing…" : "Test";
-                        primary: true;
                         enabled: !root.tool-busy && root.tool-target != "";
                         clicked => { root.tool-run(); }
                     }
@@ -3745,7 +3913,7 @@ export component AppWindow inherits Window {
                             selected => { root.settings-changed(); }
                         }
                         Note {
-                            text: "VMess over TLS, with WebSocket or gRPC. If one does not connect, try the other.";
+                            text: "VMess over TLS, with WebSocket or gRPC. gRPC opens sites sooner: they share one connection. If one does not connect, try the other.";
                         }
                     }
                     Field {
@@ -3956,9 +4124,8 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
-                    Button {
+                    MainButton {
                         text: "Log in";
-                        primary: true;
                         enabled: !root.proton-busy && root.proton-user != "" && root.proton-pass != "";
                         clicked => {
                             root.proton-login(root.proton-user, root.proton-pass);
@@ -3984,9 +4151,8 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
-                    Button {
+                    MainButton {
                         text: "Submit";
-                        primary: true;
                         enabled: !root.proton-busy && root.proton-code != "";
                         clicked => { root.proton-send-code(root.proton-code); }
                     }
@@ -4178,9 +4344,8 @@ export component AppWindow inherits Window {
                         text <=> root.tunnel-secret;
                         hint-text: "Password of a bundle, or another key";
                     }
-                    Button {
+                    MainButton {
                         text: "Read";
-                        primary: true;
                         enabled: root.tunnel-links != "";
                         clicked => { root.tunnel-read(); }
                     }
@@ -4370,7 +4535,7 @@ export component AppWindow inherits Window {
                     if root.android-ui && root.dnstt-scanning: Note {
                         text: "It goes on with the screen off or another app open. Closing Jiyu ends it.";
                     }
-                    Button {
+                    MainButton {
                         text: root.dnstt-scanning ? "Stop" : "Start scan";
                         primary: !root.dnstt-scanning;
                         clicked => {
@@ -4650,6 +4815,65 @@ export component AppWindow inherits Window {
                 if root.section == 10: Note {
                     text: "To use it, pick \"WARP\" under Built in on the home page. The subscription and server list routes named WARP use it too.";
                 }
+                // the chain: one hop around the profile that connects, its route top to bottom as the traffic goes
+                if root.section == 17: Card {
+                    Field {
+                        label: "Chain";
+                        ComboBox {
+                            model: root.chain-status-labels;
+                            current-index <=> root.chain-status;
+                            selected => { root.settings-changed(); }
+                        }
+                        Note { text: root.chain-status == 0 ? "One more hop around the profile that connects: Extra security goes after it, so that sites see the hop's address; Unblocker before it, to reach its server past a filter." : root.chain-note; }
+                    }
+                }
+                if root.section == 17 && root.chain-status != 0: Card {
+                    title: "ROUTE";
+                    Text { text: "This device"; color: Theme.muted; }
+                    Text { text: "↓"; color: Theme.accent; }
+                    // the unblocker before the profile, extra security after it
+                    if root.chain-status == 1: Text {
+                        text: root.profiles.length > 0 ? root.profiles[root.profile-index] : "No profile";
+                        color: Theme.text;
+                        overflow: elide;
+                    }
+                    if root.chain-status == 1: Text { text: "↓"; color: Theme.accent; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        ComboBox {
+                            horizontal-stretch: 1;
+                            model: root.chain-mode-labels;
+                            current-index <=> root.chain-mode;
+                            selected => { root.settings-changed(); }
+                        }
+                        // the hop's own page, whose back comes here
+                        if root.chain-edit-section >= 0: Button {
+                            text: "Settings";
+                            clicked => {
+                                root.section = root.chain-edit-section;
+                                root.chain-back = true;
+                            }
+                        }
+                    }
+                    if root.chain-status == 2: Text { text: "↓"; color: Theme.accent; }
+                    if root.chain-status == 2: Text {
+                        text: root.profiles.length > 0 ? root.profiles[root.profile-index] : "No profile";
+                        color: Theme.text;
+                        overflow: elide;
+                    }
+                    Text { text: "↓"; color: Theme.accent; }
+                    Text { text: "Internet"; color: Theme.muted; }
+                }
+                if root.section == 17: Card {
+                    SwitchRow {
+                        text: "Fragment inside the chain";
+                        checked <=> root.chain-cut;
+                        toggled => { root.settings-changed(); }
+                    }
+                    Note {
+                        text: "The second hop's ClientHello goes through the first in two pieces. Else a proxy that reads names, as Argo's servers and many of Xray's do, takes it to the site it names and not to the hop's server: Psiphon over TLS, Proton's Stealth and REALITY do not connect then. It costs no speed. The filter never sees it: what it sees is as Settings > Fragment says.";
+                    }
+                }
                 if root.section == 15: Card {
                     Field {
                         label: "Bridge";
@@ -4755,19 +4979,25 @@ export component AppWindow inherits Window {
                         ComboBox {
                             model: root.psiphon-protocol-labels;
                             current-index <=> root.psiphon-protocol;
+                            selected => {
+                                root.psiphon-port = 0;
+                                root.settings-changed();
+                            }
+                        }
+                    }
+                    if root.psiphon-port-labels.length > 1: Field {
+                        label: "Port";
+                        ComboBox {
+                            model: root.psiphon-port-labels;
+                            current-index <=> root.psiphon-port;
                             selected => { root.settings-changed(); }
                         }
                     }
                     Note {
-                        text: "Auto tries them all at once and keeps the first that connects.";
+                        text: root.psiphon-port-labels.length > 1 ? "Each server has one port for it: only those at the port you pick are tried." : "Auto tries them all at once and keeps the first that connects.";
                     }
-                }
-                if root.section == 11: Card {
-                    title: "DOMAIN FRONTING";
-                    Note {
-                        text: "Where Psiphon's own servers are blocked, it reaches those behind a CDN through one of the CDN's many addresses, under the name of another site. It finds both by itself; what you set here is used instead.";
-                    }
-                    Field {
+                    // only where a filter sees a name that the servers do not go by
+                    if root.psiphon-takes-name: Field {
                         label: "SNI (the name the filter sees)";
                         HintLineEdit {
                             text <=> root.psiphon-names;
@@ -4775,8 +5005,21 @@ export component AppWindow inherits Window {
                             edited => { root.settings-changed(); }
                         }
                         Note {
-                            text: "For more than one, put commas between them. The Meek and TLS protocols that go straight to a server use it too. Cloudflare takes no other site's name: there the hello has none.";
+                            text: "Any name: Psiphon's servers do not look at it. For more than one, put commas between them. Cloudflare takes no other site's name: there the hello has none.";
                         }
+                        if root.psiphon-names != "": Button {
+                            text: "Clear, back to automatic";
+                            clicked => {
+                                root.psiphon-names = "";
+                                root.settings-changed();
+                            }
+                        }
+                    }
+                }
+                if root.section == 11: Card {
+                    title: "DOMAIN FRONTING";
+                    Note {
+                        text: "Where Psiphon's own servers are blocked, it reaches those behind a CDN through one of the CDN's many addresses, under the name of another site. It finds both by itself; what you set here is used instead.";
                     }
                     Field {
                         label: "Scan a CDN for IPs";
@@ -4788,7 +5031,7 @@ export component AppWindow inherits Window {
                                 model: root.psiphon-cdn-labels;
                                 current-index <=> root.psiphon-cdn;
                             }
-                            Button {
+                            MainButton {
                                 text: root.psiphon-scanning ? "Stop" : "Start scan";
                                 primary: !root.psiphon-scanning;
                                 clicked => {
@@ -4801,7 +5044,7 @@ export component AppWindow inherits Window {
                             text: root.psiphon-scan-note;
                         }
                         Note {
-                            text: "Tries the CDN's official addresses, 40 a second, with a real tunnel under the SNI above, until 20 work. They go into the list below. Hardly any of Cloudflare's lead to Psiphon.";
+                            text: "Tries the CDN's official addresses, 40 a second, with a real tunnel under the SNI you set, or ours, until 20 work. They go into the list below. Hardly any of Cloudflare's lead to Psiphon.";
                         }
                     }
                     Field {
@@ -5120,111 +5363,6 @@ export component AppWindow inherits Window {
                 }
             }
 
-            // the chain: one hop around the profile that connects, its route top to bottom as the traffic goes
-            Rectangle {
-                height: 1px;
-                background: Theme.border;
-            }
-            HorizontalLayout {
-                padding-top: 8px;
-                spacing: 8px;
-                Text {
-                    text: "CHAIN";
-                    color: Theme.muted;
-                    font-size: 12px;
-                    letter-spacing: 2px;
-                    vertical-alignment: center;
-                    horizontal-stretch: 1;
-                }
-                ComboBox {
-                    width: 140px;
-                    model: root.chain-status-labels;
-                    current-index <=> root.chain-status;
-                    selected => { root.settings-changed(); }
-                }
-            }
-            if root.chain-status != 0: VerticalLayout {
-                spacing: 2px;
-                padding-left: 4px;
-                Text {
-                    text: "This device";
-                    color: Theme.muted;
-                    font-size: 12px;
-                }
-                Text {
-                    text: "↓";
-                    color: Theme.accent;
-                }
-                // the unblocker before the profile, extra security after it
-                if root.chain-status == 1: Text {
-                    text: root.profiles.length > 0 ? root.profiles[root.profile-index] : "No profile";
-                    color: Theme.text;
-                    font-size: 12px;
-                    overflow: elide;
-                }
-                if root.chain-status == 1: Text {
-                    text: "↓";
-                    color: Theme.accent;
-                }
-                HorizontalLayout {
-                    spacing: 6px;
-                    Rectangle {
-                        horizontal-stretch: 1;
-                        background: Theme.accent.with-alpha(0.08);
-                        border-radius: 8px;
-                        border-width: 1px;
-                        border-color: Theme.accent;
-                        ComboBox {
-                            width: parent.width;
-                            model: root.chain-mode-labels;
-                            current-index <=> root.chain-mode;
-                            selected => { root.settings-changed(); }
-                        }
-                    }
-                    // the hop's settings page, as a built-in's Edit opens it
-                    if root.chain-edit-section >= 0: IconTile {
-                        width: 32px;
-                        height: 32px;
-                        icon: Icons.settings;
-                        active: chain-edit.has-hover;
-                        chain-edit := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => {
-                                root.page = 1;
-                                root.section = root.chain-edit-section;
-                                root.argo-back-home = true;
-                                root.menu-open = false;
-                            }
-                        }
-                    }
-                }
-                if root.chain-status == 2: Text {
-                    text: "↓";
-                    color: Theme.accent;
-                }
-                if root.chain-status == 2: Text {
-                    text: root.profiles.length > 0 ? root.profiles[root.profile-index] : "No profile";
-                    color: Theme.text;
-                    font-size: 12px;
-                    overflow: elide;
-                }
-                Text {
-                    text: "↓";
-                    color: Theme.accent;
-                }
-                Text {
-                    text: "Internet";
-                    color: Theme.muted;
-                    font-size: 12px;
-                }
-                Rectangle { height: 6px; }
-                Text {
-                    text: root.chain-note;
-                    color: Theme.muted;
-                    font-size: 11px;
-                    wrap: word-wrap;
-                }
-            }
             Rectangle {
                 height: 1px;
                 background: Theme.border;
@@ -5390,24 +5528,30 @@ export component AppWindow inherits Window {
                 wrap: word-wrap;
             }
             if !root.android-ui || root.height > 440px: Text {
-                text: (root.android-ui ? "For a subscription link: the way it is downloaded. " : "For a subscription link: its user agent, and the way it is downloaded. ") + root.route-note;
+                text: "For a subscription link: the app it is asked for as (a panel may answer each another way), and the way it is downloaded. " + root.route-note;
                 color: Theme.muted;
                 font-size: 12px;
                 wrap: word-wrap;
             }
             HorizontalLayout {
                 spacing: 8px;
-                if !root.android-ui: HintLineEdit {
+                ComboBox {
                     horizontal-stretch: 1;
-                    text <=> root.dialog-user-agent;
-                    hint-text: "User agent (default: Jiyu's)";
+                    enabled: !root.profile-busy;
+                    model: root.agent-labels;
+                    current-index <=> root.dialog-agent;
                 }
                 ComboBox {
-                    width: root.android-ui ? parent.width : 120px;
+                    horizontal-stretch: 1;
                     enabled: !root.profile-busy;
                     model: root.route-labels;
                     current-index <=> root.dialog-route;
                 }
+            }
+            if root.dialog-agent == root.agent-labels.length - 1: HintLineEdit {
+                enabled: !root.profile-busy;
+                text <=> root.dialog-user-agent;
+                hint-text: "User agent";
             }
             if root.add-error != "": Text {
                 text: root.add-error;
@@ -5422,9 +5566,8 @@ export component AppWindow inherits Window {
                     enabled: !root.profile-busy;
                     clicked => { root.adding = false; }
                 }
-                Button {
+                MainButton {
                     text: "Save";
-                    primary: true;
                     enabled: !root.android-ui || (root.profiles-fetchable && root.dialog-content != "");
                     clicked => { root.add-profile(root.dialog-name, root.dialog-content); }
                 }
@@ -5453,9 +5596,8 @@ export component AppWindow inherits Window {
                     text: "Cancel";
                     clicked => { root.confirm-delete = false; }
                 }
-                Button {
+                MainButton {
                     text: "Delete";
-                    primary: true;
                     enabled: !root.android-ui || root.profiles-editable;
                     clicked => {
                         root.delete-profile();
@@ -5486,9 +5628,8 @@ export component AppWindow inherits Window {
                     text: "Cancel";
                     clicked => { root.confirm-proton-logout = false; }
                 }
-                Button {
+                MainButton {
                     text: "Log out";
-                    primary: true;
                     clicked => {
                         root.proton-logout();
                         root.confirm-proton-logout = false;
@@ -5503,7 +5644,8 @@ export component AppWindow inherits Window {
 // The tray icon: a click opens the window; its menu opens it, connects or disconnects, and quits.
 export component Tray inherits SystemTrayIcon {
     // a solid mark of its own at 32 px: the logo's thin outline fades to a smudge at the panel's 16 px
-    icon: @image-url("../assets/tray.png");
+    in property <image> mark: @image-url("../assets/tray.png");
+    icon: root.mark;
     title: "Jiyu";
     tooltip: "Jiyu";
     in property <string> state: "off";

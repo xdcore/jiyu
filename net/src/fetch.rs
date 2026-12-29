@@ -16,6 +16,22 @@ use std::time::Duration;
 /// Ask panels for share links. Advertising sing-box can drop VLESS over XHTTP before import.
 pub const SUBSCRIPTION_AGENT: &str = concat!("Jiyu/", env!("CARGO_PKG_VERSION"));
 
+/// The clients a subscription can be asked for as, as panels pick by it what they answer and to whom: the name, which a profile keeps
+/// (for the first ""), and the header.
+pub const AGENTS: [(&str, &str); 5] = [
+    ("Jiyu", SUBSCRIPTION_AGENT),
+    ("v2rayNG", "v2rayNG/2.3.15"),
+    ("v2rayN", "v2rayN/7.25.6"),
+    ("Hiddify", "HiddifyNext/5.9.15 (android) like ClashMeta v2ray sing-box"),
+    ("sing-box", "SFA/1.14.12 (sing-box 1.14.12)"),
+];
+
+/// The header for what a profile keeps: one of `AGENTS`, or the user's own text.
+pub fn agent(kept: &str) -> &str {
+    let kept = kept.trim();
+    AGENTS.iter().find(|a| a.0 == kept).map_or(if kept.is_empty() { SUBSCRIPTION_AGENT } else { kept }, |a| a.1)
+}
+
 /// The fetch routes, as the settings say them (WARP's also as its tunnel, `warp_masque`), and their names.
 pub const ROUTES: [(&str, &str); 7] = [("", "Direct"), ("proxy", "Proxy"), ("fragment", "Fragment"), ("warp", "WARP"), ("tor", "Tor"), ("dnstt", "DNSTT"), ("mhr", "MHR")];
 /// Where the settings have the config that the route `dnstt` runs: the app's, of the tunnel picked on its page.
@@ -424,6 +440,13 @@ mod tests {
         let (status, _, body) = route.https_request(request, hello, Some(&resolver), Duration::from_secs(5)).await.unwrap();
         assert_eq!((status, body.as_slice()), (200, b"accepted".as_slice()));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// What panels look for in the header (Marzban's patterns, and those made after them).
+    #[test]
+    fn agents_by_their_names() {
+        assert_eq!((agent(""), agent("Jiyu"), agent(" my/1 ")), (SUBSCRIPTION_AGENT, SUBSCRIPTION_AGENT, "my/1"));
+        assert_eq!(AGENTS.map(|a| agent(a.0).split('/').next().unwrap()), ["Jiyu", "v2rayNG", "v2rayN", "HiddifyNext", "SFA"]);
     }
 
     /// A plain HTTP server that redirects once: the GET follows it and reads the headers.
