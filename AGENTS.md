@@ -134,7 +134,7 @@ picked by `cfg` (`#[cfg_attr(windows, path = …)]`). A change to one side's fil
   flag; no server answers it). Each but ttl is forged (`packet::forged`) from a real
   packet of the kernel's own on the connection (one is made to go by toggling TCP_REPAIR, kept from the server by the socket's
   TTL of 1, and caught on an `AF_PACKET` tap), so every field (IP ID, DF, TOS, window, the timestamp it echoes) is the kernel's
-  but for the one the mode changes; it goes whole over an `IPPROTO_RAW` socket. Root's, so Linux only, and the app's own tests of them are the service's (rpc `Test`). ttl: sent from pages that
+  but for the one the mode changes; it goes whole over an `IPPROTO_RAW` socket. Root's (the service's on Windows, by WinDivert), and the app's own tests of them are the service's (rpc `Test`). ttl: sent from pages that
   then get the real hello, which the kernel sends again; no root, the only one of Android.
   "Content" (`http`) makes the fake packet a web request: a filter that gives the connection to its HTTP engine
   for it never reads the ClientHello after. On the owner's network (2026-12-28, TTL 10) a blocked site opened 12 times of 12 by it,
@@ -266,7 +266,7 @@ Ctrl+C copies the picked config (its link, else JSON: `configs::shared`), Ctrl+V
 
 ### Testing a protocol on the internet: `jiyu open`
 
-The installed app (`src/agent.rs`, Linux alone) opens a tunnel for an agent's own tests, a SOCKS5 and HTTP proxy on 127.0.0.1, beside the
+The installed app (`src/agent.rs`, the desktops') opens a tunnel for an agent's own tests, a SOCKS5 and HTTP proxy on 127.0.0.1, beside the
 owner's connection and past it, so nothing of theirs is touched. Ask the owner for the password (Settings > Inbound > Tests by a program):
 good for an hour from its first use. Never look for it, or for a key, in Jiyu's files.
 
@@ -330,8 +330,8 @@ Android's side of each is the file of the same name in `android/src/`.
 | DNS: only the user's two servers, for a proxy's server too | `net/src/dns.rs`, `relay::relay` |
 | Hosts: names with addresses of the user's, before any server, for fetches too | `net/src/dns.rs`, `src/hosts.rs` (the page, both apps) |
 | Net tools: DNS, TCP, HTTP and ping, Direct or Proxy | `net/src/tools.rs`, `src/tools.rs` (the page, both apps) |
-| BBR: a loss does not slow what TCP sends | `net/src/congestion.rs`, `service/src/wg/net.rs` |
-| Fewer ACKs: a download by TCP leaves the upload free, in every protocol | `net/src/roam.rs`, `net/src/acks.rs` |
+| BBR: a loss does not slow what TCP sends | `net/src/congestion.rs`, `service/src/wg/net.rs`; Windows: `firewall.rs` `Template` |
+| Fewer ACKs: a download by TCP leaves the upload free, in every protocol | `net/src/roam.rs`, `net/src/acks.rs`; Windows: the same `Template` |
 | UDP noise (stored as `wireguard-noise`; `stun` in a new install), the only noise source: WireGuard, WARP, the QUIC protocols, mKCP, OpenVPN; not AmneziaWG, DNS or Psiphon | `net/src/noise.rs` |
 | An idle or slept-through tunnel made again, noise before every handshake | `net/src/warp_link.rs`, `service/src/wg/tunnel.rs` |
 | Chain (Settings > Chain): hops (Psiphon, Tor, WARP, Proton, Argo, Config; the unblocker also Fragment), built-ins WARP, Psiphon, Tor, Proton, MHR, Fragment, DNSTT, Argo | `net/src/chain.rs`; `src/store.rs` `Chain` (the Config hop is the config picked last under Mine), `src/argo.rs` `BUILTINS` |
@@ -340,7 +340,7 @@ Android's side of each is the file of the same name in `android/src/`.
 | Tor: the kind of bridge, bridges of the user's, new ones from its service, the exit's country | `net/src/tor.rs`, `src/tor.rs` (the page, both apps) |
 | Proton VPN: SRP login, CAPTCHA, 2FA, server list (cached) with loads and scores (`apply_status`, after ProtonVPN/proton-vpn-binary-status), Test, Smart location, WireGuard UDP/TCP/TLS, secrets sealed (Android Keystore); on Android a new login speaks as Proton's Android app with the phone's real details and can make a guest account, desktops stay its Windows app | `src/proton.rs` (account in its own owner-only `proton.json`), `src/proton_api.rs`, `src/captcha.rs` (WebKitGTK's window in a process of its own), `net/src/proton.rs` |
 | TLS tricks: ClientHello fragment (tiny records, SNI cut or disorder) and TCP segment fragment, apart, each with a max split; presets; ECH for Argo | `net/src/fragment.rs`, `src/tricks.rs`, `net/src/ech.rs` |
-| SNI spoof: a fake name before the real one, in a ClientHello or a web request, five modes on Linux, ttl on Android, its domain, the test that finds the TTL | `net/src/spoof.rs`; `src/store.rs` `Spoof` |
+| SNI spoof: a fake name before the real one, in a ClientHello or a web request, five modes on the desktops, ttl on Android, its domain, the test that finds the TTL | `net/src/spoof.rs`; `src/store.rs` `Spoof` |
 | Auto, the profile that finds the best way by itself | `net/src/auto.rs`; `auto_configs` in `src/main.rs`, `request` in `activity.rs` |
 | Connect when Jiyu starts, or the phone | `connect_at_start` in `src/main.rs`, `android/java/JiyuBoot.java` |
 | Routing rule-set files (date, Download, each day anew through the VPN: `keep_new`), region rule by its TLD, built-in QUIC block rule | `src/rules.rs`, `net/src/rules.rs`, `net/src/flow_rules.rs` |
@@ -397,7 +397,7 @@ Linux x64: `packaging/build-deb.sh` builds Jiyu and its service into `dist/`
 GitHub builds all three (`.github/workflows/build.yml`, by hand or for a tag `v*`, in the private repository `xdcore/jiyu`), with the same
 scripts. What git does not have comes from the repository's secrets: `PSIPHON_TACTICS` (base64), `TOR_BUILT_IN`, `SLIPNET_KEY` and
 `ANDROID_KEYSTORE` (base64), the key that the phone's Jiyu is signed with. A run on `main` or a tag whose builds all pass
-makes the release `v<version>`; one that is there already is left as it is and the run fails: raise the version first.
+makes the release `v<version>`, with Arch's package made there out of the deb; one that is there already is left as it is and the run fails: raise the version first.
 
 Windows x64, on Linux: `packaging/build-windows.sh` makes `dist/Jiyu-<version>-setup.exe` (mingw's posix g++, nasm, NSIS; here the last two are
 unpacked in `build/windows/`). `packaging/windows/parts.sh` gets Wintun, WinDivert and WebView2's loader, each by its hash. The installer is not
