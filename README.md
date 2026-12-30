@@ -5,6 +5,9 @@ A VPN client in Rust: its UI ([Slint](https://slint.dev)), its VPN service and i
 The [Android ARM64 app](android/README.md) has its own Slint UI and an Android
 VpnService using the shared Rust engine. Build it with `./android/build.sh`.
 
+Windows (10 and 11, x64) has the Linux app itself, with its service and engine. `packaging/build-windows.sh` builds its installer on Linux.
+Windows asks for an administrator once, at the install: the VPN service starts with the computer from then on, and the app needs none.
+
 Linux and Android take the same profiles (subscription links, share links, sing-box, Xray,
 Clash, WireGuard and OpenVPN configs); the General, DNS, Routing (LAN and Iran direct, with
 Chocolate4U's rule-sets downloaded by the app), UDP noise and MHR settings. A profile's configs are listed

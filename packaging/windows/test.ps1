@@ -95,6 +95,28 @@ foreach ($mode in 'seq', 'ttl', 'timestamp', 'ack', 'no-ack') {
   Check "the spoof by $mode ends no connection" ((Get-Content spoof.log | Out-String) -match "(?m)^$mode\s+a fake name let through\s+1[12] of 12")
 }
 
+Write-Host '== the same with the TUN up: do they leave by the real network, or go into the TUN?'
+Settings @{ 'builtin-profile' = 'fragment' }
+& .\probe.exe start
+$parts = pktmon list
+$parts | Select-Object -First 25 | ForEach-Object { "$_" }
+$nic = $parts | Select-String '^\s*(\d+)\s+\S+.*(Hyper-V|Ethernet|Virtual Function|Mellanox)' | Where-Object { "$_" -notmatch 'Jiyu|Wintun|Loopback' } | Select-Object -First 1
+if ($nic) {
+  $id = $nic.Matches[0].Groups[1].Value
+  foreach ($mode in 'seq-http', 'ttl-http', 'timestamp-http', 'ack-http', 'no-ack-http') {
+    pktmon start --capture --pkt-size 0 --comp $id --file-name wire.etl | Out-Null
+    $env:WAYS = $mode
+    & .\test-net.exe --ignored --nocapture spoof::tests::live 2>&1 | Select-String 'let through|panicked' | ForEach-Object { "$_" }
+    pktmon stop | Out-Null
+    pktmon etl2pcap wire.etl --out wire.pcapng | Out-Null
+    $seen = [regex]::Matches([Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes((Join-Path $Folder 'wire.pcapng'))), 'Host: www\.speedtest\.net').Count
+    Write-Host "$mode : $seen fake packets on component $id"
+    Check "the fake packets of $mode leave by the real network" ($seen -ge 12)
+  }
+  Remove-Item Env:WAYS, wire.*
+} else { Check 'a network card to look at' $false }
+& .\probe.exe stop
+
 Write-Host "== Proton's CAPTCHA window"
 $page = Start-Job {
   $l = [Net.HttpListener]::new(); $l.Prefixes.Add('http://localhost:8099/'); $l.Start()

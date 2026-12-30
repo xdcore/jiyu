@@ -24,7 +24,7 @@ VIAddVersionKey LegalCopyright "XD and Claude"
 !define MUI_ABORTWARNING
 ; by Explorer, so that it runs as the user and not as the installer's administrator
 !define MUI_FINISHPAGE_RUN "$WINDIR\explorer.exe"
-!define MUI_FINISHPAGE_RUN_PARAMETERS '"$INSTDIR\jiyu.exe"'
+!define MUI_FINISHPAGE_RUN_PARAMETERS "$\"$INSTDIR\jiyu.exe$\""
 !define MUI_FINISHPAGE_RUN_TEXT "Open Jiyu"
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH

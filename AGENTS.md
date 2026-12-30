@@ -1,6 +1,6 @@
 # Project map
 
-Jiyu, a VPN client in Rust for **Linux x64** and **Android arm64**. It began as a personal build of
+Jiyu, a VPN client in Rust for **Linux x64**, **Windows x64** and **Android arm64**. It began as a personal build of
 [Hiddify](https://github.com/hiddify/hiddify-app) 5.9.15, of which nothing is left here, nor in the history: its Flutter
 app, its Go core and Psiphon went in December 2026. Talk to the owner in Persian.
 
@@ -50,6 +50,27 @@ is an error that names it.
 - Tor the same way (`tor::Tunnel`, settings `unblocker.tor`): the profile, a hop before or after another, and a config of the type
   `tor` (`bridge`, one of `tor::CHOICES`, `lines`, and `exit`, a country's code of `tor::EXITS`). Its first connect may take 110 s
   (`tor::FIRST`), as the directory comes with it.
+
+### Windows
+
+The Linux app, its service and its engine, built for Windows: what they ask of the system has a second file beside the first, by the same names,
+picked by `cfg` (`#[cfg_attr(windows, path = …)]`). A change to one side's file wants the other's looked at. Nothing of it is in Linux's build.
+
+- `net/src/windows.rs` (it is `jiyu_net::fd` there: a socket is an `AsRawFd` on both), `net/src/spoof_windows.rs`; `service/src/windows/` (WFP, the
+  service manager, the installer's work), `service/src/wg/windows/`; `src/windows.rs` (registry, dialogs, certificates, the pipe of a second start),
+  `src/captcha_windows.rs` (WebView2, its COM by hand).
+- JiyuAdminBG starts with Windows, as the system, and stays: the app needs no administrator. Its folder is `ProgramData\Jiyu` (`service.log` is there);
+  the secret in it is for who is logged in. The app's folder is `AppData\Roaming\jiyu`: never delete either by a script.
+- The TUN is Wintun's, a packet at a time; the engine's own stack ends the apps' TCP (no namespaces, no redirect: the ways Linux falls back to).
+  `tun::close` takes it away at the end, whoever still holds it: with it go its addresses, routes and DNS server.
+- A socket goes past the TUN by its interface (`IP_UNICAST_IF`), found for each address as if the TUN were not there (`windows::interface`).
+  There are no routes for the rules' addresses, so any rule sends every connection through the engine (`plan`: `advanced`), as on Android.
+- WFP (`firewall.rs`): the kill switch's filters stay when the service dies, till the computer starts again; those that hold back lookups by other
+  networks' DNS servers go with the service.
+- A socket's options are set before it connects, later they are refused: BBR is number 6 of `TCP_CONGESTION_ALGORITHM` (in no document; found by
+  asking a Windows of each by name, 2026-12-30; from Windows 11 22H2), timestamps are asked for. The number of ACKs cannot be made less: the ioctl for it takes 1 alone.
+- The spoof: a packet of ours goes by WinDivert, made from the probe that `SIO_KEEPALIVE_VALS` has the system send, which is caught by its TTL (213) and
+  never leaves. The driver is let go at each disconnect (`spoof::rest`). ttl needs none: the pages of a file that `TransmitFile` sent. The app itself has that one alone.
 
 ### The engine, `service/src/wg/`
 
@@ -219,7 +240,7 @@ is an error that names it.
   `masterdns.rs`: MasterDnsVPN's own protocol over the same `ways.rs`, type `masterdnsvpn` in a config (sing-box's old `masterdns` is
   refused); its answers are not encrypted, by the protocol itself.
 - Routing: `rules.rs` (domains, CIDRs, rule-sets), `flow_rules.rs` (process, package, port, source, network, protocol).
-- `inbound.rs`: the HTTP and SOCKS listener of the Proxy, System Proxy (Linux only) and Router modes. `chain.rs`. `fetch.rs`: downloads over a fetch
+- `inbound.rs`: the HTTP and SOCKS listener of the Proxy, System Proxy (desktops only) and Router modes. `chain.rs`. `fetch.rs`: downloads over a fetch
   route, `ROUTES` of both apps (subscriptions, Psiphon's and Argo's lists, Proton's API); Tor and DNSTT are a chain opened for it, the
   latter's config put in the settings by `src/tunnels.rs` `for_route`. "Proxy" is the connection that runs (`set_live`: Linux's local
   listener, a stream of Android's engine), whichever profile, and an error while there is none; under MHR it takes the certificates of this
@@ -319,13 +340,13 @@ Android's side of each is the file of the same name in `android/src/`.
 | Kill switch on Android: the system's Always-on VPN with its block, which exempts Jiyu's own sockets, so direct rules work; `addDisallowedApplication` for another app would cut it off | `android/java/JiyuVpn.java` (`killSwitch`, `onStartCommand`) |
 | Download route of subscriptions, server lists and Proton's API: direct, proxy (the connection that runs), fragment, WARP, Tor, DNSTT, MHR | `net/src/fetch.rs` |
 | Traffic: the connections each second, with program and pid, domain, direct / proxy / block | `service/src/wg/api.rs`, `direct.rs`, `src/main.rs` |
-| `jiyu open`: a tunnel for a program's tests, by a password good for an hour, with the time left and Revoke on the Inbound page; Linux alone | `src/agent.rs` |
+| `jiyu open`: a tunnel for a program's tests, by a password good for an hour, with the time left and Revoke on the Inbound page; desktops alone | `src/agent.rs` |
 | URL test of Home and the config list, only on a tap | `net/src/url_test.rs`, `src/url_test.rs` |
 | DNSTT: DNS tunnels, a config for each protocol from a link or by hand (in `dns_tunnels.json`), spread over 1, 8, 12 or 16 resolvers; the resolver scanner (Global, a file, by hand; test domain, speed limit) and bank, saved as txt for other apps | `net/src/dnstt.rs`, `slipstream.rs`, `soar.rs`, `masterdns.rs`, `tunnel_links.rs`, `net/src/resolvers.rs`; `src/tunnels.rs`, `src/resolvers.rs` (the page, both apps) |
 | MHR: web requests through the user's Apps Script, a CA per install (never in backups), Google front scanner, MHR fetch route | `net/src/mhr.rs`, `src/mhr_ca.rs` |
 | Argo: public / bridge / falcon, each at a Cloudflare address, `argo::IP` at first, the user's, or DNS's where it is blank; the ClientHello is cut only by the TLS tricks the user set; its servers close port 80; the session is signed out of at the end | `net/src/argo.rs`, `src/argo.rs` |
 
-On Android an `opacity` on a row of a list is a layer of the GPU's each: dim by colour (`IconTile`'s `dim`). System Proxy is Linux's alone. What must outlive a
+On Android an `opacity` on a row of a list is a layer of the GPU's each: dim by colour (`IconTile`'s `dim`). System Proxy is the desktops' alone. What must outlive a
 dark screen (scans, server tests) is said by `working` in `activity.rs`, and `JiyuWork.java`, a foreground service, holds the wake lock for it.
 
 A default that every install is to get, whatever it has: `Settings::renew` in `src/store.rs` and `renew` in `android/src/builtin.rs`, once
@@ -335,6 +356,12 @@ A new setting touches, in order: `src/store.rs`, its page in `ui/app.slint`, `sr
 the engine (`service/src/wg/plan.rs`, `net/`).
 
 A new gRPC call must also be allowed in the service (`ALLOWED` in `service/src/engine.rs`) and answered in `wg/api.rs`.
+
+### Tests on Windows
+
+There is no Windows here. A push to the branch `windows` builds the tests on GitHub's Linux (`packaging/windows/build-tests.sh`, which runs here
+too) and runs them on its Windows Server 2025 (`packaging/windows/test.ps1`: the tests of the code, the service, a connect by Fragment, WARP and
+MASQUE, the kill switch, the spoof, the CAPTCHA window, pictures of the app in the artifact `seen`). It costs the owner's minutes, Windows' twice.
 
 ## Not in git
 
@@ -360,6 +387,10 @@ GitHub builds both (`.github/workflows/build.yml`, by hand or for a tag `v*`, in
 scripts. What git does not have comes from the repository's secrets: `PSIPHON_TACTICS` (base64), `TOR_BUILT_IN`, `SLIPNET_KEY` and
 `ANDROID_KEYSTORE` (base64), the key that the phone's Jiyu is signed with. A run on `main` or a tag whose builds both pass
 makes the release `v<version>`; one that is there already is left as it is and the run fails: raise the version first.
+
+Windows x64, on Linux: `packaging/build-windows.sh` makes `dist/Jiyu-<version>-setup.exe` (mingw's posix g++, nasm, NSIS; here the last two are
+unpacked in `build/windows/`). `packaging/windows/parts.sh` gets Wintun, WinDivert and WebView2's loader, each by its hash. The installer is not
+signed, so Windows warns of an unknown publisher.
 
 Android arm64: `android/build.sh`, into `dist/android/` (needs the SDK, NDK 30, JDK 17; signs with the debug
 keystore, or `JIYU_KEYSTORE` and `JIYU_KEY_ALIAS`).

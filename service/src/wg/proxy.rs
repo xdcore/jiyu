@@ -376,6 +376,7 @@ mod tests {
     /// question over UDP, a download. `cargo test -p jiyu-service live -- --ignored --nocapture`; with DEVICE (the
     /// network's, wlan0) past a VPN that runs, as a connect goes.
     /// Servers are told by their place in the list alone; the times are to the first byte.
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore]
     async fn live() {

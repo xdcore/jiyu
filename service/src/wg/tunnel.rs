@@ -72,6 +72,7 @@ pub struct Stats {
 
 impl Stats {
     /// A connection taken with no packet seen, anew should its addresses have been another's.
+    #[cfg(unix)]
     pub(super) fn began(&self, flow: Flow) {
         self.flows.lock().unwrap().insert(flow, FlowStat { seen: Some(Instant::now()), ..Default::default() });
     }

@@ -15,5 +15,6 @@ cargo build --release --target "$target" -p jiyu -p jiyu-service
 files=target/windows-setup
 rm -rf "$files" && mkdir -p "$files" dist
 cp "target/$target/release/jiyu.exe" "target/$target/release/jiyu-service.exe" build/windows/parts/*.{dll,sys,txt} "$files/"
+alone "$files/jiyu.exe" "$files/jiyu-service.exe"
 makensis -V2 -NOCD "-DVERSION=$version" "-DFILES=$files" "-DOUT=dist/Jiyu-$version-setup.exe" packaging/windows/jiyu.nsi
 echo "dist/Jiyu-$version-setup.exe"
