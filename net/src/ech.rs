@@ -32,7 +32,7 @@ impl Key {
 }
 
 /// What an Argo hello with ECH is combined with, as a filter may drop the name it shows: `ech-with`, and its label.
-pub const WITH: [(&str, &str); 3] = [("", "Nothing"), ("fragment", "Fragment"), ("spoof", "Spoof")];
+pub const WITH: [(&str, &str); 2] = [("", "Nothing"), ("fragment", "Fragment")];
 
 /// The key in `name`'s record, from the first of `servers` that has it.
 pub async fn key(servers: &[Arc<Client>], name: &str) -> Result<Key, String> {

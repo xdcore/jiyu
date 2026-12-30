@@ -77,6 +77,7 @@ echo "such a page at 50 Mbit/s, three times: $(cost 'for i in 1 2 3; do $CURL --
 $S tc qdisc del dev v1 root
 $probe stop
 check "the TUN gone" '! ip link show tun-jiyu'
+spoofed
 kill $svc 2>/dev/null || true
 wait $svc 2>/dev/null || true
 echo "--- service log"

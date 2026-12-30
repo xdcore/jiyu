@@ -154,7 +154,7 @@ async fn serve(name: &str, mtu: u16) {
             let _ = out.set_nodelay(true);
             let _ = tokio::io::copy_bidirectional_with_sizes(&mut stream, &mut out, 1 << 16, 1 << 16).await;
         });
-    }, |_| {}).await.unwrap();
+    }, |_| {}, |_, _| {}).await.unwrap();
 }
 
 fn number(name: &str, default: f64) -> f64 {

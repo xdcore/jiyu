@@ -487,8 +487,7 @@ impl Client {
         Ok(Link::Quic { conn, _endpoint: endpoint, _control: control, _forward: forward })
     }
 
-    async fn secure<S>(&self, tcp: S) -> Result<crate::v2ray::Stream, String>
-    where S: crate::v2ray::Io + std::fmt::Debug + 'static {
+    async fn secure(&self, tcp: crate::roam::Roaming) -> Result<crate::v2ray::Stream, String> {
         if self.server.kind == Kind::Tcp { return Ok(Box::new(tcp)); }
         let alpn: &[u8] = if self.server.kind == Kind::Tls { b"\x03dot" } else { b"\x02h2" };
         Ok(Box::new(crate::tls::connect_alpn(self.tricks.wrap(tcp), &self.server.host, self.hello, false, Some(alpn), None)
@@ -500,7 +499,7 @@ impl Client {
             return self.over_quic(to, self.server.kind != Kind::Quic).await;
         }
         let stream = match &self.tunnel {
-            Some(tunnel) => self.secure(tunnel.stream(to)).await?,
+            Some(tunnel) => self.secure(crate::roam::Roaming::near(tunnel.stream(to))).await?,
             None => self.secure((self.ways.tcp)(to).await.map_err(|e| e.to_string())?).await?,
         };
         if let Kind::Tcp | Kind::Tls = self.server.kind {

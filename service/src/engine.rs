@@ -181,7 +181,7 @@ impl HiddifyAdminBg for Admin {
                 ..Default::default()
             }));
         }
-        Ok(ok("stopped"))
+        Ok(Response::new(AdminBgResponse { message: "stopped".into(), says: jiyu_net::auto::says(), ..Default::default() }))
     }
 
     async fn exit(&self, _: Request<Empty>) -> Result<Response<AdminBgResponse>, Status> {

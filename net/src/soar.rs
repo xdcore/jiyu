@@ -584,7 +584,7 @@ async fn hello(wire: &Wire, key: [u8; 32], ways: &mut Ways, answers: &mut mpsc::
     let mut wires = vec![wire.clone(); ways.len()];
     while start.elapsed() < HANDSHAKE {
         for (way, wire) in wires.iter().enumerate() {
-            ways.ask_way(way, |id| wire.question(id, &[], &hello));
+            ways.ask_way(way, |id| wire.question(id, &[], &hello, false));
         }
         let until = tokio::time::Instant::now() + AGAIN;
         while let Ok(Some((way, message))) = tokio::time::timeout_at(until, answers.recv()).await {
@@ -728,7 +728,7 @@ impl Tunnel {
             let wire = Wire { record: if self.paths[way].aaaa { 28 } else { 16 }, ..wire.clone() };
             let mut question = Vec::new();
             let id = self.ways.ask_way(way, |id| {
-                question = wire.question(id, &[], &packet);
+                question = wire.question(id, &[], &packet, false);
                 question.clone()
             });
             // the question alone: what is after it is EDNS
@@ -1082,7 +1082,7 @@ mod tests {
                 ("query", _) if v["build"] == true && v["edns_size"] == 1232 => {
                     let domain = all["zone"].as_str().unwrap().split('.').map(|l| l.as_bytes().to_vec()).collect();
                     let wire = Wire { domain, short: true, client_id: 0, padding: (0, 0), name: LONG, labels: 0, label: 63..=63, record: v["qtype"].as_u64().unwrap() as u16, answer: 1232 };
-                    assert_eq!(wire.question(v["txn"].as_u64().unwrap() as u16, &[], &bytes(&v["payload"])), message, "{v}");
+                    assert_eq!(wire.question(v["txn"].as_u64().unwrap() as u16, &[], &bytes(&v["payload"]), false), message, "{v}");
                 }
                 ("answer", Some("carrier" | "unknown_session")) => {
                     let (_, question, carried) = answer(&message).unwrap_or_else(|| panic!("{v}"));

@@ -93,6 +93,7 @@ public final class MainActivity extends NativeActivity {
         // NativeActivity and the framework can both report one physical Back.
         long time = SystemClock.uptimeMillis();
         lastBack.updateAndGet(previous -> time - previous < 120 ? previous : time);
+        JiyuVpn.wake();
     }
 
     @Override protected void onDestroy() {
@@ -102,26 +103,27 @@ public final class MainActivity extends NativeActivity {
         super.onDestroy();
     }
 
+    // the system's: dark or light, and the colour it takes of the wallpaper
+    private String look() {
+        boolean night = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+        return (night ? "dark " : "light ") + Integer.toHexString(Build.VERSION.SDK_INT >= 31 ? getColor(android.R.color.system_accent1_500) : 0);
+    }
+
     // Slint runs on the NativeActivity thread. Only touch Android views on the main looper.
     public String invoke(String command, String data) {
         switch (command) {
-            case "poll":
-                return JiyuVpn.state + "\n" + JiyuVpn.error.getAndSet("");
+            // all that Rust looks at a few times a second, by one call: a line each, the error last as it may have several
+            case "tick": {
+                long requested = lastBack.get();
+                boolean back = requested != handledBack;
+                handledBack = requested;
+                return String.join("\n", back ? "yes" : "", left.getAndSet(false) ? "yes" : "",
+                    notificationConnect.getAndSet(false) ? "yes" : "", look(), imported.getAndSet(""),
+                    JiyuVpn.state, JiyuVpn.error.getAndSet(""));
+            }
             case "queue-back":
                 queueBack();
                 return "";
-            case "take-back": {
-                long requested = lastBack.get();
-                if (requested == handledBack) return "";
-                handledBack = requested;
-                return "yes";
-            }
-            case "take-import":
-                return imported.getAndSet("");
-            case "take-notification-connect":
-                return notificationConnect.getAndSet(false) ? "yes" : "";
-            case "take-left":
-                return left.getAndSet(false) ? "yes" : "";
             case "last-key":
                 return prefs().getString(JiyuVpn.LAST_KEY, "");
             case "remember": {
@@ -129,17 +131,17 @@ public final class MainActivity extends NativeActivity {
                 JiyuVpn.remember(this, data.substring(0, key), data.substring(key + 1));
                 return "";
             }
+            case "connect-on-start":
+                prefs().edit().putBoolean(JiyuBoot.CONNECT, !data.isEmpty()).apply();
+                return "";
             case "get-dns":
                 return prefs().getString("dns", JiyuVpn.DEFAULT_DNS);
             case "kill-switch":
                 return JiyuVpn.killSwitch(this) ? "yes" : "";
             case "network-dns":
                 return JiyuVpn.networkDns(this);
-            // the system's: dark or light, and the colour it takes of the wallpaper
-            case "look": {
-                boolean night = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
-                return (night ? "dark " : "light ") + Integer.toHexString(Build.VERSION.SDK_INT >= 31 ? getColor(android.R.color.system_accent1_500) : 0);
-            }
+            case "look":
+                return look();
             case "proton-active-profile":
                 return "Connected".equals(JiyuVpn.state) ? JiyuVpn.profile : "";
             case "proton-device":

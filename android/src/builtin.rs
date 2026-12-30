@@ -5,7 +5,8 @@ use serde_json::Value;
 use std::{cell::RefCell, future::Future, path::Path, sync::Arc, time::Duration};
 
 #[cfg(target_os = "android")]
-pub(crate) const PROFILES: [(&str, &str); 8] = [
+pub(crate) const PROFILES: [(&str, &str); 9] = [
+    ("auto", "Auto"),
     ("warp", "WARP"),
     ("psiphon", "Psiphon"),
     ("tor", "Tor"),
@@ -20,6 +21,22 @@ pub(crate) const ARGO: usize = PROFILES.len() - 1;
 
 const MINUTE: Duration = Duration::from_secs(60);
 const KEEPALIVE: Duration = Duration::from_secs(15 * 60);
+
+/// The last of what every install was given once, whatever it had: 1, Argo's address and the spoof (1.1.0).
+pub(crate) const DEFAULTS: u64 = 1;
+
+/// Gives these settings what a new install has and they were not given yet; whether there was any.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn renew(settings: &mut Value) -> bool {
+    if settings["defaults"].as_u64().unwrap_or(0) >= DEFAULTS {
+        return false;
+    }
+    settings["argo"]["ip"] = argo::IP.into();
+    let spoof = &mut settings["spoof"];
+    (spoof["enabled"], spoof["domain"], spoof["http"]) = (true.into(), jiyu_net::spoof::DOMAIN.into(), true.into());
+    settings["defaults"] = DEFAULTS.into();
+    true
+}
 
 pub(crate) async fn argo<Ready: FnOnce()>(
     open_tun: impl FnOnce() -> Result<(Tun, Ready), String>,
@@ -67,6 +84,22 @@ pub(crate) fn argo_files(data: &Path) -> Files {
 mod tests {
     use super::*;
     use std::future::ready;
+
+    #[test]
+    fn every_install_gets_the_new_defaults_once() {
+        // a new one, which has no file, and one of before
+        let mut old = serde_json::json!({"argo": {"ip": "", "network": "falcon", "domain": "a.test", "spoof": true}, "spoof": {"enabled": false, "mode": "ttl", "domain": "", "ttl": "9"}});
+        for settings in [&mut Value::Null, &mut old] {
+            assert!(renew(settings) && !renew(settings));
+            assert_eq!((&settings["argo"]["ip"], &settings["spoof"]["domain"]), (&argo::IP.into(), &"chatgpt.com".into()));
+            assert!(settings["spoof"]["enabled"] == true && settings["spoof"]["http"] == true);
+            assert!(Options::from_settings(settings).is_ok());
+        }
+        assert_eq!((&old["argo"]["network"], &old["spoof"]["ttl"]), (&"falcon".into(), &"9".into()));
+        // what is changed after stays
+        old["spoof"]["enabled"] = false.into();
+        assert!(!renew(&mut old) && old["spoof"]["enabled"] == false);
+    }
 
     #[tokio::test]
     async fn cancelled_start_does_not_open_argo_or_report_connected() {

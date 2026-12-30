@@ -271,7 +271,7 @@ where
 const SESSION: Duration = Duration::from_secs(180);
 
 /// The time since boot, a suspend's too: Instant, and with it tokio's and WireGuard's timers, stands still in one.
-pub(crate) fn boottime() -> Duration {
+pub fn boottime() -> Duration {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let now = {
         let mut at = libc::timespec { tv_sec: 0, tv_nsec: 0 };
@@ -500,9 +500,9 @@ pub(crate) async fn proton_via(settings:&Value,hop:&Hop)->Result<Link,String>{
             let link = if peer.transport == Transport::Udp {
                 udp(hop, address, true).await?
             } else {
-                let tcp = (hop.dial())(address).await.map_err(|e| e.to_string())?;
                 let tls = peer.hello.map(|hello| (peer.server_name.as_str(), hello));
-                let (mut read, write) = crate::tunsafe::open(tcp, tls, &peer.tricks).await.map_err(|e| e.to_string())?;
+                let open = || async { crate::tunsafe::open((hop.dial())(address).await?, tls, &peer.tricks).await };
+                let (mut read, write) = crate::spoof::again(open).await.map_err(|e| e.to_string())?;
                 let (send, receive) = tokio::sync::mpsc::channel(32);
                 let task = tokio::spawn(async move {
                     let mut framer = crate::tunsafe::Receive::default();
@@ -768,9 +768,9 @@ impl Wire {
 }
 
 /// The initiations with no answer after which a link is over: every 5 s, then a new socket, so a new flow to a filter.
-const TRIES: u32 = 3;
+pub const TRIES: u32 = 3;
 /// How long the first handshake is tried for, an initiation a second
-const SHAKE: Duration = Duration::from_secs(6);
+pub const SHAKE: Duration = Duration::from_secs(6);
 
 /// A tunnel's keys, and what its messages are on the wire.
 #[derive(Default)]
@@ -1050,7 +1050,7 @@ async fn carry_stream(mut tunn: Tunn, mut unanswered: u32, reserved: Option<[u8;
 }
 
 /// Whether the session's life passed in a sleep, which its own timers did not see: the server has dropped it.
-fn slept(tunn: &Tunn, shaken: Duration) -> bool {
+pub fn slept(tunn: &Tunn, shaken: Duration) -> bool {
     boottime().saturating_sub(shaken) >= SESSION && tunn.stats().0.is_some_and(|age| age < SESSION)
 }
 

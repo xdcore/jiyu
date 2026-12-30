@@ -4,7 +4,7 @@
 //! nothing, so it is asked again and again.
 
 use crate::dnstt::ways::Ways;
-use crate::dnstt::wire::name;
+use crate::dnstt::wire::{name, word};
 use crate::dnstt::{Tube, addresses};
 use crate::noise::random_bytes;
 use crate::pool::Buffer;
@@ -148,10 +148,23 @@ impl Client {
         let letters = base36(&self.seal(packet));
         let domain = &self.domains[usize::from(random_bytes(1)[0]) % self.domains.len()];
         let mut out = [&id.to_be_bytes()[..], &[1, 0, 0, 1, 0, 0, 0, 0, 0, 1]].concat();
-        for label in letters.chunks(63).chain(domain.iter().map(Vec::as_slice)) {
+        let mut add = |label: &[u8]| {
             out.push(label.len() as u8);
             out.extend_from_slice(label);
+        };
+        // a name has 254 bytes at the most, the last zero apart
+        let mut room = 254usize.saturating_sub(letters.len() + letters.len().div_ceil(63) + domain.iter().map(|l| l.len() + 1).sum::<usize>());
+        let mut rest = &letters[..];
+        while !rest.is_empty() {
+            let mut n = rest.len().min(63);
+            // the filter's word in no label whole, as with no cipher the same bytes have it each time; the server joins them
+            if room > 0 && let Some(at) = word(&rest[..n]) {
+                (n, room) = (at + 2, room - 1);
+            }
+            add(&rest[..n]);
+            rest = &rest[n..];
         }
+        domain.iter().for_each(|label| add(label));
         // TXT, and EDNS: 4096 bytes
         out.extend_from_slice(&[0, 0, 16, 0, 1, 0, 0, 41, 16, 0, 0, 0, 0, 0, 0, 0]);
         out
@@ -854,5 +867,28 @@ impl Tunnel {
         let wait = (self.asked + self.rest()).min(due.unwrap_or(now + STUCK)).saturating_duration_since(now);
         let gaps = self.links.values().any(|l| !l.missing.is_empty());
         wait.clamp(Duration::from_millis(if self.ways.room() { 1 } else { 10 }), Duration::from_millis(if gaps { 50 } else { 500 }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_filters_word_is_in_no_label() {
+        let client = Client::parse(&serde_json::json!({"domain": "t.example.com", "resolvers": "127.0.0.1", "method": 0})).unwrap();
+        let digits = |n: usize| random_bytes(n).iter().map(|b| b % 10 + b'0').collect::<Vec<u8>>();
+        let blocks = (client.most() + HEADER) / 7;
+        // at each place it can have: eleven letters are seven bytes, so no more than "jo" begins them
+        for at in (0..blocks * 11 - 4).filter(|at| at % 11 != 0 && at % 11 != 9) {
+            let mut letters = digits(blocks * 11);
+            letters[at..at + 4].copy_from_slice(b"v2ra");
+            let bytes: Vec<u8> = letters.chunks(11).flat_map(|c| u64::from_str_radix(std::str::from_utf8(c).unwrap(), 36).unwrap().to_be_bytes()[1..].to_vec()).collect();
+            let question = client.question(1, &bytes);
+            let (labels, end) = name(&question, 12).unwrap();
+            assert!(labels.iter().all(|l| word(l).is_none()), "at {at}");
+            assert!(end - 12 <= 255, "a name of {}", end - 12);
+            assert_eq!(labels[..labels.len() - 3].concat(), letters);
+        }
     }
 }

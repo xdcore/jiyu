@@ -8,6 +8,7 @@ use serde_json::Value;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
+use std::os::fd::{AsRawFd, RawFd};
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
@@ -42,6 +43,9 @@ impl Range {
     }
 }
 
+/// The ClientHello's methods as they are stored, in the page's order.
+pub const METHODS: [&str; 3] = ["", "sni", "disorder"];
+
 /// The ClientHello's fragment.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Hello {
@@ -52,6 +56,9 @@ pub enum Hello {
     Records { length: Range, delay: Range, max_split: Range },
     /// two writes, cut inside the server name, `delay` ms apart
     SniCut { delay: Range },
+    /// the same two at once, of which the first dies at the first router: the kernel sends it again once the server has the
+    /// second, so a filter sees them in the wrong order (byedpi's disorder)
+    Disorder,
 }
 
 /// The TCP segments' fragment: writes `packets` (from 1) in pieces of `length`, `delay` ms apart, at most
@@ -69,7 +76,7 @@ pub struct Segments {
 pub struct Tricks {
     pub hello: Hello,
     pub segments: Option<Segments>,
-    /// what goes before all of it, where `begin` makes the connection's (crate::spoof): Argo's alone
+    /// what goes before all of it, where `begin` makes the connection's (crate::spoof)
     pub spoof: Option<std::sync::Arc<crate::spoof::Spoof>>,
 }
 
@@ -94,6 +101,7 @@ impl Tricks {
                     max_split: max_split("fragment-max-split")?,
                 },
                 "sni" => Hello::SniCut { delay },
+                "disorder" => Hello::Disorder,
                 other => return Err(format!("the TLS fragment's method {other}")),
             }
         };
@@ -107,15 +115,20 @@ impl Tricks {
                 max_split: max_split("segment-max-split")?,
             }),
         };
-        Ok(Tricks { hello, segments, spoof: None })
+        Ok(Tricks { hello, segments, spoof: crate::spoof::Spoof::from_settings(s)? })
+    }
+
+    /// The same for one who looks for a server among many.
+    pub(crate) fn uncounted(self) -> Tricks {
+        Tricks { spoof: self.spoof.map(|s| s.uncounted()), ..self }
     }
 
     pub fn is_off(&self) -> bool {
         self.hello == Hello::Off && self.segments.is_none()
     }
 
-    /// `tcp` with these fragments on its writes.
-    pub fn wrap<S: AsyncRead + AsyncWrite + Unpin>(&self, tcp: S) -> Masked<S> {
+    /// `tcp` with these fragments on its writes, and no spoof.
+    pub fn wrap<S: AsyncRead + AsyncWrite + AsRawFd + Unpin>(&self, tcp: S) -> Masked<S> {
         Layer::new(Layer::new(tcp, Kind::Segments(self.segments.clone())), Kind::Hello(self.hello.clone()))
     }
 }
@@ -133,12 +146,16 @@ struct Piece {
     data: Vec<u8>,
     written: usize,
     sleep_after: Duration,
+    /// it is to die on its way
+    dies: bool,
 }
 
 /// One trick's layer: a write it cuts goes out piece by piece (copies), the caller told it all went
 /// once the last piece did.
 #[derive(Debug)]
 pub struct Layer<S> {
+    /// while a piece goes that is to die; before `inner`, whose socket it puts right as it ends
+    low: Option<crate::spoof::Low>,
     inner: S,
     kind: Kind,
     /// the writes so far, as Xray counts them
@@ -152,7 +169,7 @@ pub struct Layer<S> {
 
 impl<S> Layer<S> {
     fn new(inner: S, kind: Kind) -> Self {
-        Layer { inner, kind, count: 0, retry: false, flight: None, sleep: None }
+        Layer { low: None, inner, kind, count: 0, retry: false, flight: None, sleep: None }
     }
 
     pub fn get_ref(&self) -> &S {
@@ -161,7 +178,7 @@ impl<S> Layer<S> {
 
     /// The pieces of the `count`th write, None: it goes whole.
     fn plan(&self, p: &[u8]) -> Option<VecDeque<Piece>> {
-        let piece = |data: Vec<u8>, sleep_after: Duration| Piece { data, written: 0, sleep_after };
+        let piece = |data: Vec<u8>, sleep_after: Duration| Piece { data, written: 0, sleep_after, dies: false };
         match &self.kind {
             Kind::Hello(Hello::Off) | Kind::Segments(None) => None,
             Kind::Hello(hello) => {
@@ -175,13 +192,14 @@ impl<S> Layer<S> {
                 }
                 let mut pieces = VecDeque::new();
                 match hello {
-                    Hello::SniCut { delay } => {
+                    Hello::SniCut { .. } | Hello::Disorder => {
                         let cut = sni_cut(&p[..record_len]);
                         if cut == 0 || cut >= record_len {
                             return None;
                         }
-                        pieces.push_back(piece(p[..cut].to_vec(), delay.sleep()));
-                        pieces.push_back(piece(p[cut..].to_vec(), Duration::ZERO));
+                        let delay = if let Hello::SniCut { delay } = hello { delay.sleep() } else { Duration::ZERO };
+                        pieces.push_back(Piece { dies: *hello == Hello::Disorder, ..piece(p[..cut].to_vec(), delay) });
+                        pieces.push_back(piece(p[cut..record_len].to_vec(), Duration::ZERO));
                     }
                     Hello::Records { length, delay, max_split } => {
                         let data = &p[5..record_len];
@@ -235,7 +253,13 @@ impl<S> Layer<S> {
     }
 }
 
-impl<S: AsyncWrite + Unpin> Layer<S> {
+impl<S: AsRawFd> AsRawFd for Layer<S> {
+    fn as_raw_fd(&self) -> RawFd {
+        self.inner.as_raw_fd()
+    }
+}
+
+impl<S: AsyncWrite + AsRawFd + Unpin> Layer<S> {
     /// Writes the pieces left, each whole, sleeping after those that have a sleep.
     fn poll_flight(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         loop {
@@ -245,6 +269,9 @@ impl<S: AsyncWrite + Unpin> Layer<S> {
             }
             let Some((pieces, _)) = self.flight.as_mut() else { return Poll::Ready(Ok(())) };
             let Some(piece) = pieces.front_mut() else { return Poll::Ready(Ok(())) };
+            if piece.dies && self.low.is_none() {
+                self.low = crate::spoof::Low::new(self.inner.as_raw_fd());
+            }
             while piece.written < piece.data.len() {
                 let n = ready!(Pin::new(&mut self.inner).poll_write(cx, &piece.data[piece.written..]))?;
                 if n == 0 {
@@ -252,8 +279,13 @@ impl<S: AsyncWrite + Unpin> Layer<S> {
                 }
                 piece.written += n;
             }
-            let sleep = piece.sleep_after;
-            pieces.pop_front();
+            let mut sleep = piece.sleep_after;
+            if self.low.as_ref().is_some_and(crate::spoof::Low::waits) {
+                sleep = Duration::from_millis(1);
+            } else {
+                self.low = None;
+                pieces.pop_front();
+            }
             if !sleep.is_zero() {
                 self.sleep = Some(Box::pin(tokio::time::sleep(sleep)));
             }
@@ -261,7 +293,7 @@ impl<S: AsyncWrite + Unpin> Layer<S> {
     }
 }
 
-impl<S: AsyncWrite + Unpin> AsyncWrite for Layer<S> {
+impl<S: AsyncWrite + AsRawFd + Unpin> AsyncWrite for Layer<S> {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         if this.flight.is_none() {
@@ -402,6 +434,13 @@ mod tests {
         }
     }
 
+    /// No socket: nothing of it can die on its way.
+    impl AsRawFd for Recorder {
+        fn as_raw_fd(&self) -> RawFd {
+            -1
+        }
+    }
+
     impl AsyncRead for Recorder {
         fn poll_read(self: Pin<&mut Self>, _: &mut Context<'_>, _: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
@@ -465,6 +504,10 @@ mod tests {
         let w = writes(&t, &[&h]).await;
         assert_eq!(w.len(), 2);
         assert_eq!(w.concat(), h);
+        // the same two, in their order, where the first cannot be made to die; and what is written with a hello goes once
+        let t = tricks(json!({"enable-fragment": true, "fragment-method": "disorder", "fragment-sleep": "9"}));
+        assert_eq!(writes(&t, &[&h]).await, w);
+        assert_eq!(writes(&t, &[&[&h[..], b"more"].concat()]).await, [&w[0][..], &w[1], b"more"]);
         assert!(w[0].ends_with(b"www.exa"), "cut in \"example\": {:?}", String::from_utf8_lossy(&w[0][w[0].len() - 8..]));
     }
 

@@ -16,7 +16,7 @@ tor-geoip = { path = "vendor/tor-geoip" }
 
 [package]
 name = "jiyu"
-version = "1.0.3"
+version = "1.1.0"
 authors = ["XD", "Claude"]
 edition = "2024"
 

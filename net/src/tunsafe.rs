@@ -42,21 +42,21 @@ fn tune(tcp: &Roaming) {
 fn tune(_: &Roaming) {}
 
 /// A connected TCP stream's halves for the frames: bare, or in a browser's TLS to a server name (Stealth;
-/// its handshake within 5 s, as Proton's client), with the TLS tricks' fragments on its writes. Proton's
+/// its handshake within 5 s, as Proton's client, past the spoof), with the TLS tricks' fragments on its writes. Proton's
 /// servers lose a handshake sent right after the connect, so it waits 100 ms first (bind_std_tcp.go).
-pub async fn open(tcp: Roaming, tls: Option<(&str, &crate::tls::Hello)>, tricks: &crate::fragment::Tricks) -> std::io::Result<(Reader, Writer)> {
+pub async fn open(tcp: Roaming, tls: Option<(&str, &'static crate::tls::Hello)>, tricks: &crate::fragment::Tricks) -> std::io::Result<(Reader, Writer)> {
     tune(&tcp);
-    let tcp = tricks.wrap(tcp);
     let (read, write): (Reader, Writer) = match tls {
         Some((name, hello)) => {
-            let tls = tokio::time::timeout(Duration::from_secs(5), crate::tls::connect_unverified(tcp, name, hello))
+            let shake = async { crate::tls::connect_unverified(tricks.begin(tcp, hello).await?, name, hello).await };
+            let tls = tokio::time::timeout(Duration::from_secs(5), shake)
                 .await
                 .map_err(|_| std::io::Error::other("TLS handshake timed out"))??;
             let (read, write) = tokio::io::split(tls);
             (Box::new(read), Box::new(write))
         }
         None => {
-            let (read, write) = tokio::io::split(tcp);
+            let (read, write) = tokio::io::split(tricks.wrap(tcp));
             (Box::new(read), Box::new(write))
         }
     };

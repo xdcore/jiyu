@@ -48,6 +48,7 @@ use tokio::task::JoinHandle;
 
 slint::include_modules!();
 
+use jiyu_net::fragment::METHODS;
 use jiyu_net::noise::LEVELS as NOISE_LEVELS;
 
 /// Hiddify's URL test addresses (config_option_repository.dart), then Custom.
@@ -135,9 +136,14 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
-    let settings = Arc::new(Mutex::new(store::load_settings()));
+    let (mut settings, mut profiles) = (store::load_settings(), store::load_profiles());
+    if settings.renew() {
+        profiles.builtin = "auto".into();
+        let _ = store::save_profiles(&profiles).and_then(|()| store::save_settings(&settings));
+    }
+    let settings = Arc::new(Mutex::new(settings));
     here(&settings.lock().unwrap());
-    let profiles = Arc::new(Mutex::new(store::load_profiles()));
+    let profiles = Arc::new(Mutex::new(profiles));
     let core = Arc::new(Core::default());
     let logs: logs::Shared = Arc::default();
     if let Err(e) = logs.lock().unwrap().set_disk(settings.lock().unwrap().log_to_disk) {
@@ -275,7 +281,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         let (urls, url, failures, show) = (urls.clone(), url.clone(), failures.clone(), show.clone());
                         let _ = weak.upgrade_in_event_loop(move |ui| show(&ui, &urls, Some((&url, part)), &failures));
                     };
-                    if let Err(e) = rules::download(url, progress).await {
+                    if let Err(e) = rules::download(url, &rules::folder(), progress).await {
                         failures.lock().unwrap().insert(url.clone(), e);
                     }
                 }
@@ -413,7 +419,7 @@ fn main() -> Result<(), slint::PlatformError> {
 
     ui.on_trick_ok(|text, kind| tricks::check(&text, &kind).is_some());
 
-    ui.on_spoof_domain_ok(|domain| jiyu_net::spoof::is_domain(&domain));
+    ui.on_spoof_domain_ok(|domain| domain.trim().is_empty() || jiyu_net::spoof::is_domain(&domain));
     ui.on_ttl_ok(|ttl| ttl.trim().is_empty() || ttl.trim().parse::<u8>().is_ok_and(|t| (1..=64).contains(&t)));
     ui.on_ipv4_ok(|ip| ip.trim().is_empty() || ip.trim().parse::<std::net::Ipv4Addr>().is_ok());
     ui.on_spoof_test({
@@ -850,7 +856,20 @@ fn main() -> Result<(), slint::PlatformError> {
                 let result = async {
                     ready(&mut target, &proton_state).await?;
                     agent.runs(&target);
-                    core.connect(&target.name, &target.content, &target.settings, waiting).await
+                    // Auto says what it tries, which may take a while
+                    let says = async {
+                        loop {
+                            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                            let says = core::says().await;
+                            if !says.is_empty() {
+                                let _ = weak.upgrade_in_event_loop(move |ui| if ui.get_state() == "connecting" { ui.set_status_text(says.into()) });
+                            }
+                        }
+                    };
+                    tokio::select! {
+                        made = core.connect(&target.name, &target.content, &target.settings, waiting) => made,
+                        _ = says, if target.settings.builtin_profile == "auto" => unreachable!(),
+                    }
                 }
                 .await;
                 if result.is_err() {
@@ -878,12 +897,57 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
+    tokio::spawn(rules::keep_new(store::data_dir(), rules::folder(), {
+        let settings = settings.clone();
+        move || {
+            let s = settings.lock().unwrap();
+            if s.rule_update { rules::rule_sets(&s.rules) } else { vec![] }
+        }
+    }));
+    if settings.lock().unwrap().connect_on_start {
+        tokio::spawn(connect_at_start(ui.as_weak()));
+    }
+
     ui.run()?;
 
     // the tunnel does not outlive the app
     stop_watching(&watchers);
     rt.block_on(core.disconnect());
     Ok(())
+}
+
+/// A tap on the power button as Jiyu starts, which at a login may be before the network is there: again where it fails, but not once
+/// the user has taken over.
+async fn connect_at_start(weak: Weak<AppWindow>) {
+    const TRIES: usize = 10;
+    let state = async |tap: bool| {
+        let (tell, told) = tokio::sync::oneshot::channel();
+        let asked = weak.upgrade_in_event_loop(move |ui| {
+            if tap && ui.get_state() == "off" {
+                ui.invoke_toggle_connection();
+            }
+            // a connect that failed says why, one the user gave up says nothing
+            let _ = tell.send((ui.get_state(), !ui.get_message().is_empty()));
+        });
+        asked.ok()?;
+        told.await.ok()
+    };
+    // sends nothing: whether there is a way out
+    let network = || std::net::UdpSocket::bind("0.0.0.0:0").and_then(|s| s.connect("1.1.1.1:443")).is_ok();
+    for _ in 0..TRIES {
+        while !network() {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        let mut now = state(true).await;
+        while now.as_ref().is_some_and(|(state, _)| state == "connecting") {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            now = state(false).await;
+        }
+        if !now.is_some_and(|(state, failed)| state == "off" && failed) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+    }
 }
 
 /// The socket by which the next Jiyu finds this one; None: there is one already, which shows its window now.
@@ -965,8 +1029,21 @@ fn target(p: &store::Profiles, settings: store::Settings, tests: &argo::Tests, c
         argo::connection(&p.builtin, settings, tests)
     }
     .ok_or("Add a profile first.")?;
+    let settings = if p.builtin == "auto" { store::Settings { auto_configs: auto_configs(p), ..settings } } else { settings };
     // any Psiphon it runs starts from the list the app got
     Ok(Target { name, content, settings: psiphon::with_list(settings), hop_config })
+}
+
+/// What Auto tries of the user's own: the config picked in each profile, then the others, and the DNS tunnel, which is slow.
+fn auto_configs(p: &store::Profiles) -> Vec<serde_json::Value> {
+    let entries = |item: &store::Profile| configs::entries(&item.parsed).into_iter().enumerate().map(|(n, e)| (n != item.picked, e)).collect::<Vec<_>>();
+    let mut all: Vec<_> = p.items.iter().flat_map(|item| entries(item).into_iter().map(move |(other, e)| (other, &item.parsed, e))).collect();
+    all.sort_by_key(|(other, ..)| *other);
+    let own = all.into_iter().take(jiyu_net::auto::CONFIGS).map(|(_, parsed, e)| {
+        serde_json::json!({ "name": configs::name(configs::get(parsed, e)), "config": configs::single(parsed, e).to_string() })
+    });
+    let tunnel = tunnels::picked(&store::data_dir()).ok().map(|(name, config)| serde_json::json!({ "name": name, "config": config, "late": true }));
+    own.chain(tunnel).collect()
 }
 
 /// Gives the target what takes a while: Proton's servers and key, its certificate renewed when due, for its
@@ -987,6 +1064,7 @@ fn set_state(ui: &AppWindow, state: &str, text: &str) {
     ui.set_status_text(text.into());
     // a connect says anew what it made
     jiyu_net::fetch::set_live(None);
+    ui.set_auto_way("".into());
     if state == "off" {
         ui.set_traffic(ModelRc::default());
         // the next connection does not open with this one's numbers
@@ -1070,7 +1148,11 @@ fn watch(client: ServiceClient, weak: Weak<AppWindow>, traffic: Arc<Mutex<Traffi
                 traffic.lock().unwrap().add(list.items, first);
                 first = false;
                 let traffic = traffic.clone();
-                let _ = weak.upgrade_in_event_loop(move |ui| show_traffic(&ui, &traffic.lock().unwrap()));
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    if ui.get_page() == 3 && ui.window().is_visible() {
+                        show_traffic(&ui, &traffic.lock().unwrap());
+                    }
+                });
             }
         })
     };
@@ -1085,12 +1167,13 @@ fn watch(client: ServiceClient, weak: Weak<AppWindow>, traffic: Arc<Mutex<Traffi
             let mut stream = res.into_inner();
             while let Ok(Some(info)) = stream.message().await {
                 let (up, down) = (speed(info.uplink), speed(info.downlink));
-                let (up_total, down_total) = (size(info.uplink_total), size(info.downlink_total));
+                let (up_total, down_total, by) = (size(info.uplink_total), size(info.downlink_total), info.current_outbound);
                 let _ = weak.upgrade_in_event_loop(move |ui| {
                     ui.set_up(up.into());
                     ui.set_down(down.into());
                     ui.set_up_total(up_total.into());
                     ui.set_down_total(down_total.into());
+                    ui.set_auto_way(by.into());
                 });
             }
         })
@@ -1336,7 +1419,6 @@ fn show_settings(ui: &AppWindow, s: &store::Settings) {
     ui.set_argo_bridge(s.argo.bridge.as_str().into());
     ui.set_argo_domain(s.argo.domain.as_str().into());
     ui.set_argo_ip(s.argo.ip.as_str().into());
-    ui.set_argo_spoof(s.argo.spoof);
     ui.set_dnstt_mode(s.dnstt.mode);
     ui.set_dnstt_count(s.dnstt.count.as_str().into());
     ui.set_dnstt_most(s.dnstt.most.as_str().into());
@@ -1345,7 +1427,6 @@ fn show_settings(ui: &AppWindow, s: &store::Settings) {
     ui.set_spoof_mode(jiyu_net::spoof::MODES.iter().position(|&m| m == s.spoof.mode).unwrap_or(0) as i32);
     ui.set_spoof_domain(s.spoof.domain.as_str().into());
     ui.set_spoof_content(s.spoof.http as i32);
-    ui.set_spoof_ip(s.spoof.ip.as_str().into());
     ui.set_spoof_less((s.spoof.less != 1) as i32);
     ui.set_spoof_ttl(s.spoof.ttl.as_str().into());
     ui.set_argo_route(profile::ROUTES.iter().position(|r| r.0 == s.argo.fetch_route).unwrap_or(0) as i32);
@@ -1353,6 +1434,8 @@ fn show_settings(ui: &AppWindow, s: &store::Settings) {
     ui.set_argo_region(REGIONS.iter().position(|r| r.0 == s.region).unwrap_or(0) as i32);
     look::show(ui, if s.theme.is_empty() && !s.dark { "light" } else { &s.theme }, &s.colour);
     ui.set_start_on_login(s.start_on_login);
+    ui.set_connect_on_start(s.connect_on_start);
+    ui.set_rule_update(s.rule_update);
     ui.set_url_test(s.url_test.as_str().into());
     let presets: Vec<SharedString> = URL_PRESETS.iter().map(|&u| u.into()).collect();
     ui.set_url_presets(ModelRc::new(VecModel::from(presets)));
@@ -1411,7 +1494,7 @@ fn show_settings(ui: &AppWindow, s: &store::Settings) {
     ui.set_trick_ech(t.ech);
     ui.set_trick_ech_labels(ModelRc::new(VecModel::from_iter(jiyu_net::ech::WITH.iter().map(|w| SharedString::from(w.1)))));
     ui.set_trick_ech_with(jiyu_net::ech::WITH.iter().position(|w| w.0 == t.ech_with).unwrap_or(0) as i32);
-    ui.set_trick_method_index((t.method == "sni") as i32);
+    ui.set_trick_method_index(METHODS.iter().position(|m| *m == t.method).unwrap_or(0) as i32);
     ui.set_trick_size(t.size.as_str().into());
     ui.set_trick_sleep(t.sleep.as_str().into());
     ui.set_trick_max_split(t.max_split.as_str().into());
@@ -1435,7 +1518,6 @@ fn read_settings(ui: &AppWindow, s: &mut store::Settings) {
     s.argo.bridge = ui.get_argo_bridge().to_string();
     s.argo.domain = ui.get_argo_domain().trim().to_string();
     s.argo.ip = ui.get_argo_ip().trim().to_string();
-    s.argo.spoof = ui.get_argo_spoof();
     s.dnstt = store::Dnstt {
         mode: ui.get_dnstt_mode(),
         count: ui.get_dnstt_count().into(),
@@ -1447,7 +1529,6 @@ fn read_settings(ui: &AppWindow, s: &mut store::Settings) {
         mode: jiyu_net::spoof::MODES.get(ui.get_spoof_mode() as usize).unwrap_or(&"seq").to_string(),
         domain: ui.get_spoof_domain().trim().to_string(),
         http: ui.get_spoof_content() == 1,
-        ip: ui.get_spoof_ip().trim().to_string(),
         ttl: ui.get_spoof_ttl().trim().to_string(),
         less: ui.get_spoof_less() as u8 + 1,
     };
@@ -1462,6 +1543,8 @@ fn read_settings(ui: &AppWindow, s: &mut store::Settings) {
     let (theme, colour) = look::read(ui);
     (s.theme, s.colour) = (theme.into(), colour.into());
     s.start_on_login = ui.get_start_on_login();
+    s.connect_on_start = ui.get_connect_on_start();
+    s.rule_update = ui.get_rule_update();
     // a preset is the address itself; Custom is the field, which starts from the preset before it
     if let Some(&preset) = URL_PRESETS[..URL_PRESETS.len() - 1].get(ui.get_url_test_index() as usize) {
         ui.set_url_test(preset.into());
@@ -1520,7 +1603,7 @@ fn read_settings(ui: &AppWindow, s: &mut store::Settings) {
     t.ech = ui.get_trick_ech();
     t.ech_with = jiyu_net::ech::WITH.get(ui.get_trick_ech_with() as usize).map_or("", |w| w.0).into();
     let sleep = t.sleep.clone();
-    tricks::set_method(t, if ui.get_trick_method_index() == 1 { "sni" } else { "" });
+    tricks::set_method(t, METHODS.get(ui.get_trick_method_index() as usize).unwrap_or(&""));
     if t.sleep != sleep {
         ui.set_trick_sleep(t.sleep.as_str().into());
     } else {
@@ -1643,6 +1726,7 @@ fn show_warp_psiphon(ui: &AppWindow, s: &store::Settings) {
     edges::show_choices(ui, &p.protocol, p.port);
     ui.set_psiphon_route(profile::ROUTES.iter().position(|r| r.0 == p.fetch_route).unwrap_or(0) as i32);
     tor::show(ui, &serde_json::to_value(&s.tor).unwrap_or_default(), &store::data_dir());
+    edges::show_cdn(ui, &p.cdn);
     ui.set_psiphon_edges(p.edges.as_str().into());
     ui.set_psiphon_names(p.server_names.as_str().into());
 }
@@ -1680,6 +1764,7 @@ fn read_warp_psiphon(ui: &AppWindow, s: &mut store::Settings) {
     p.protocol = usize::try_from(ui.get_psiphon_protocol() - 1).ok().and_then(|i| psiphon::PROTOCOLS.get(i)).map_or("", |x| x).into();
     p.port = edges::port(ui, &p.protocol);
     p.fetch_route = profile::ROUTES.get(ui.get_psiphon_route() as usize).map_or("", |r| r.0).into();
+    p.cdn = edges::cdn(ui).into();
     p.edges = ui.get_psiphon_edges().trim().to_string();
     p.server_names = ui.get_psiphon_names().trim().to_string();
     s.tor = serde_json::from_value(tor::read(ui)).unwrap_or_default();

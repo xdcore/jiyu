@@ -509,9 +509,6 @@ async fn open(plan: Plan) -> Result<(Arc<Chain>, Proxy, u64), String> {
     // each socket is bound to it, and one that cannot be would go through the VPN there is
     tokio::net::UdpSocket::bind("0.0.0.0:0").await.and_then(|s| s.bind_device(Some(device.as_bytes()))).map_err(|e| format!("past the VPN by {device}: {e}"))?;
     let chain = url_test::plan(&plan.settings, &plan.config)?.ok_or("MHR is no tunnel")?;
-    if chain.first == "argo" && jiyu_net::argo::Options::from_settings(&plan.settings)?.wants_root() {
-        return Err("Argo's Spoof is in a mode that is root's: for a test pick the mode ttl, or turn Settings > Argo > Spoof off".into());
-    }
     std::fs::create_dir_all(&plan.folder).map_err(|e| format!("{}: {e}", plan.folder.display()))?;
     let log = Arc::new(|level: i32, message: String| {
         let level = ["trace", "debug", "info", "warn", "error"].get(level as usize).unwrap_or(&"info");

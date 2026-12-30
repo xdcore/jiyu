@@ -41,7 +41,7 @@ const INBOUND_BUFFER: usize = 128 << 10;
 const HANDSHAKE: Duration = Duration::from_secs(10);
 const LAST_WORD: Duration = Duration::from_secs(60);
 /// How many packets are taken, and sent, before others have a turn; and how many of one connection's
-const BATCH: usize = 64;
+pub const BATCH: usize = 64;
 const TURN: usize = 8;
 /// In a tunnel, how many packets of a connection have an acknowledgement of their own
 const ANSWERED: u8 = 4;
@@ -514,8 +514,8 @@ impl Tun {
         usize::try_from(n).map_err(|_| io::Error::last_os_error())
     }
 
-    /// The next packet, if there is one.
-    fn next(&self, packet: &mut [u8]) -> io::Result<usize> {
+    /// The next packet, if there is one: else `WouldBlock`.
+    pub fn next(&self, packet: &mut [u8]) -> io::Result<usize> {
         use std::os::fd::AsRawFd;
         // SAFETY: a buffer of this length
         let n = self.io.try_io(tokio::io::Interest::READABLE, |fd| Tun::done(unsafe { libc::read(fd.as_raw_fd(), packet.as_mut_ptr().cast(), packet.len()) }))?;
@@ -544,13 +544,13 @@ impl Tun {
 }
 
 /// Takes all that a TUN's apps send: `tcp` has each connection with its source and the destination it asked for, `udp` each flow of
-/// datagrams. It ends with the TUN, or is dropped, and its connections with it.
+/// datagrams, `ping` each ping (`crate::ping`) and where its answer goes. It ends with the TUN, or is dropped, and its connections with it.
 #[cfg(unix)]
-pub async fn run(tun: &Tun, mtu: u16, mut tcp: impl FnMut(TcpStream, SocketAddr, SocketAddr), mut udp: impl FnMut(UdpFlow)) -> io::Result<()> {
+pub async fn run(tun: &Tun, mtu: u16, mut tcp: impl FnMut(TcpStream, SocketAddr, SocketAddr), mut udp: impl FnMut(UdpFlow), mut ping: impl FnMut(Vec<u8>, mpsc::Sender<Vec<u8>>)) -> io::Result<()> {
     let shared = Shared::new(&[], mtu, None, true);
     let _end = End(shared.clone());
     let (to_tun, mut replies) = mpsc::channel(PACKET_QUEUE);
-    let (datagrams, mut flows) = Udp::new(to_tun);
+    let (datagrams, mut flows) = Udp::new(to_tun.clone());
     let mut packet = vec![0; usize::from(mtu)];
     // a packet it does not take is lost, as on any network
     let mut send = |head: &[u8], body: &[u8]| drop(tun.write(head, body));
@@ -562,6 +562,7 @@ pub async fn run(tun: &Tun, mtu: u16, mut tcp: impl FnMut(TcpStream, SocketAddr,
                 match tun.next(&mut packet) {
                     Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
                     Ok(size) if datagrams.take(&packet[..size]) => {}
+                    Ok(size) if packet::ping(&packet[..size]).is_some() => ping(packet[..size].to_vec(), to_tun.clone()),
                     Ok(size) => g.ingress(now, &packet[..size], &mut send),
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(e) => return Err(e),

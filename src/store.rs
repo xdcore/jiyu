@@ -12,6 +12,10 @@ pub struct Settings {
     pub dark: bool,
     pub colour: String,
     pub start_on_login: bool,
+    /// connects what was picked last as Jiyu starts
+    pub connect_on_start: bool,
+    /// the rule-sets' files are got anew each day (crate::rules::keep_new)
+    pub rule_update: bool,
     pub url_test: String,
     pub remote_dns: String,
     pub direct_dns: String,
@@ -53,11 +57,17 @@ pub struct Settings {
     /// while log_to_disk.
     pub log_level: String,
     pub log_to_disk: bool,
+    /// DEFAULTS as it was when they were given; 0 in a file from before
+    #[serde(default)]
+    pub defaults: u32,
     /// What a connect adds for its profile, never saved: the built-in profile it is (the core's mode:
     /// "argo", "warp", "warp_masque", "psiphon"), for Argo the server list the app got and the servers
     /// its test found working, the fastest first, and Psiphon's server list the app got (base64).
     #[serde(skip)]
     pub builtin_profile: String,
+    /// the user's own configs that Auto tries beside its own ways: a name and a config each
+    #[serde(skip)]
+    pub auto_configs: Vec<serde_json::Value>,
     #[serde(skip)]
     pub argo_list: String,
     #[serde(skip)]
@@ -218,6 +228,8 @@ pub struct Psiphon {
     pub server: String,
     /// how its server list is got while not connected: a fetch route, "" direct
     pub fetch_route: String,
+    /// the one CDN it goes through (jiyu_net::psiphon::CDNS); "" any, or none
+    pub cdn: String,
     /// the addresses and ranges it finds the CDN's edges in, and the names their TLS has; "" those it knows
     pub edges: String,
     pub server_names: String,
@@ -231,6 +243,7 @@ impl Default for Psiphon {
             port: 0,
             server: String::new(),
             fetch_route: String::new(),
+            cdn: String::new(),
             edges: String::new(),
             server_names: String::new(),
         }
@@ -256,7 +269,7 @@ pub fn split_list(s: &str) -> Vec<String> {
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
 #[serde(default)]
 pub struct Dnstt {
-    /// 0 Iran's addresses at random, 1 a file's, 2 those typed
+    /// 0 Iran's addresses at random, 1 a file's, 2 those typed, 3 Iran's known resolvers
     pub mode: i32,
     pub count: String,
     pub most: String,
@@ -279,8 +292,6 @@ pub struct Argo {
     /// where every server is reached, behind Cloudflare; "" its own address
     #[serde(alias = "falcon_ip")]
     pub ip: String,
-    /// through the Spoof page's fake packet, at its address
-    pub spoof: bool,
     /// the public server picked; "" Auto, the first that answers
     pub server: String,
     /// a fetch route (crate::profile::ROUTES): "" direct
@@ -294,8 +305,7 @@ impl Default for Argo {
             protocol: "A".into(),
             bridge: String::new(),
             domain: String::new(),
-            ip: String::new(),
-            spoof: false,
+            ip: jiyu_net::argo::IP.into(),
             server: String::new(),
             fetch_route: String::new(),
         }
@@ -308,7 +318,7 @@ impl Default for Argo {
 #[serde(default)]
 pub struct TlsTricks {
     pub hello: bool,
-    /// "" tiny TLS records, "sni" one cut inside the server name
+    /// one of jiyu_net::fragment::METHODS
     pub method: String,
     pub size: String,
     pub sleep: String,
@@ -344,7 +354,7 @@ impl Default for TlsTricks {
     }
 }
 
-/// The Spoof page (jiyu_net::spoof): what a filter is shown before the connections of a profile that asks for it.
+/// The Spoof page (jiyu_net::spoof): what a filter is shown before every TLS over TCP to a server.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
 pub struct Spoof {
@@ -353,10 +363,8 @@ pub struct Spoof {
     pub mode: String,
     /// a name the network lets through
     pub domain: String,
-    /// the packet has a web request, not a ClientHello (seq and ttl)
+    /// the packet has a web request, not a ClientHello
     pub http: bool,
-    /// an address of Cloudflare's; "" the server's own
-    pub ip: String,
     /// the ttl mode's; "" the hops less `less`, 1 or 2
     pub ttl: String,
     pub less: u8,
@@ -364,7 +372,7 @@ pub struct Spoof {
 
 impl Default for Spoof {
     fn default() -> Self {
-        Self { on: false, mode: "seq".into(), domain: String::new(), http: false, ip: String::new(), ttl: String::new(), less: 2 }
+        Self { on: true, mode: "seq".into(), domain: jiyu_net::spoof::DOMAIN.into(), http: true, ttl: String::new(), less: 2 }
     }
 }
 
@@ -497,6 +505,8 @@ impl Default for Settings {
             dark: true,
             colour: String::new(),
             start_on_login: false,
+            connect_on_start: false,
+            rule_update: true,
             url_test: "https://1.1.1.1".into(),
             remote_dns: "1.1.1.1".into(),
             direct_dns: "1.1.1.1".into(),
@@ -522,6 +532,7 @@ impl Default for Settings {
             psiphon: Psiphon::default(),
             tor: Tor::default(),
             builtin_profile: String::new(),
+            auto_configs: Vec::new(),
             argo_list: String::new(),
             argo_preferred: Vec::new(),
             psiphon_list: String::new(),
@@ -532,11 +543,27 @@ impl Default for Settings {
             chain_profile: String::new(),
             log_level: "warn".into(),
             log_to_disk: false,
+            defaults: DEFAULTS,
         }
     }
 }
 
+/// The last of what every install was given once, whatever it had: 1, Argo's address and the spoof (1.1.0).
+const DEFAULTS: u32 = 1;
+
 impl Settings {
+    /// Takes what a new install has and this one was not given yet; whether there was any.
+    pub fn renew(&mut self) -> bool {
+        if self.defaults >= DEFAULTS {
+            return false;
+        }
+        let new = Spoof::default();
+        self.argo.ip = Argo::default().ip;
+        (self.spoof.on, self.spoof.domain, self.spoof.http) = (new.on, new.domain, new.http);
+        self.defaults = DEFAULTS;
+        true
+    }
+
     /// The core's settings (hiddify-core v2/config/hiddify_option.go); what is left out keeps the
     /// core's default. service: for the VPN service's engine, which runs the connection; Jiyu's own
     /// core only builds profiles and downloads, and must never take the TUN or the system proxy.
@@ -591,7 +618,6 @@ impl Settings {
                 "mode": self.spoof.mode,
                 "domain": self.spoof.domain.trim(),
                 "http": self.spoof.http,
-                "ip": self.spoof.ip.trim(),
                 "ttl": self.spoof.ttl,
                 "less": self.spoof.less,
             },
@@ -603,7 +629,6 @@ impl Settings {
                 "bridge": self.argo.bridge.trim(),
                 "domain": self.argo.domain.trim(),
                 "ip": self.argo.ip.trim(),
-                "spoof": self.argo.spoof,
                 "server": self.argo.server,
                 "fetch": { "mode": self.fetch_mode(&self.argo.fetch_route) },
                 "config": self.argo_list,
@@ -657,6 +682,9 @@ impl Settings {
         };
         if !self.chain_profile.is_empty() {
             v[hop]["profile"] = json!({ "config": self.chain_profile });
+        }
+        if !self.auto_configs.is_empty() {
+            v["auto"] = json!({ "configs": self.auto_configs });
         }
         // the profile the core builds from the settings, its saved config a placeholder
         if !self.builtin_profile.is_empty() {
@@ -722,6 +750,7 @@ impl Settings {
             "protocol": p.protocol,
             "port": p.port,
             "server": p.server,
+            "cdn": p.cdn,
             "edges": p.edges,
             "server-names": p.server_names,
             "fetch": { "mode": self.fetch_mode(&p.fetch_route) },
@@ -825,6 +854,10 @@ pub fn save_settings(s: &Settings) -> std::io::Result<()> {
     save("settings.json", s)
 }
 pub fn load_profiles() -> Profiles {
+    // a new install connects by itself, with nothing to pick
+    if !config_dir().join("profiles.json").exists() {
+        return Profiles { builtin: "auto".into(), ..Default::default() };
+    }
     load("profiles.json")
 }
 pub fn save_profiles(p: &Profiles) -> std::io::Result<()> {
@@ -896,11 +929,26 @@ mod tests {
     }
 
     #[test]
+    fn every_install_gets_the_new_defaults_once() {
+        let new = Settings::default();
+        assert_eq!((new.argo.ip.as_str(), new.spoof.on, new.spoof.http, new.spoof.domain.as_str()), ("104.18.32.47", true, true, "chatgpt.com"));
+        assert!(!new.clone().renew());
+        // as 1.0.3 left it, with what its user had set
+        let mut old: Settings = serde_json::from_str(r#"{"argo": {"ip": "", "spoof": true, "network": "falcon"}, "spoof": {"on": false, "mode": "ttl", "domain": "", "http": false, "ip": "1.1.1.1", "ttl": "9"}}"#).unwrap();
+        assert!(old.renew());
+        assert_eq!((&old.argo.ip, &old.argo.network), (&new.argo.ip, &"falcon".to_string()));
+        assert_eq!(old.spoof, Spoof { mode: "ttl".into(), ttl: "9".into(), ..new.spoof });
+        // what is changed after stays
+        old.spoof.on = false;
+        let mut again: Settings = serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
+        assert!(!again.renew() && !again.spoof.on);
+    }
+
+    #[test]
     fn argo_reaches_the_core() {
         let mut s = Settings::default();
         s.argo.ip = " 192.0.2.1 ".into();
-        s.argo.spoof = true;
-        s.spoof = Spoof { on: true, domain: " a.ir ".into(), ..Default::default() };
+        s.spoof = Spoof { domain: " a.ir ".into(), ..Default::default() };
         s.argo.bridge = "  -----BEGIN ARGO VPN BRIDGE BLOCK-----\n ".into();
         s.argo.fetch_route = "fragment".into();
         let v: serde_json::Value = serde_json::from_str(&s.core_json(true)).unwrap();
@@ -908,7 +956,7 @@ mod tests {
         assert_eq!(v["argo"]["network"], "public");
         assert_eq!(v["argo"]["protocol"], "A");
         assert_eq!(v["argo"]["ip"], "192.0.2.1");
-        assert_eq!((&v["argo"]["spoof"], &v["spoof"]), (&json!(true), &json!({"enabled": true, "mode": "seq", "domain": "a.ir", "http": false, "ip": "", "ttl": "", "less": 2})));
+        assert_eq!(v["spoof"], json!({"enabled": true, "mode": "seq", "domain": "a.ir", "http": true, "ttl": "", "less": 2}));
         assert_eq!(serde_json::from_str::<Argo>(r#"{"falcon_ip": "192.0.2.1"}"#).unwrap().ip, "192.0.2.1");
         assert_eq!(v["argo"]["bridge"], "-----BEGIN ARGO VPN BRIDGE BLOCK-----");
         assert_eq!(v["argo"]["fetch"]["mode"], "fragment");

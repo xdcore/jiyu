@@ -50,7 +50,8 @@ impl Api {
             downlink: speed.1,
             uplink_total: up as i64,
             downlink_total: down as i64,
-            current_outbound: self.0.name.clone(),
+            // Auto's: the way it goes by now
+            current_outbound: jiyu_net::auto::says(),
             current_profile: self.0.name.clone(),
             ..Default::default()
         }

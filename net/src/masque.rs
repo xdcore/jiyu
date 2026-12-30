@@ -308,7 +308,7 @@ const STEP_TIME: Duration = Duration::from_secs(10);
 pub async fn open<T, F>(
     options: &Options,
     keys: &Keys,
-    hello: &crate::tls::Hello,
+    hello: &'static crate::tls::Hello,
     tricks: &crate::fragment::Tricks,
     ech: Option<Vec<u8>>,
     noise: Option<&crate::noise::Noise>,
@@ -323,8 +323,10 @@ where
     let h2 = async {
         let edge = options.edge(keys, false)?;
         let attempt = |ech: Option<Vec<u8>>| async move {
-            let stream = tokio::time::timeout(STEP_TIME, tcp(edge)).await.map_err(|_| format!("MASQUE: {edge}: no answer"))?.map_err(|e| format!("MASQUE: {edge}: {e}"))?;
-            connect_h2(stream, keys, &options.server_name, hello, options.insecure, tricks, ech.as_deref()).await
+            crate::spoof::again(|| async {
+                let stream = tokio::time::timeout(STEP_TIME, tcp(edge)).await.map_err(|_| format!("MASQUE: {edge}: no answer"))?.map_err(|e| format!("MASQUE: {edge}: {e}"))?;
+                connect_h2(stream, keys, &options.server_name, hello, options.insecure, tricks, ech.as_deref()).await
+            }).await
         };
         match attempt(ech.clone()).await {
             Err(e) if ech.is_some() && crate::tls::ech_rejected(&e) => attempt(None).await,
@@ -377,20 +379,21 @@ pub(crate) async fn send_noise(socket: &std::net::UdpSocket, to: SocketAddr, noi
 }
 
 /// Opens the CONNECT-IP stream over `tcp` (connected to the edge), in `hello`'s TLS with the device's
-/// certificate, the edge's key pinned (`insecure`: any), the TLS tricks' fragments on its TCP, `ech`'s
+/// certificate, the edge's key pinned (`insecure`: any), the TLS tricks' fragments and the spoof on its TCP, `ech`'s
 /// config offered.
 pub async fn connect_h2(
     tcp: crate::roam::Roaming,
     keys: &Keys,
     server_name: &str,
-    hello: &crate::tls::Hello,
+    hello: &'static crate::tls::Hello,
     insecure: bool,
     tricks: &crate::fragment::Tricks,
     ech: Option<&[u8]>,
 ) -> Result<Stream, String> {
     let identity = crate::tls::Identity::self_signed(&keys.private).map_err(|e| e.to_string())?;
     let pinned = (!insecure).then_some(keys.edge_key.as_slice());
-    let tls = tokio::time::timeout(STEP_TIME, crate::tls::connect_pinned_or_any(tricks.wrap(tcp), server_name, hello, pinned, &identity, ech))
+    let shake = async { crate::tls::connect_pinned_or_any(tricks.begin(tcp, hello).await?, server_name, hello, pinned, &identity, ech).await };
+    let tls = tokio::time::timeout(STEP_TIME, shake)
         .await
         .map_err(|_| "MASQUE: no answer to TLS's handshake".to_string())?
         .map_err(|e| format!("MASQUE: {e}"))?;

@@ -20,7 +20,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 // the public keys in ArgoVPN 3.3.0 (base64 SubjectPublicKeyInfo DER)
 const BRIDGE_KEY: &str = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEwVEhfRU709R1WPT3cVgu2beUJGJ7OHk27uQjfc6PxpLdg+GKqm/t8c2GMH6FCgcRsB+s8FH+YD8gXiiE5b4g/Q==";
@@ -43,6 +43,8 @@ const MAX_ENVELOPE: usize = 256 << 10;
 /// Of a connect's all: the app gives it a minute
 const CONNECT: Duration = Duration::from_secs(55);
 const FETCH: Duration = Duration::from_secs(40);
+/// Where a new install reaches its servers: one of Cloudflare's addresses
+pub const IP: &str = "104.18.32.47";
 const PROBE: Duration = Duration::from_secs(10);
 const SIGN_IN: Duration = Duration::from_secs(20);
 /// Servers tried at once
@@ -447,23 +449,15 @@ impl Options {
         let text = |k: &str| a[k].as_str().unwrap_or("").to_string();
         let ech = s["tls-tricks"]["enable-ech"] == true;
         let with = s["tls-tricks"]["ech-with"].as_str().filter(|_| ech).unwrap_or("");
-        let mut tricks = Tricks::from_settings(s, with == "fragment")?;
-        if a["spoof"] == true || with == "spoof" {
-            tricks.spoof = crate::spoof::Spoof::from_settings(s)?;
-            if with == "spoof" && tricks.spoof.is_none() {
-                return Err("ECH is combined with the spoof: turn that on in Settings > Spoof".into());
-            }
-        }
+        let tricks = Tricks::from_settings(s, with == "fragment")?;
         let o = Options {
             network: text("network"),
             grpc: text("protocol") == "B",
             bridge: text("bridge"),
             domain: text("domain"),
-            // the spoof has an address of its own, and this one is not read then
-            ip: match (&tricks.spoof, text(if a["ip"].is_null() && a["network"] == "falcon" { "falcon-ip" } else { "ip" }).trim()) {
-                (Some(spoof), _) => spoof.ip.map(IpAddr::V4),
-                (None, "") => None,
-                (None, ip) => Some(IpAddr::V4(ip.parse().map_err(|_| "Argo: enter a valid IPv4 address without a port")?)),
+            ip: match text(if a["ip"].is_null() && a["network"] == "falcon" { "falcon-ip" } else { "ip" }).trim() {
+                "" => None,
+                ip => Some(IpAddr::V4(ip.parse().map_err(|_| "Argo: enter a valid IPv4 address without a port")?)),
             },
             server: text("server"),
             preferred: a["preferred"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(Into::into)).collect(),
@@ -505,14 +499,6 @@ impl Options {
     /// Whether only root's process can connect.
     pub fn wants_root(&self) -> bool {
         self.tricks.spoof.as_ref().is_some_and(|s| s.wants_root())
-    }
-
-    /// Behind another hop, `first`: no filter sees its handshakes, and its connections are not the kernel's to the server.
-    pub fn nested(&mut self, first: &str) -> Result<(), String> {
-        match self.tricks.spoof.take() {
-            Some(_) if first == "fragment" => Err("Argo: its Spoof does not go through the Fragment hop: turn the hop off, Settings > Fragment works with it".into()),
-            _ => Ok(()),
-        }
     }
 
     /// The records of the network picked, in the order to try them, at the address set.
@@ -602,8 +588,12 @@ async fn sign_in(o: &Options, reach: &Reach, key: &Option<Key>, servers: Vec<Con
     .map_err(|e| format!("no server answered: {e}"))?;
     conn.prepare(o.grpc)?;
     let mut why = String::new();
-    for _ in 0..SIGN_INS {
-        match tokio::time::timeout(SIGN_IN, authenticate(o, reach, key, &mut conn, AUTH_KEY, false)).await {
+    let mut tries = 0;
+    while tries < SIGN_INS {
+        let signed = tokio::time::timeout(SIGN_IN, authenticate(o, reach, key, &mut conn, AUTH_KEY, false)).await;
+        // one that failed by its spoof goes another way now, which is no try of the server
+        tries += usize::from(!matches!(&signed, Ok(Err(e)) if crate::spoof::failed(e)));
+        match signed {
             Ok(Ok(())) => return Session::new(o, reach, key, conn),
             Ok(Err(e)) => why = e,
             Err(_) => why = "no answer in 20 s".into(),
@@ -713,15 +703,11 @@ impl Session {
         }
     }
 
-    /// How long `url` (https) takes to answer through the tunnel, a new connection for it.
+    /// How long `url` (https) takes to answer through the tunnel, as the URL test has it, a new connection for it.
     async fn ask(self: &Arc<Self>, url: &str) -> Result<Duration, String> {
-        let (uri, host, port) = crate::https::target(url)?;
-        let start = Instant::now();
-        let ask = async {
-            let io = self.through(Target::Name(host.clone(), port)).await;
-            crate::https::exchange(io, &uri, &host, "GET", &[("user-agent", USER_AGENT.into())], None, self.hello).await
-        };
-        tokio::time::timeout(Duration::from_secs(5), ask).await.map_err(|_| "no answer in 5 s".to_string())?.map(|_| start.elapsed())
+        let (_, host, port) = crate::https::target(url)?;
+        let five = Duration::from_secs(5);
+        crate::https::delay_on(self.through(Target::Name(host, port)).await, url, self.hello, (five, five), &Default::default()).await
     }
 }
 
@@ -929,14 +915,9 @@ mod tests {
         for bad in ["example.com", "::1", "192.0.2.7:443"] {
             assert!(settings("falcon", bad).is_err() && settings("public", bad).is_err());
         }
-        // the spoof's address in its place, on every network; its own is not even read
-        let spoofed = |on: bool, ticked: bool, ip: &str| Options::from_settings(&serde_json::json!({
-            "spoof": {"enabled": on, "domain": "let.through", "ip": ip}, "argo": {"network": "falcon", "domain": "falcon.test", "ip": if on && ticked { "nonsense" } else { "192.0.2.7" }, "spoof": ticked}
-        })).unwrap();
-        for (on, ticked, ip, goes) in [(true, true, "192.0.2.9", Some("192.0.2.9")), (true, true, "", None), (true, false, "192.0.2.9", Some("192.0.2.7")), (false, true, "192.0.2.9", Some("192.0.2.7"))] {
-            let o = spoofed(on, ticked, ip);
-            assert_eq!((o.tricks.spoof.is_some(), o.servers(&remote).unwrap()[0].ip), (on && ticked, goes.map(|ip| ip.parse().unwrap())));
-        }
+        // with the spoof too
+        let spoofed = Options::from_settings(&serde_json::json!({"spoof": {"enabled": true}, "argo": {"network": "falcon", "domain": "falcon.test", "ip": IP}})).unwrap();
+        assert_eq!((spoofed.tricks.spoof.is_some(), spoofed.servers(&remote).unwrap()[0].ip), (true, IP.parse().ok()));
     }
 
     #[tokio::test]
@@ -947,10 +928,9 @@ mod tests {
             "tls-tricks": {"enable-ech": true, "ech-with": with, "fragment-size": "1-3"},
         });
         let cut = |o: &Options| (o.ech, o.tricks.hello != Cut::Off, o.tricks.spoof.is_some());
-        for (with, wanted) in [("", (true, false, false)), ("fragment", (true, true, false)), ("spoof", (true, false, true))] {
-            assert_eq!(cut(&Options::from_settings(&settings("hellochrome_120", with, true)).unwrap()), wanted, "{with}");
+        for (with, spoof, wanted) in [("", false, (true, false, false)), ("fragment", false, (true, true, false)), ("", true, (true, false, true)), ("fragment", true, (true, true, true))] {
+            assert_eq!(cut(&Options::from_settings(&settings("hellochrome_120", with, spoof)).unwrap()), wanted, "{with}");
         }
-        assert!(Options::from_settings(&settings("", "spoof", false)).unwrap_err().contains("Settings > Spoof"));
         assert!(Options::from_settings(&settings("hellofirefox_105", "", false)).unwrap_err().contains("the fingerprint firefox 105 has none"));
         // off, nothing of it counts
         let mut off = settings("hellofirefox_105", "fragment", false);
@@ -1110,14 +1090,14 @@ mod tests {
             }
             // the Spoof page's values: the ttl mode, which needs no root
             if let Ok(spoof) = std::env::var("SPOOF") {
-                (s["spoof"], s["argo"]["spoof"]) = (serde_json::from_str(&spoof).unwrap(), true.into());
+                s["spoof"] = serde_json::from_str(&spoof).unwrap();
                 let (ttl, says) = crate::spoof::test(&s, &reach(&s)).await.unwrap();
                 println!("{protocol}: {says}");
                 s["spoof"]["ttl"] = ttl.to_string().into();
             }
             let o = Options::from_settings(&s).unwrap();
             let reach = reach(&s);
-            let start = Instant::now();
+            let start = std::time::Instant::now();
             let session = connect(&o, &reach, &files).await.unwrap_or_else(|e| panic!("{protocol}: {e}"));
             println!("{protocol}: signed in after {} ms", start.elapsed().as_millis());
             for _ in 0..3 {

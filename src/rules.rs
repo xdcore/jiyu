@@ -10,9 +10,8 @@ use sha2::{Digest, Sha256};
 #[cfg(not(target_os = "android"))]
 use std::collections::HashMap;
 use std::io::Read;
-#[cfg(not(target_os = "android"))]
-use std::path::PathBuf;
-use std::time::UNIX_EPOCH;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CHOCOLATE4U: &str = "https://raw.githubusercontent.com/Chocolate4U/Iran-sing-box-rules/rule-set";
 
@@ -170,8 +169,13 @@ pub fn file_name(url: &str) -> String {
 
 /// Where the copies live: rule-sets/ in the core's working folder, where the core finds them.
 #[cfg(not(target_os = "android"))]
+pub fn folder() -> PathBuf {
+    crate::store::data_dir().join("working").join("rule-sets")
+}
+
+#[cfg(not(target_os = "android"))]
 pub fn file(url: &str) -> PathBuf {
-    crate::store::data_dir().join("working").join("rule-sets").join(file_name(url))
+    folder().join(file_name(url))
 }
 
 /// The rule-set's own name for the list: geosite-ir.
@@ -230,27 +234,54 @@ fn adler32(data: &[u8]) -> u32 {
     (b << 16) | a
 }
 
-/// Downloads the rule-set at url into its file; progress gets the part done, None while the size is
-/// unknown. The copy there stays until a whole new one replaces it.
-#[cfg(not(target_os = "android"))]
-pub async fn download(url: &str, mut progress: impl FnMut(Option<f32>) + Send) -> Result<(), String> {
-    let target = file(url);
-    let part = target.with_extension("part");
-    let result = async {
-        std::fs::create_dir_all(target.parent().unwrap()).map_err(|e| e.to_string())?;
-        progress(None);
-        let way = jiyu_net::fetch::Way::Direct { hello: jiyu_net::tls::hello(""), tricks: &Default::default() };
-        let (status, _, bytes) = jiyu_net::fetch::get_progress(&way, url, &[], std::time::Duration::from_secs(120), Some(&mut progress)).await?;
-        if !(200..300).contains(&status) {
-            return Err(format!("HTTP {status}"));
-        }
-        check(url, &bytes)?;
-        std::fs::write(&part, &bytes).map_err(|e| e.to_string())?;
-        std::fs::rename(&part, &target).map_err(|e| e.to_string())
+/// Downloads the rule-set at url into its file in `folder`; progress gets the part done, None while the size is
+/// unknown.
+pub async fn download(url: &str, folder: &Path, mut progress: impl FnMut(Option<f32>) + Send) -> Result<(), String> {
+    progress(None);
+    let way = jiyu_net::fetch::Way::Direct { hello: jiyu_net::tls::hello(""), tricks: &Default::default() };
+    let answer = jiyu_net::fetch::get_progress(&way, url, &[], Duration::from_secs(120), Some(&mut progress)).await?;
+    save(url, folder, answer)
+}
+
+/// The copy there stays until a whole new one replaces it.
+fn save(url: &str, folder: &Path, (status, _, bytes): jiyu_net::fetch::Answer) -> Result<(), String> {
+    if !(200..300).contains(&status) {
+        return Err(format!("HTTP {status}"));
     }
-    .await;
+    check(url, &bytes)?;
+    let target = folder.join(file_name(url));
+    let part = target.with_extension("part");
+    let saved = std::fs::create_dir_all(folder).and_then(|_| std::fs::write(&part, &bytes)).and_then(|_| std::fs::rename(&part, &target));
     let _ = std::fs::remove_file(&part);
-    result
+    saved.map_err(|e| e.to_string())
+}
+
+/// Never ends: each day a new copy in `folder` of the rule-sets `urls` says, through the connection that runs, whenever one does.
+/// `data` is the app's own folder.
+pub async fn keep_new(data: PathBuf, folder: PathBuf, urls: impl Fn() -> Vec<String>) {
+    const AGAIN: Duration = Duration::from_secs(3600);
+    let mut failed: BTreeMap<String, Instant> = BTreeMap::new();
+    loop {
+        for url in urls() {
+            if is_new(file_date(&folder.join(file_name(&url)))) || failed.get(&url).is_some_and(|at| at.elapsed() < AGAIN) {
+                continue;
+            }
+            // no VPN: it waits for one
+            let Ok(route) = jiyu_net::fetch::Route::open(&Value::Null, "proxy", &data.join("warp.json")).await else { break };
+            let got = route.get(&url, &[], Duration::from_secs(60)).await.and_then(|answer| save(&url, &folder, answer));
+            if let Err(e) = got {
+                eprintln!("the rule-set {}: {e}", short_name(&url));
+                failed.insert(url, Instant::now());
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    }
+}
+
+/// Whether a copy of that date is of the last day; one of the future is of a clock that was wrong.
+fn is_new(date: Option<i64>) -> bool {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+    date.is_some_and(|at| (0..86_400_000).contains(&(now - at)))
 }
 
 /// A date as the list shows it: 2026-12-16 (UTC).
@@ -305,6 +336,50 @@ mod tests {
         assert_eq!(r["rules"][1]["list_order"], 1);
         assert_eq!(r["rules"][1]["domain_suffix"][0], ".ir");
         assert_eq!(rule_sets(&rules).len(), 2);
+    }
+
+    #[test]
+    fn a_copy_is_new_for_a_day() {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
+        let hours = |h: i64| is_new(Some(now - h * 3_600_000));
+        assert!(!is_new(None) && hours(0) && hours(23) && !hours(25) && !hours(-1));
+    }
+
+    /// Through the connection there is, once there is one; what is no rule-set leaves the copy as it was.
+    #[tokio::test]
+    async fn copies_come_through_the_connection_that_runs() {
+        use std::io::Write;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let data = std::env::temp_dir().join(format!("jiyu-rules-{}", std::process::id()));
+        let folder = data.join("rule-sets");
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), Default::default());
+        z.write_all(b"rules").unwrap();
+        let good = [b"SRS\x01".to_vec(), z.finish().unwrap()].concat();
+        let body = good.clone();
+        let dial: jiyu_net::inbound::Dial = std::sync::Arc::new(move |host, _| {
+            let body = if host == "good.test" { body.clone() } else { b"<html>".to_vec() };
+            Box::pin(async move {
+                let (near, mut far) = tokio::io::duplex(1 << 16);
+                tokio::spawn(async move {
+                    let _ = far.read(&mut [0; 4096]).await;
+                    let _ = far.write_all(&[format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes(), &body].concat()).await;
+                });
+                Ok(Box::new(near) as _)
+            })
+        });
+        let urls = ["http://good.test/a.srs", "http://bad.test/b.srs"].map(String::from);
+        let kept = tokio::spawn(keep_new(data.clone(), folder.clone(), { let urls = urls.to_vec(); move || urls.clone() }));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!folder.exists(), "with no connection it waits");
+        kept.abort();
+        jiyu_net::fetch::set_live(Some(dial));
+        let kept = tokio::spawn(keep_new(data.clone(), folder.clone(), { let urls = urls.to_vec(); move || urls.clone() }));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        kept.abort();
+        jiyu_net::fetch::set_live(None);
+        assert_eq!(std::fs::read(folder.join(file_name(&urls[0]))).unwrap(), good);
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1, "what is none is not kept");
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[test]

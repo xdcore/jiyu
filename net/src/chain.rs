@@ -37,14 +37,14 @@ use crate::{
 };
 use serde_json::Value;
 use std::{
-    collections::HashMap, io, net::{IpAddr, SocketAddr},
+    collections::HashMap, io, net::{IpAddr, Ipv4Addr, SocketAddr},
     path::Path, sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncReadExt, AsyncWriteExt},
     net::UdpSocket,
-    sync::mpsc,
+    sync::{mpsc, oneshot},
 };
 pub fn active(s: &Value) -> bool {
     !matches!(s["chain-status"].as_str(), None | Some("" | "off"))
@@ -118,7 +118,7 @@ impl Plan {
     /// How long it may take to open: WARP scans and Argo signs in, and Tor gets its directory the first time.
     pub fn within(&self) -> Duration {
         let tor = self.first == "tor" || self.last == "tor" || crate::config::hops(&self.config).is_ok_and(|hops| hops.iter().any(|hop| hop["type"] == "tor"));
-        if tor { tor::FIRST + Duration::from_secs(5) } else { Duration::from_secs(60) }
+        if tor { tor::FIRST + Duration::from_secs(5) } else if self.first == "auto" { crate::auto::WITHIN + Duration::from_secs(5) } else { Duration::from_secs(60) }
     }
 
     pub fn new(s: &Value, content: &str) -> Result<Self, String> {
@@ -186,6 +186,8 @@ struct IpLink {
     stack: Stack,
     flows: mpsc::Sender<(SocketAddr, UdpSocket)>,
     queries: mpsc::Sender<(SocketAddr, Vec<u8>, mpsc::Sender<Vec<u8>>)>,
+    /// an ICMP message, and who waits for its answer
+    pings: mpsc::Sender<(Ipv4Addr, Vec<u8>, oneshot::Sender<Vec<u8>>)>,
 }
 impl IpLink {
     /// The leg of the link `open` makes over `hop`, and makes again whenever it is over; `own`: what may have an MTU of its own.
@@ -211,9 +213,12 @@ impl IpLink {
         );
         let (queries, mut requests) = mpsc::channel::<(SocketAddr, Vec<u8>, mpsc::Sender<Vec<u8>>)>(64);
         let (flows, mut open) = mpsc::channel::<(SocketAddr, UdpSocket)>(64);
+        let (pings, mut asked) = mpsc::channel::<(Ipv4Addr, Vec<u8>, oneshot::Sender<Vec<u8>>)>(64);
         tokio::spawn(async move {
             let mut active = HashMap::<u16, (SocketAddr, IpAddr, mpsc::Sender<Vec<u8>>)>::new();
             let mut port = 32768u16;
+            // the pings under way, by a number of the link's own, as two apps may have the same
+            let (mut pinged, mut number) = (HashMap::<[u8; 2], (Ipv4Addr, oneshot::Sender<Vec<u8>>)>::new(), 0u16);
             loop {
                 let (to, socket, question) = tokio::select! {
                     Some((to, q, reply)) = requests.recv() => (to, None, Some((q, reply))),
@@ -221,8 +226,25 @@ impl IpLink {
                         let Some((to, socket)) = flow else { break };
                         (to, Some(socket), None)
                     }
+                    Some((to, mut ping, reply)) = asked.recv() => {
+                        pinged.retain(|_, (_, reply)| !reply.is_closed());
+                        let own = link.addresses.iter().find_map(|(ip, _)| if let IpAddr::V4(ip) = ip { Some(*ip) } else { None });
+                        // what is too long for the link is lost
+                        let Some(own) = own.filter(|_| 20 + ping.len() <= usize::from(mtu)) else { continue };
+                        number = number.wrapping_add(1);
+                        ping[4..6].copy_from_slice(&number.to_be_bytes());
+                        pinged.insert(number.to_be_bytes(), (to, reply));
+                        if link.send.send(packet::icmp(own, to, &ping)).await.is_err() { break }
+                        continue;
+                    }
                     packet = link.receive.recv() => {
                         let Some(packet) = packet else { break };
+                        if let Some((from, _, answer)) = packet::message(&packet).filter(|(_, _, m)| m[0] == 0)
+                            && pinged.get(&answer[4..6]).is_some_and(|(to, _)| *to == from)
+                            && let Some((_, reply)) = pinged.remove(&answer[4..6]) {
+                            let _ = reply.send(answer.to_vec());
+                            continue;
+                        }
                         let Some(ip) = packet::parse(&packet) else { continue };
                         if ip.flow.protocol == packet::UDP {
                             if let Some((to, src, tx)) = active.get(&ip.flow.dst_port)
@@ -271,7 +293,7 @@ impl IpLink {
                 }
             }
         });
-        Self { stack, flows, queries }
+        Self { stack, flows, queries, pings }
     }
 }
 
@@ -352,6 +374,24 @@ impl Hop {
             _ => self.parts().is_none_or(|(client, _)| client.takes(port)),
         }
     }
+    /// Whether a ping goes on through it.
+    pub fn pings(&self) -> bool {
+        match &*self.0 {
+            Leg::Fragment(parent, _) => parent.pings(),
+            leg => matches!(leg, Leg::Ip(_)),
+        }
+    }
+    /// The answer to a ping, both ICMP messages; the answer's number is not the question's.
+    pub(crate) async fn ping(&self, to: Ipv4Addr, message: &[u8]) -> Option<Vec<u8>> {
+        let mut leg = &*self.0;
+        while let Leg::Fragment(parent, _) = leg {
+            leg = &parent.0;
+        }
+        let Leg::Ip(ip) = leg else { return None };
+        let (reply, answer) = oneshot::channel();
+        ip.pings.send((to, message.to_vec(), reply)).await.ok()?;
+        answer.await.ok()
+    }
     pub async fn tcp<S: AsyncRead + AsyncWrite + Unpin>(
         &self,
         mut stream: S,
@@ -366,8 +406,8 @@ impl Hop {
                 tokio::io::copy_bidirectional(&mut stream, &mut out).await?;
             }
             Leg::Fragment(w, f) => {
-                let out = (w.dial())(to).await?;
-                tokio::io::copy_bidirectional(&mut stream, &mut f.wrap(out)).await?;
+                let mut out = f.begin((w.dial())(to).await?, crate::tls::hello("")).await?;
+                tokio::io::copy_bidirectional(&mut stream, &mut out).await?;
             }
             Leg::Direct(w) => {
                 let mut out = (w.tcp)(to).await?;
@@ -649,12 +689,32 @@ impl dns::Tunnel for Hop {
 pub struct Chain {
     pub exit: Hop,
     first: Hop,
+    /// Auto's: the way it goes by now, which another may take the place of (crate::auto)
+    by: Mutex<Option<Arc<Chain>>>,
+    /// a connection was carried since this was last looked at
+    pub(crate) used: std::sync::atomic::AtomicBool,
+    /// goes with it: who waits for that knows that the connection is over
+    _over: Option<oneshot::Sender<()>>,
 }
 impl Chain {
+    /// Auto's connection, by the way it found, and what ends with it.
+    pub(crate) fn by(way: Arc<Chain>) -> (Arc<Self>, oneshot::Receiver<()>) {
+        let (tell, over) = oneshot::channel();
+        (Arc::new(Self { exit: way.exit.clone(), first: way.first.clone(), by: Mutex::new(Some(way)), used: Default::default(), _over: Some(tell) }), over)
+    }
+    pub(crate) fn goes_by(&self, way: Arc<Chain>) {
+        *self.by.lock().unwrap() = Some(way);
+    }
+    /// What carries a new connection: itself, but for Auto's.
+    pub fn now(self: &Arc<Self>) -> Arc<Self> {
+        self.used.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.by.lock().unwrap().clone().unwrap_or_else(|| self.clone())
+    }
+    /// The profile, by which the apps go to the sites themselves: the spoof is for the way to a server.
     pub fn fragment(ways: dns::Ways, tricks: Tricks) -> Arc<Self> {
         let first = Hop(Arc::new(Leg::Direct(ways)));
-        let exit = Hop(Arc::new(Leg::Fragment(first.clone(), tricks)));
-        Arc::new(Self { first, exit })
+        let exit = Hop(Arc::new(Leg::Fragment(first.clone(), Tricks { spoof: None, ..tricks })));
+        Arc::new(Self { first, exit, by: Mutex::default(), used: Default::default(), _over: None })
     }
     pub async fn open(
         plan: &Plan,
@@ -662,6 +722,9 @@ impl Chain {
         data: &Path,
         log: Log,
     ) -> Result<Arc<Self>, String> {
+        if plan.first == "auto" {
+            return crate::auto::open(plan, ways, data, log).await;
+        }
         let [direct, remote] = dns::Client::both(&plan.settings, &ways)?;
         let servers = [remote, direct];
         // a test without the app's folder keeps nothing
@@ -682,12 +745,16 @@ impl Chain {
                 // the hop cuts what comes; ECH, and what is no cut with it, stays
                 let with = s["tls-tricks"]["ech-with"].as_str().filter(|w| *w != "fragment");
                 s["tls-tricks"] = serde_json::json!({ "enable-ech": s["tls-tricks"]["enable-ech"], "ech-with": with });
+                // so does its spoof
+                s["spoof"] = Value::Null;
             } else if nested {
                 inside(&mut s, &first);
             }
             let layer = match key.as_str() {
                 "fragment" => {
-                    Leg::Fragment(first.clone(), Tricks::from_settings(&s, true)?)
+                    let tricks = Tricks::from_settings(&s, true)?;
+                    // alone it is the profile (`Chain::fragment`)
+                    Leg::Fragment(first.clone(), if plan.last.is_empty() { Tricks { spoof: None, ..tricks } } else { tricks })
                 }
                 "profile" => {
                     let entries = crate::config::hops(&plan.config)?;
@@ -740,10 +807,7 @@ impl Chain {
                         list: data.join("argo_server_list"),
                         warp: data.join("warp.json"),
                     };
-                    let mut options = argo::Options::from_settings(&s)?;
-                    if nested {
-                        options.nested(&plan.first)?;
-                    }
+                    let options = argo::Options::from_settings(&s)?;
                     let session = argo::connect(&options, &reach, &files).await?;
                     let weak = Arc::downgrade(&session);
                     tokio::spawn(async move {
@@ -799,24 +863,30 @@ impl Chain {
             Arc::new(Self {
                 first,
                 exit: last,
+                by: Mutex::default(),
+                used: Default::default(),
+                _over: None,
             }),
         )
     }
     pub async fn goodbye(&self) {
-        for h in [&self.exit, &self.first] {
+        let by = self.by.lock().unwrap().clone();
+        let (exit, first) = by.as_ref().map_or((&self.exit, &self.first), |by| (&by.exit, &by.first));
+        for h in [exit, first] {
             if let Leg::Argo(session) = &*h.0 {
                 let _ = session.say("disconnect", Duration::from_secs(3)).await;
             }
-            if Arc::ptr_eq(&self.first.0, &self.exit.0) {
+            if Arc::ptr_eq(&first.0, &exit.0) {
                 break;
             }
         }
     }
 }
-/// The TLS tricks of what goes through `hop`, where no filter sees it: none, but for a proxy. Its server may go by the name in a
+/// The TLS tricks of what goes through `hop`, where no filter sees it: no spoof, and no fragment but for a proxy. Its server may go by the name in a
 /// hello instead of the address it is told (Xray's sniffing, which all of Argo's do), so to another site where the name is made up.
 /// It reads one record: the name is in the second, unless Settings > Chain has that off.
 fn inside(s: &mut Value, hop: &Hop) {
+    s["spoof"] = Value::Null;
     let t = &s["tls-tricks"];
     s["tls-tricks"] = serde_json::json!({
         "enable-ech": t["enable-ech"], "ech-with": t["ech-with"],
@@ -870,6 +940,45 @@ mod tests {
         noise::{Tunn, TunnResult},
         x25519::{StaticSecret, PublicKey},
     };
+    #[tokio::test]
+    async fn a_ping_goes_through_a_link_and_is_refused_by_a_proxy() {
+        let (send, mut up) = mpsc::channel(8);
+        let (down, receive) = mpsc::channel(8);
+        let link = Packets { addresses: vec![("10.2.0.2".parse().unwrap(), 32)], send, receive, mtu: None };
+        let hop = Hop(Arc::new(Leg::Fragment(Hop(Arc::new(Leg::Ip(IpLink::new(link, 1280)))), Tricks::default())));
+        let (app, site): (Ipv4Addr, Ipv4Addr) = ("172.19.0.1".parse().unwrap(), "8.8.8.8".parse().unwrap());
+        let sent = |last: u8| packet::icmp(app, site, &[8, 0, 0, 0, 77, 7, 0, last, b'x']);
+        let own = || Err(other("not past the link"));
+        let (one, two) = (sent(1), sent(2));
+        let server = async {
+            let asked = [up.recv().await.unwrap(), up.recv().await.unwrap()];
+            // two with one number are two in the link; the later is answered first, a stranger's answer is nobody's
+            for question in asked.iter().rev() {
+                let (src, dst, message) = packet::ping(question).unwrap();
+                assert_eq!((src, dst), ("10.2.0.2".parse().unwrap(), site));
+                let mut answer = message.to_vec();
+                answer[0] = 0;
+                down.send(packet::icmp("9.9.9.9".parse().unwrap(), src, &answer)).await.unwrap();
+                down.send(packet::icmp(site, src, &answer)).await.unwrap();
+            }
+        };
+        let (first, second, ()) = tokio::join!(crate::ping::through(&one, site, &hop, own), crate::ping::through(&two, site, &hop, own), server);
+        for (answer, last) in [(first, 1), (second, 2)] {
+            assert_eq!(answer.unwrap(), packet::icmp(site, app, &[0, 0, 0, 0, 77, 7, 0, last, b'x']));
+        }
+        let proxy = proxy::outbound(&serde_json::json!({"type": "socks", "server": "127.0.0.1", "server_port": 9}), &Value::Null).unwrap();
+        let way = Outbound::new(vec![], None, Transport::Tcp, crate::mhr::plain_dial());
+        let hop = Hop(Arc::new(Leg::Fixed(proxy.client, way)));
+        let refused = crate::ping::through(&one, site, &hop, own).await.unwrap();
+        assert_eq!(packet::message(&refused).unwrap().2[..2], [3, 13]);
+        // this very device's answers, by the kernel's socket; a build machine may let nobody ping
+        if crate::ping::socket(true).is_ok() {
+            let here = Ipv4Addr::LOCALHOST;
+            let answer = crate::ping::through(&one, here, &Hop::plain(), || crate::ping::socket(true)).await.unwrap();
+            assert_eq!(answer, packet::icmp(site, app, &[0, 0, 0, 0, 77, 7, 0, 1, b'x']));
+        }
+    }
+
     #[test]
     fn direction_and_validation() {
         for (status, field) in [

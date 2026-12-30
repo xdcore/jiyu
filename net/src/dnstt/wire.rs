@@ -5,6 +5,8 @@ use crate::noise::random_bytes;
 
 pub const RECORDS: [(&str, u16); 9] = [("txt", 16), ("cname", 5), ("a", 1), ("aaaa", 28), ("mx", 15), ("ns", 2), ("srv", 33), ("null", 10), ("caa", 257)];
 const LETTERS: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+/// The filter drops a question with this in a label, and by chance one in thousands has it.
+const WORD: &[u8] = b"v2ra";
 
 /// How packets are put in a question.
 #[derive(Clone, Debug, PartialEq)]
@@ -15,7 +17,7 @@ pub struct Wire {
     pub short: bool,
     /// 0: Slipstream, whose packet is all there is
     pub client_id: usize,
-    /// random bytes with data, and with none (so that no cache answers)
+    /// bytes before the data, of which `question` may leave out one, and with none (so that no cache answers)
     pub padding: (usize, usize),
     /// the most bytes of the whole name, and labels of data in it (0: any)
     pub name: usize,
@@ -39,24 +41,29 @@ impl Wire {
             return letters * 5 / 8;
         }
         // the client's id, the packet's length, and what says the padding's
-        (letters * 5 / 8).saturating_sub(self.client_id + 1 + if self.short { 0 } else { 1 + self.padding.0 }).min(if self.short { 255 } else { 223 })
+        (letters * 5 / 8).saturating_sub(self.client_id + 1 + self.padding.0 + usize::from(!self.short)).min(if self.short { 255 } else { 223 })
     }
 
-    /// The question that carries `packet` of `client`; empty: nothing, only asking for more.
-    pub fn question(&self, id: u16, client: &[u8], packet: &[u8]) -> Vec<u8> {
-        let padding = if packet.is_empty() { self.padding.1 } else { self.padding.0 };
-        let mut data = client.to_vec();
-        if !self.short {
-            data.push(224 + padding as u8);
-        }
-        data.extend(random_bytes(padding));
-        if !packet.is_empty() {
-            if self.client_id > 0 {
-                data.push(packet.len() as u8);
+    /// The question that carries `packet` of `client`; empty: nothing, only asking for more. `turn`: with one byte less
+    /// before the packet, so that all its letters are others.
+    pub fn question(&self, id: u16, client: &[u8], packet: &[u8], turn: bool) -> Vec<u8> {
+        let letters = |turn: bool| {
+            let padding = if packet.is_empty() { self.padding.1 } else { self.padding.0.saturating_sub(turn.into()) };
+            let mut data = client.to_vec();
+            if !self.short {
+                data.push(224 + padding as u8);
             }
-            data.extend_from_slice(packet);
-        }
-        let letters = base32(&data);
+            // VayDNS's server skips a zero, as a packet of no bytes
+            data.extend(if self.short && !packet.is_empty() { vec![0; padding] } else { random_bytes(padding) });
+            if !packet.is_empty() {
+                if self.client_id > 0 {
+                    data.push(packet.len() as u8);
+                }
+                data.extend_from_slice(packet);
+            }
+            base32(&data)
+        };
+        let letters = [turn, !turn].into_iter().map(letters).find(|l| word(l).is_none()).unwrap_or_else(|| letters(turn));
         let mut out = [&id.to_be_bytes()[..], &[1, 0, 0, 1, 0, 0, 0, 0, 0, 1]].concat();
         let mut rest = &letters[..];
         while !rest.is_empty() {
@@ -147,6 +154,11 @@ impl Wire {
         labels[data..].iter().zip(&self.domain).all(|(a, b)| a.eq_ignore_ascii_case(b)).then_some(())?;
         from_base32(&labels[..data].concat())
     }
+}
+
+/// Where the filter's word is in a question's letters.
+pub(crate) fn word(letters: &[u8]) -> Option<usize> {
+    letters.windows(WORD.len()).position(|w| w == WORD)
 }
 
 /// A name in a message, its pointers followed, and where what is after it starts.

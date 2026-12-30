@@ -128,7 +128,10 @@ impl Carrier {
     }
 
     fn way(&self) -> Way {
-        self.way.read().unwrap().clone()
+        match &*self.way.read().unwrap() {
+            Way::Chain(chain) => Way::Chain(chain.now()),
+            way => way.clone(),
+        }
     }
 
     /// An app's connection, carried to the address it asked for.
@@ -154,6 +157,14 @@ impl Carrier {
         let idle = if flow.dst.port() == 53 { DNS_IDLE } else { UDP_IDLE };
         let carried = async { relay::relay_udp(client, outbound, flow, idle).await };
         carried.await.map_err(|e| way.hidden(&e))
+    }
+
+    /// What comes back of an app's ping to `to`.
+    pub async fn ping(&self, packet: &[u8], to: std::net::Ipv4Addr) -> Option<Vec<u8>> {
+        match self.way() {
+            Way::Chain(chain) => jiyu_net::ping::through(packet, to, &chain.exit, super::tunnel::marked_ping).await,
+            _ => jiyu_net::ping::refused(packet),
+        }
     }
 
     pub async fn datagrams(self: &Arc<Self>, to: SocketAddr) -> std::io::Result<jiyu_net::inbound::Datagrams> {

@@ -45,6 +45,7 @@ cp "$target/aarch64-linux-android/release/$lib" "$libs/"
 "$bin/llvm-nm" -D --defined-only "$libs/$lib" > "$work/exports"
 grep -q ' ANativeActivity_onCreate$' "$work/exports"
 grep -q ' Java_com_hiddify_hiddify_JiyuVpn_runTunnel$' "$work/exports"
+grep -q ' Java_com_hiddify_hiddify_JiyuVpn_wake$' "$work/exports"
 if "$bin/llvm-readelf" -d "$libs/$lib" | grep 'NEEDED.*libc++_shared.so'; then
     "$bin/llvm-strip" -o "$libs/libc++_shared.so" "$bin/../sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
 fi

@@ -1490,6 +1490,8 @@ export component AppWindow inherits Window {
     in property <bool> profile-builtin;
     // the built-in profile picked (warp, psiphon, proton or argo): its icon, and its page for Edit
     in property <string> profile-builtin-key;
+    // Auto: the way it goes by, and its delay
+    in property <string> auto-way;
     callback profile-tab(bool);
     // the profile dialog: -1 adds a profile, else edits that one
     in-out property <int> editing: -1;
@@ -1553,10 +1555,8 @@ export component AppWindow inherits Window {
     in-out property <int> argo-protocol;
     in-out property <string> argo-bridge;
     in-out property <string> argo-domain;
-    // an address of Cloudflare's in place of the servers' own; the Spoof page has another, with the switch
+    // an address of Cloudflare's in place of the servers' own
     in-out property <string> argo-ip;
-    in-out property <bool> argo-spoof;
-    property <bool> argo-spoofed: root.spoof-on && (root.argo-spoof || (root.trick-ech && root.trick-ech-with == 2));
     in-out property <int> argo-route;
     in-out property <int> argo-region;
     in property <[string]> region-labels;
@@ -1753,7 +1753,7 @@ export component AppWindow inherits Window {
     callback tunnel-edited(string, string);
     callback tunnel-clear();
     callback tunnel-read();
-    // what is scanned: 0 Iran's addresses at random, 1 a file's, 2 those typed
+    // what is scanned: 0 Iran's addresses at random, 1 a file's, 2 those typed, 3 Iran's known resolvers
     in-out property <int> dnstt-mode;
     in-out property <string> dnstt-count;
     in-out property <string> dnstt-most;
@@ -1780,6 +1780,8 @@ export component AppWindow inherits Window {
     function section-opened() {
         if !root.in-section { root.chain-back = false; }
         if root.android-ui { back-keys.focus(); }
+        // its rows are made only while it is open
+        if root.page == 3 { root.traffic-sort-changed(); }
         if root.page == 1 && root.section == 5 { root.mhr-ca-open(); }
         if root.page == 1 && root.section == 9 && (!root.android-ui || root.android-argo-servers-ready) {
             root.argo-open();
@@ -1790,6 +1792,9 @@ export component AppWindow inherits Window {
 
     // settings
     in-out property <bool> start-on-login;
+    in-out property <bool> connect-on-start;
+    // the rule-sets' files anew each day, through the connection
+    in-out property <bool> rule-update: true;
     in-out property <string> url-test;
     // Hiddify's test addresses, then Custom
     in property <[string]> url-presets;
@@ -1899,16 +1904,15 @@ export component AppWindow inherits Window {
     property <[string]> spoof-notes: [
         "The fake packet has a number the server has passed, so it drops it.",
         "The fake packet dies on the way, before the server, and is sent again as the real one. About a third of a second slower than the others.",
-        "The fake packet's timestamp is 10 minutes old, so the server drops it.",
+        "The fake packet's timestamp is from before the connection began, so the server drops it.",
         "The fake packet acknowledges what was over long ago, so the server drops it.",
         "The fake packet has no ACK flag, so the server drops it. It says nothing about it: a lost one is not noticed.",
     ];
     in-out property <bool> spoof-on;
     in-out property <int> spoof-mode;
-    // 0 a ClientHello, 1 a web request; SEQ and TTL alone have the choice
+    // 0 a ClientHello, 1 a web request
     in-out property <int> spoof-content;
     in-out property <string> spoof-domain;
-    in-out property <string> spoof-ip;
     in-out property <int> spoof-less;
     in-out property <string> spoof-ttl;
     pure callback ttl-ok(string) -> bool;
@@ -1921,12 +1925,12 @@ export component AppWindow inherits Window {
     pure callback trick-ok(string, string) -> bool;
     in-out property <bool> trick-hello;
     in-out property <bool> trick-ech;
-    // one of the labels: nothing, Fragment, Spoof
+    // one of the labels: nothing, Fragment
     in property <[string]> trick-ech-labels;
     in-out property <int> trick-ech-with;
     // something is cut by the method set
     property <bool> trick-cuts: root.trick-hello || (root.trick-ech && root.trick-ech-with == 1);
-    // 0 tiny records, 1 SNI cut
+    // jiyu_net::fragment::METHODS: 0 tiny records, 1 SNI cut, 2 disorder
     in-out property <int> trick-method-index;
     in-out property <string> trick-size;
     in-out property <string> trick-sleep;
@@ -2089,6 +2093,10 @@ export component AppWindow inherits Window {
                 }
                 HorizontalLayout {
                     spacing: 8px;
+                    if root.profile-builtin && root.profile-builtin-key == "auto": VerticalLayout {
+                        alignment: center;
+                        IconTile { icon: Icons.bolt; }
+                    }
                     if root.profile-builtin && root.profile-builtin-key == "warp": VerticalLayout {
                         alignment: center;
                         IconTile { icon: Icons.warp; }
@@ -2163,7 +2171,7 @@ export component AppWindow inherits Window {
                         }
                     }
                     if !root.android-builtin || root.android-builtin-ready: dots := DotsButton {
-                        enabled: root.profiles.length > 0 && (root.profiles-editable || (root.profiles-fetchable && root.profile-remote && !root.profile-builtin));
+                        enabled: root.profiles.length > 0 && !(root.profile-builtin && root.profile-builtin-key == "auto") && (root.profiles-editable || (root.profiles-fetchable && root.profile-remote && !root.profile-builtin));
                         clicked => { menu.show(); }
                         menu := PopupWindow {
                             x: parent.width - self.width;
@@ -2178,7 +2186,7 @@ export component AppWindow inherits Window {
                                 drop-shadow-blur: 12px;
                                 VerticalLayout {
                                     padding: 6px;
-                                    if root.profile-builtin: MenuRow {
+                                    if root.profile-builtin && root.profile-builtin-key != "auto": MenuRow {
                                         text: "Edit";
                                         clicked => {
                                             // a built-in profile is locked: its settings are its page
@@ -2218,6 +2226,12 @@ export component AppWindow inherits Window {
                     color: root.ping-state == "ok" ? Theme.ok : root.ping-state == "fail" ? Theme.danger : Theme.muted;
                     font-size: 13px;
                     font-weight: root.ping-state == "ok" ? 700 : 400;
+                    wrap: word-wrap;
+                }
+                if root.profile-builtin && root.profile-builtin-key == "auto": Text {
+                    text: "Tries every way out of this network, and your own configs, and connects with the best. If one dies, another takes its place.";
+                    color: Theme.muted;
+                    font-size: 12px;
                     wrap: word-wrap;
                 }
                 if root.android-builtin && root.android-builtin-note != "": Text {
@@ -2260,6 +2274,11 @@ export component AppWindow inherits Window {
                         color: root.state == "on" ? Theme.accent : Theme.text;
                         font-size: 22px;
                         font-weight: 600;
+                        horizontal-alignment: center;
+                    }
+                    if root.state == "on" && root.auto-way != "": Text {
+                        text: "by " + root.auto-way;
+                        color: Theme.muted;
                         horizontal-alignment: center;
                     }
                     if root.state == "on": Text {
@@ -2747,7 +2766,7 @@ export component AppWindow inherits Window {
                 SectionRow {
                     title: "Spoof";
                     icon: Icons.bolt;
-                    description: root.spoof-on ? "On, " + root.spoof-modes[root.spoof-mode] : "A fake server name before the real one, for Argo";
+                    description: root.spoof-on ? "On, " + root.spoof-modes[root.spoof-mode] : "A fake site before the real one, for every TLS connection";
                     clicked => { root.section = 13; }
                 }
                 SectionRow {
@@ -2841,6 +2860,11 @@ export component AppWindow inherits Window {
                         checked <=> root.start-on-login;
                         toggled => { root.settings-changed(); }
                     }
+                    SwitchRow {
+                        text: root.android-ui ? "Connect when the phone starts" : "Connect when Jiyu starts";
+                        checked <=> root.connect-on-start;
+                        toggled => { root.settings-changed(); }
+                    }
                     Field {
                         label: "URL test";
                         ComboBox {
@@ -2871,6 +2895,16 @@ export component AppWindow inherits Window {
                             root.add-rule();
                             root.section = 4;
                         }
+                    }
+                }
+                if root.section == 3: Card {
+                    SwitchRow {
+                        text: "Update rule files every day";
+                        checked <=> root.rule-update;
+                        toggled => { root.settings-changed(); }
+                    }
+                    Note {
+                        text: "Through the VPN, once it is connected. New files count from the next connect.";
                     }
                 }
                 if root.section == 3: VerticalLayout {
@@ -3624,15 +3658,18 @@ export component AppWindow inherits Window {
                     Field {
                         label: "Method";
                         ComboBox {
-                            model: ["Tiny records", "SNI cut"];
+                            model: ["Tiny records", "SNI cut", "Disorder"];
                             enabled: root.trick-cuts;
                             current-index <=> root.trick-method-index;
                             selected => { root.settings-changed(); }
                         }
+                        if root.trick-method-index == 2: Note {
+                            text: "Cut in two inside the name, as the SNI cut, but the first half dies on its way and comes again after the second: a filter sees them in the wrong order.";
+                        }
                     }
                     TrickField {
                         label: "Fragment size";
-                        enabled: root.trick-cuts && root.trick-method-index != 1;
+                        enabled: root.trick-cuts && root.trick-method-index == 0;
                         text <=> root.trick-size;
                         valid: root.trick-ok(root.trick-size, "range");
                         hint: "Not valid: a number or a range like 10-30";
@@ -3640,7 +3677,7 @@ export component AppWindow inherits Window {
                     }
                     TrickField {
                         label: "Fragment sleep";
-                        enabled: root.trick-cuts;
+                        enabled: root.trick-cuts && root.trick-method-index != 2;
                         text <=> root.trick-sleep;
                         valid: root.trick-ok(root.trick-sleep, "range");
                         hint: "Not valid: a number or a range like 10-30";
@@ -3648,7 +3685,7 @@ export component AppWindow inherits Window {
                     }
                     TrickField {
                         label: "Max split (number of pieces, empty: no limit)";
-                        enabled: root.trick-cuts && root.trick-method-index != 1;
+                        enabled: root.trick-cuts && root.trick-method-index == 0;
                         text <=> root.trick-max-split;
                         valid: root.trick-ok(root.trick-max-split, "split");
                         hint: "Empty for no limit, or a number from 1";
@@ -3674,7 +3711,7 @@ export component AppWindow inherits Window {
                             selected => { root.settings-changed(); }
                         }
                         Note {
-                            text: root.trick-ech-with == 1 ? "Argo's ClientHello is cut by the method above, whether or not it is on for the rest. Tiny records of 1-3 get through where the SNI cut does not." : root.trick-ech-with == 2 ? "The filter is shown the name set in Settings > Spoof first." : "Some networks drop cloudflare-ech.com too: there, combine it with one of the others.";
+                            text: root.trick-ech-with == 1 ? "Argo's ClientHello is cut by the method above, whether or not it is on for the rest. Tiny records of 1-3 get through where the SNI cut does not." : "Some networks drop cloudflare-ech.com too: there, combine it with Fragment, or turn on Settings > Spoof, which works with either.";
                         }
                     }
                     Note {
@@ -3726,7 +3763,7 @@ export component AppWindow inherits Window {
                 }
                 if root.section == 13: Card {
                     Note {
-                        text: "For networks that let only some site names through. The filter sees a fake packet for a name it lets through, which the server never takes; the real connection follows. Only for servers behind Cloudflare: turn it on in Argo's page too.";
+                        text: "The filter sees a fake packet for a site it lets through, which the server never takes; the real connection follows. For everything Jiyu connects to by TLS over TCP: your configs, Argo, Psiphon, Proton's Stealth, WARP's MASQUE over HTTP/2 and MHR. It goes to the address that each has on its own page. What goes by UDP has Settings > UDP noise.";
                     }
                     SwitchRow {
                         text: "SNI spoof";
@@ -3745,7 +3782,7 @@ export component AppWindow inherits Window {
                             text: root.spoof-notes[root.spoof-mode];
                         }
                     }
-                    if root.spoof-mode <= 1: Field {
+                    Field {
                         label: "Content";
                         ComboBox {
                             model: ["ClientHello", "HTTP"];
@@ -3758,28 +3795,19 @@ export component AppWindow inherits Window {
                         }
                     }
                     TrickField {
-                        label: "Domain";
-                        placeholder: "a site that opens without a VPN";
+                        label: "Domain (a site that opens without a VPN)";
+                        placeholder: "chatgpt.com";
                         enabled: root.spoof-on;
                         text <=> root.spoof-domain;
                         valid: root.spoof-domain-ok(root.spoof-domain);
                         hint: "Only the name, like example.com";
                         edited => { root.settings-changed(); }
                     }
-                    TrickField {
-                        label: "Cloudflare IPv4 (empty: the server's own)";
-                        placeholder: "188.114.98.0";
-                        enabled: root.spoof-on;
-                        text <=> root.spoof-ip;
-                        valid: root.ipv4-ok(root.spoof-ip);
-                        hint: "Not valid: an IPv4 address without a port";
-                        edited => { root.settings-changed(); }
-                    }
                 }
                 if root.section == 13 && root.spoof-mode == 1: Card {
                     title: "TTL";
                     TrickField {
-                        label: "TTL (empty: by the hops)";
+                        label: "TTL (empty: by the hops to each server)";
                         placeholder: "automatic";
                         enabled: root.spoof-on;
                         text <=> root.spoof-ttl;
@@ -3798,11 +3826,11 @@ export component AppWindow inherits Window {
                     }
                     Button {
                         text: root.spoof-testing ? "Testing every TTL…" : "Find the TTL that works";
-                        enabled: root.spoof-on && !root.spoof-testing && root.spoof-domain-ok(root.spoof-domain) && root.ipv4-ok(root.spoof-ip);
+                        enabled: root.spoof-on && !root.spoof-testing && root.spoof-domain-ok(root.spoof-domain) && root.ipv4-ok(root.argo-ip);
                         clicked => { root.spoof-test(); }
                     }
                     if root.spoof-result == "" || root.spoof-testing: Note {
-                        text: "Counts the hops to the server, finds the TTLs that get to the filter and not to the server, and sets one just past the filter.";
+                        text: "Counts the hops to Cloudflare, at the address of Argo's page, finds the TTLs that get to the filter and not to the server, and sets one just past the filter. A server that is nearer gets a lower one by itself.";
                     }
                     if root.spoof-result != "" && !root.spoof-testing: Note {
                         danger: root.spoof-failed;
@@ -3884,24 +3912,17 @@ export component AppWindow inherits Window {
                     title: "ADDRESS";
                     TrickField {
                         label: "Cloudflare IPv4 (optional)";
-                        placeholder: "192.0.2.1";
-                        enabled: !root.argo-spoofed;
+                        placeholder: "104.18.32.47";
                         text <=> root.argo-ip;
                         valid: root.ipv4-ok(root.argo-ip);
                         hint: "Not valid: an IPv4 address without a port";
                         edited => { root.settings-changed(); }
                     }
                     Note {
-                        text: root.argo-spoofed ? "Not used: the Spoof page's address is." : "Every server is reached there; its name is still used for TLS and Host. Leave blank to use DNS.";
+                        text: "Every server is reached there; its name is still used for TLS and Host. Leave blank to use DNS.";
                     }
-                    SwitchRow {
-                        text: "Spoof before connecting";
-                        enabled: root.spoof-on;
-                        checked <=> root.argo-spoof;
-                        toggled => { root.settings-changed(); }
-                    }
-                    Note {
-                        text: !root.spoof-on ? "Turn on Settings > Spoof first." : root.argo-spoof && root.argo-protocol == 0 ? "Each connection of WebSocket (A) spoofs again; gRPC (B) shares one and is faster here." : "With Settings > Spoof's domain and address.";
+                    if root.spoof-on && root.argo-protocol == 0: Note {
+                        text: "With Settings > Spoof each connection of WebSocket (A) spoofs again; gRPC (B) shares one and is faster.";
                     }
                 }
                 if root.section == 9: Card {
@@ -4448,7 +4469,7 @@ export component AppWindow inherits Window {
                         label: "Mode";
                         ComboBox {
                             enabled: !root.dnstt-scanning;
-                            model: ["Global", "From a file", "By hand"];
+                            model: ["Global", "From a file", "By hand", "Known resolvers"];
                             current-index <=> root.dnstt-mode;
                             selected => { root.settings-changed(); }
                         }
@@ -4497,7 +4518,10 @@ export component AppWindow inherits Window {
                             wrap: word-wrap;
                         }
                     }
-                    if root.dnstt-mode != 0: Note {
+                    if root.dnstt-mode == 3: Note {
+                        text: "60,000 addresses in Iran that were DNS resolvers in June 2026: 20 minutes at 50 a second, where Global takes hours.";
+                    }
+                    if root.dnstt-mode == 1 || root.dnstt-mode == 2: Note {
                         text: "IPv4 addresses and ranges such as 2.188.21.0/24, on lines or apart by commas.";
                     }
                     Field {
@@ -5022,7 +5046,7 @@ export component AppWindow inherits Window {
                         text: "Where Psiphon's own servers are blocked, it reaches those behind a CDN through one of the CDN's many addresses, under the name of another site. It finds both by itself; what you set here is used instead.";
                     }
                     Field {
-                        label: "Scan a CDN for IPs";
+                        label: "CDN";
                         HorizontalLayout {
                             spacing: 8px;
                             ComboBox {
@@ -5030,6 +5054,7 @@ export component AppWindow inherits Window {
                                 enabled: !root.psiphon-scanning;
                                 model: root.psiphon-cdn-labels;
                                 current-index <=> root.psiphon-cdn;
+                                selected => { root.settings-changed(); }
                             }
                             MainButton {
                                 text: root.psiphon-scanning ? "Stop" : "Start scan";
@@ -5044,7 +5069,10 @@ export component AppWindow inherits Window {
                             text: root.psiphon-scan-note;
                         }
                         Note {
-                            text: "Tries the CDN's official addresses, 40 a second, with a real tunnel under the SNI you set, or ours, until 20 work. They go into the list below. Hardly any of Cloudflare's lead to Psiphon.";
+                            text: root.psiphon-cdn == 0 ? "Auto: any CDN, and Psiphon's own servers too. The scan is of Akamai, which most are behind." : "Psiphon goes through " + root.psiphon-cdn-labels[root.psiphon-cdn] + " alone, and nothing else is tried.";
+                        }
+                        Note {
+                            text: "The scan tries the CDN's official addresses, 40 a second, with a real tunnel under the SNI you set, or ours, until 20 work. They go into the list below. Hardly any of Cloudflare's lead to Psiphon.";
                         }
                     }
                     Field {

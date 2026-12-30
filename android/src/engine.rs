@@ -2,7 +2,7 @@
 //! by VpnService so that the proxy's sockets and bootstrap DNS bypass this TUN.
 use crate::routing::{Action, Routing};
 use crate::traffic::Tun;
-use jiyu_net::{dns, fragment::Tricks, relay, stack::Stack, tun::UdpFlow};
+use jiyu_net::{dns, fragment::Tricks, ping, relay, stack::Stack, tun::UdpFlow};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -143,7 +143,7 @@ impl Carrier {
                         Action::Direct | Action::DirectFragment => Datagrams::direct(&dns::Ways::plain(), to).await,
                         Action::Proxy => match &carrier {
                             Self::Mhr(_) => continue,
-                            Self::Chain(c) if !c.exit.takes_udp(to.port()) => continue,
+                            Self::Chain(c) if !c.now().exit.takes_udp(to.port()) => continue,
                             _ => Datagrams::through(&carrier, to).await,
                         }
                     };
@@ -156,7 +156,7 @@ impl Carrier {
 
     async fn tcp(self, mut stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static, dst: SocketAddr) {
         match self {
-            Self::Chain(c) => { let _ = c.exit.tcp(stream, dst).await; }
+            Self::Chain(c) => { let _ = c.now().exit.tcp(stream, dst).await; }
             Self::Argo(session) => {
                 let (client, way) = session.tunnel();
                 let _ = relay::relay(client, way, &relay::Target::Ip(dst), stream).await;
@@ -183,7 +183,7 @@ impl Carrier {
     async fn udp(self, flow: UdpFlow) {
         let idle = Duration::from_secs(60);
         match self {
-            Self::Chain(c) => { let _ = c.exit.udp(flow).await; }
+            Self::Chain(c) => { let _ = c.now().exit.udp(flow).await; }
             Self::Argo(session) => {
                 let (client, way) = session.tunnel();
                 let _ = relay::relay_udp(client, way, flow, idle).await;
@@ -220,7 +220,7 @@ impl Carrier {
         let to = remote.at().await.ok()?;
 
         let (client, way) = match self {
-            Self::Chain(c) => return c.exit.dns(to, query).await,
+            Self::Chain(c) => return c.now().exit.dns(to, query).await,
             Self::Argo(session) => session.tunnel(),
             Self::Mhr(_) | Self::Direct | Self::Fragment(_) => unreachable!(),
             Self::Tunnel(_, send) => {
@@ -249,7 +249,7 @@ impl dns::Tunnel for Carrier {
         tokio::spawn(async move {
             let mut buf = vec![0; 65535];
             let (client, way) = match &carrier {
-                Carrier::Chain(c) => return c.exit.carry(to, socket).await,
+                Carrier::Chain(c) => return c.now().exit.carry(to, socket).await,
                 Carrier::Argo(session) => session.tunnel(),
                 Carrier::Tunnel(_, send) => {
                     let (reply, mut incoming) = mpsc::channel(64);
@@ -347,6 +347,24 @@ pub(crate) fn udp_flow(carrier: Carrier, routing: Option<Arc<Routing>>, mut flow
     });
 }
 
+/// A ping of an app's: by the rules through the connection, past it or refused.
+pub(crate) fn ping(carrier: Carrier, routing: Option<Arc<Routing>>, packet: Vec<u8>, to_tun: mpsc::Sender<Vec<u8>>) {
+    tokio::spawn(async move {
+        let Some((from, asked, _)) = jiyu_net::packet::ping(&packet) else { return };
+        let (asked, own) = (SocketAddr::new(asked.into(), 0), || ping::socket(true));
+        let action = routing.as_ref().map_or(Action::Proxy, |r| r.ping((from, 0).into(), asked));
+        let std::net::IpAddr::V4(to) = routing.as_ref().map_or(asked, |r| r.destination(asked)).ip() else { return };
+        let answer = match (action, &carrier) {
+            (Action::Direct | Action::DirectFragment, _) | (Action::Proxy, Carrier::Direct | Carrier::Fragment(_)) => ping::past(&packet, to, own()).await,
+            (Action::Proxy, Carrier::Chain(chain)) => ping::through(&packet, to, &chain.now().exit, own).await,
+            _ => ping::refused(&packet),
+        };
+        if let Some(answer) = answer {
+            let _ = to_tun.send(answer).await;
+        }
+    });
+}
+
 async fn answer(routing: &Routing, carrier: &Carrier, query: &[u8], tcp: bool, src: SocketAddr, dst: SocketAddr, packages: &str) -> Option<Vec<u8>> {
     tokio::time::timeout(Duration::from_secs(7),
         routing.ask(query, tcp, src, dst, packages, carrier.dns(routing, query))).await.ok().flatten()
@@ -371,7 +389,8 @@ pub(crate) async fn run(
     ready();
     let packets = jiyu_net::stack::run(&tun, mtu,
         |stream, src, dst| tcp_flow(current(), routing.clone(), stream, src, dst),
-        |flow| udp_flow(current(), routing.clone(), flow));
+        |flow| udp_flow(current(), routing.clone(), flow),
+        |packet, to_tun| ping(current(), routing.clone(), packet, to_tun));
     let answers = async { loop { answer_live(live.asked().await, current(), &routing) } };
     tokio::select! {
         ended = packets => Err(match ended {
@@ -533,6 +552,11 @@ mod tests {
             let n = app.recv(&mut buf).await.unwrap();
             let reply = packet::parse(&buf[..n]).unwrap();
             assert_eq!((reply.flow.src, reply.flow.dst_port, reply.payload), (to.ip(), 4000, b"ask".as_slice()));
+
+            // a proxy carries no ping, and says so
+            app.send(&packet::icmp([172, 19, 0, 1].into(), [192, 0, 2, 1].into(), &[8, 0, 0, 0, 1, 2, 0, 1])).await.unwrap();
+            let n = app.recv(&mut buf).await.unwrap();
+            assert_eq!(packet::message(&buf[..n]).unwrap().2[..2], [3, packet::PROHIBITED]);
 
             let (send, mut packets) = mpsc::channel(jiyu_net::stack::PACKET_QUEUE);
             let (inject, rx) = mpsc::channel(jiyu_net::stack::PACKET_QUEUE);

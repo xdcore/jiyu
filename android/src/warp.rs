@@ -1,5 +1,5 @@
 use crate::{engine::{self, Carrier}, routing::{Action, Routing}, traffic::Tun};
-use jiyu_net::{packet, stack::Stack, tun::Udp, warp_link::{self, Packets, Store}};
+use jiyu_net::{packet, stack::{BATCH, Stack}, tun::Udp, warp_link::{self, Packets, Store}};
 use serde_json::Value;
 use std::{collections::{HashMap, HashSet}, net::{IpAddr, SocketAddr}, path::Path, sync::Arc, time::{Duration, Instant}};
 use tokio::sync::mpsc;
@@ -69,7 +69,7 @@ impl Warp {
         let (to_tun, mut local_packets) = mpsc::channel(jiyu_net::stack::PACKET_QUEUE);
         let (incoming, from_tun) = mpsc::channel(jiyu_net::stack::PACKET_QUEUE);
         let (_stack, mut tcp) = Stack::inbound(self.mtu, to_tun.clone(), from_tun);
-        let (udp, mut flows) = Udp::new(to_tun);
+        let (udp, mut flows) = Udp::new(to_tun.clone());
         let (tunnel_out, mut tunnel_packets) = mpsc::channel(jiyu_net::stack::PACKET_QUEUE);
         let (tunnel_in, tunnel_input) = mpsc::channel(jiyu_net::stack::PACKET_QUEUE);
         let tunnel_stack = Arc::new(Stack::new(self.addresses(), self.mtu, client, tunnel_out, tunnel_input));
@@ -78,6 +78,8 @@ impl Warp {
         let mut routes = HashMap::<packet::Flow, (Action, Instant)>::new();
         let mut dns_port = 32768u16;
         let mut packet = vec![0; usize::from(self.mtu)];
+        // so many that wait are taken together: a turn of all this for each packet costs as much as the packet
+        let (mut down, mut local, mut up) = (Vec::new(), Vec::new(), Vec::new());
         let mut live = engine::Live::new();
         // the connections of our own stack, where the apps' TCP passes it by
         let mut own = HashSet::<(SocketAddr, u16)>::new();
@@ -89,62 +91,81 @@ impl Warp {
                     false
                 }
                 read = tun.read(&mut packet) => {
-                    let n = read.map_err(|_| "WARP: VPN read failed.")?;
-                    if n == 0 { return Err("WARP: VPN interface closed.".into()) }
-                    let data = &packet[..n];
-                    let Some(routing) = &routing else {
-                        if self.link.send.send(data.to_vec()).await.is_err() && self.reconnect().await? { return Ok(()) }
-                        continue;
-                    };
-                    let Some(ip) = packet::parse(data) else { continue };
-                    let (src, dst) = (SocketAddr::new(ip.flow.src, ip.flow.src_port), SocketAddr::new(ip.flow.dst, ip.flow.dst_port));
-                    if ip.flow.protocol == packet::TCP {
-                        if passthrough && dst.port() != 53 {
-                            if self.link.send.send(data.to_vec()).await.is_err() && self.reconnect().await? { return Ok(()) }
-                            continue;
-                        }
-                        incoming.send(data.to_vec()).await.map_err(|_| "VPN stack stopped.")?;
-                        continue;
-                    }
-                    if ip.flow.protocol == packet::UDP && dst.port() == 53 {
-                        udp.take(data);
-                        continue;
-                    }
-                    let now = Instant::now();
-                    let action = match routes.get_mut(&ip.flow) {
-                        Some((action, at)) if now.duration_since(*at) < Duration::from_secs(60) && !ip.syn => {
-                            *at = now;
-                            *action
-                        }
-                        _ => {
-                            let packages = routing.packages(ip.flow.protocol == packet::TCP, src, dst);
-                            let action = routing.flow(ip.flow.protocol == packet::TCP, src, dst, &packages, ip.payload, true);
-                            if routes.len() >= 8192 {
-                                routes.retain(|_, (_, at)| now.duration_since(*at) < Duration::from_secs(60));
+                    let mut read = read;
+                    let mut left = BATCH;
+                    loop {
+                        let n = match read {
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break false,
+                            read => read.map_err(|_| "WARP: VPN read failed.")?,
+                        };
+                        let ended = 'one: {
+                            if n == 0 { return Err("WARP: VPN interface closed.".into()) }
+                            let data = &packet[..n];
+                            let Some(routing) = &routing else {
+                                if self.link.send.send(data.to_vec()).await.is_err() && self.reconnect().await? { return Ok(()) }
+                                break 'one false;
+                            };
+                            let Some(ip) = packet::parse(data) else { break 'one false };
+                            let (src, dst) = (SocketAddr::new(ip.flow.src, ip.flow.src_port), SocketAddr::new(ip.flow.dst, ip.flow.dst_port));
+                            if ip.flow.protocol == packet::TCP {
+                                if passthrough && dst.port() != 53 {
+                                    if self.link.send.send(data.to_vec()).await.is_err() && self.reconnect().await? { return Ok(()) }
+                                    break 'one false;
+                                }
+                                incoming.send(data.to_vec()).await.map_err(|_| "VPN stack stopped.")?;
+                                break 'one false;
                             }
-                            if routes.len() < 8192 {
-                                routes.insert(ip.flow, (action, now));
+                            if ip.flow.protocol == packet::UDP && dst.port() == 53 {
+                                udp.take(data);
+                                break 'one false;
                             }
-                            action
-                        }
-                    };
-                    match action {
-                        Action::Proxy => self.link.send.send(data.to_vec()).await.is_err(),
-                        Action::Direct if ip.flow.protocol == packet::UDP => {
-                            udp.take(data);
-                            false
-                        }
-                        Action::Block => {
-                            if let Some(reject) = packet::port_unreachable(data) {
-                                let _ = tun.write(&reject, &[]);
+                            let now = Instant::now();
+                            let action = match routes.get_mut(&ip.flow) {
+                                Some((action, at)) if now.duration_since(*at) < Duration::from_secs(60) && !ip.syn => {
+                                    *at = now;
+                                    *action
+                                }
+                                _ => {
+                                    let action = if ip.flow.protocol == packet::UDP {
+                                        routing.flow(false, src, dst, &routing.packages(false, src, dst), ip.payload, true)
+                                    } else {
+                                        routing.ping(src, dst)
+                                    };
+                                    if routes.len() >= 8192 {
+                                        routes.retain(|_, (_, at)| now.duration_since(*at) < Duration::from_secs(60));
+                                    }
+                                    if routes.len() < 8192 {
+                                        routes.insert(ip.flow, (action, now));
+                                    }
+                                    action
+                                }
+                            };
+                            match action {
+                                Action::Proxy => self.link.send.send(data.to_vec()).await.is_err(),
+                                Action::Direct if ip.flow.protocol == packet::UDP => {
+                                    udp.take(data);
+                                    false
+                                }
+                                Action::Direct if packet::ping(data).is_some() => {
+                                    engine::ping(Carrier::Direct, None, data.to_vec(), to_tun.clone());
+                                    false
+                                }
+                                Action::Block => {
+                                    if let Some(reject) = packet::port_unreachable(data) {
+                                        let _ = tun.write(&reject, &[]);
+                                    }
+                                    false
+                                }
+                                _ => false,
                             }
-                            false
-                        }
-                        _ => false,
+                        };
+                        left -= 1;
+                        if ended || left == 0 { break ended }
+                        read = tun.next(&mut packet);
                     }
                 }
-                packet = self.link.receive.recv() => {
-                    if let Some(packet) = packet {
+                came = self.link.receive.recv_many(&mut down, BATCH) => {
+                    for packet in down.drain(..) {
                         let dns = packet::parse(&packet).filter(|ip| ip.flow.protocol == packet::UDP)
                             .and_then(|ip| {
                                 let (to, local, reply) = awaiting.get(&ip.flow.dst_port)?;
@@ -162,20 +183,26 @@ impl Warp {
                             // one the kernel does not take is that one's loss
                             let _ = tun.write(&packet, &[]);
                         }
-                        false
-                    } else {
-                        true
                     }
+                    came == 0
                 }
-                Some(packet) = local_packets.recv() => {
-                    let _ = tun.write(&packet, &[]);
+                count = local_packets.recv_many(&mut local, BATCH) => {
+                    for packet in local.drain(..) {
+                        let _ = tun.write(&packet, &[]);
+                    }
+                    if count == 0 { return Err("VPN stack stopped.".into()) }
                     false
                 }
-                Some(packet) = tunnel_packets.recv() => {
-                    if passthrough && let Some(ip) = packet::parse(&packet) {
-                        own.insert((SocketAddr::new(ip.flow.dst, ip.flow.dst_port), ip.flow.src_port));
+                count = tunnel_packets.recv_many(&mut up, BATCH) => {
+                    if count == 0 { return Err("VPN upstream stack stopped.".into()) }
+                    let mut ended = false;
+                    for packet in up.drain(..) {
+                        if passthrough && let Some(ip) = packet::parse(&packet) {
+                            own.insert((SocketAddr::new(ip.flow.dst, ip.flow.dst_port), ip.flow.src_port));
+                        }
+                        ended = ended || self.link.send.send(packet).await.is_err();
                     }
-                    self.link.send.send(packet).await.is_err()
+                    ended
                 }
                 Some((stream, src, dst)) = tcp.recv() => {
                     engine::tcp_flow(Carrier::Tunnel(tunnel_stack.clone(), ask.clone()), routing.clone(), stream, src, dst);
@@ -396,5 +423,105 @@ mod tests {
             assert_eq!(reply.payload, answer);
         }).await.unwrap();
         task.abort();
+    }
+
+    /// Many packets at once come out whole and in their order, both ways; a ping goes as its rule says.
+    #[tokio::test]
+    async fn packets_that_wait_are_taken_together_and_in_order() {
+        let (app, tun) = UnixDatagram::pair().unwrap();
+        let (send, mut uplink) = mpsc::channel(jiyu_net::stack::PACKET_QUEUE);
+        let (downlink, receive) = mpsc::channel(jiyu_net::stack::PACKET_QUEUE);
+        let (client, site): (std::net::Ipv4Addr, std::net::Ipv4Addr) = ("10.2.0.2".parse().unwrap(), "192.0.2.15".parse().unwrap());
+        let rules = serde_json::json!({"route-rule": {"rules": [{"enabled": true, "outbound": "direct", "ip_cidr": ["127.0.0.0/8"]}]}});
+        let routing = Arc::new(Routing::new(&rules, Path::new(".")).unwrap());
+        assert!(!routing.passthrough_tcp());
+        let mut warp = Warp {
+            settings: Value::Null, store: Store::open("unused-warp-test.json".into()), masque: false, mtu: 1280,
+            link: Packets { addresses: vec![(client.into(), 32)], send, receive, mtu: None },
+        };
+        let tun = Tun::new(OwnedFd::from(tun.into_std().unwrap())).unwrap();
+        let task = tokio::spawn(async move { warp.run(&tun, Some(routing), || {}).await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut buf = [0; 1280];
+            // more than a turn takes
+            let up = async { for n in 0..200u16 { app.send(&packet::udp(client.into(), 5000, site.into(), 443, &n.to_be_bytes()).unwrap()).await.unwrap(); } };
+            let taken = async { for n in 0..200u16 { assert_eq!(packet::parse(&uplink.recv().await.unwrap()).unwrap().payload, n.to_be_bytes()) } };
+            tokio::join!(up, taken);
+            for turn in 0..40u16 {
+                for n in 0..5u16 { downlink.send(packet::udp(site.into(), 443, client.into(), 5000, &(turn * 5 + n).to_be_bytes()).unwrap()).await.unwrap() }
+                for n in 0..5u16 {
+                    let size = app.recv(&mut buf).await.unwrap();
+                    assert_eq!(packet::parse(&buf[..size]).unwrap().payload, (turn * 5 + n).to_be_bytes());
+                }
+            }
+            let ping = packet::icmp(client, site, &[8, 0, 0, 0, 1, 2, 0, 1]);
+            app.send(&ping).await.unwrap();
+            assert_eq!(uplink.recv().await.unwrap(), ping);
+            // a build machine may let nobody ping
+            if jiyu_net::ping::socket(true).is_ok() {
+                let here = std::net::Ipv4Addr::LOCALHOST;
+                app.send(&packet::icmp(client, here, &[8, 0, 0, 0, 1, 2, 0, 1])).await.unwrap();
+                let size = app.recv(&mut buf).await.unwrap();
+                assert_eq!(buf[..size], packet::icmp(here, client, &[0, 0, 0, 0, 1, 2, 0, 1]));
+                assert!(uplink.try_recv().is_err());
+            }
+        }).await.unwrap();
+        task.abort();
+    }
+
+    /// An app's TCP by the rules' way: ended here, and carried on by the tunnel's own stack; every byte there and back, several at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tcp_through_both_stacks_is_whole() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (app, tun) = UnixDatagram::pair().unwrap();
+        let (send, uplink) = mpsc::channel(jiyu_net::stack::PACKET_QUEUE);
+        let (downlink, receive) = mpsc::channel(jiyu_net::stack::PACKET_QUEUE);
+        let client: IpAddr = "10.2.0.2".parse().unwrap();
+        let rules = serde_json::json!({"route-rule": {"rules": [{"enabled": true, "outbound": "direct", "domain_suffix": [".ir"]}]}});
+        let routing = Arc::new(Routing::new(&rules, Path::new(".")).unwrap());
+        assert!(!routing.passthrough_tcp());
+        let mut warp = Warp {
+            settings: Value::Null, store: Store::open("unused-warp-test.json".into()), masque: false, mtu: 1280,
+            link: Packets { addresses: vec![(client, 32)], send, receive, mtu: None },
+        };
+        let tun = Tun::new(OwnedFd::from(tun.into_std().unwrap())).unwrap();
+        let vpn = tokio::spawn(async move { warp.run(&tun, Some(routing), || {}).await });
+        // the server at the tunnel's end, which says all back
+        let (_far, mut accepted) = Stack::inbound(1280, downlink, uplink);
+        let server = tokio::spawn(async move {
+            while let Some((stream, src, _)) = accepted.recv().await {
+                assert_eq!(src.ip(), client);
+                tokio::spawn(async move {
+                    let (mut read, mut write) = tokio::io::split(stream);
+                    let _ = tokio::io::copy(&mut read, &mut write).await;
+                    let _ = write.shutdown().await;
+                });
+            }
+        });
+        // the apps, on a stack in the place of the phone's
+        let (out, mut packets) = mpsc::channel(jiyu_net::stack::PACKET_QUEUE);
+        let (inject, incoming) = mpsc::channel(jiyu_net::stack::PACKET_QUEUE);
+        let apps = Stack::new(&[(client, 32)], 1280, client, out, incoming);
+        let pump = tokio::spawn(async move {
+            let mut buf = [0; 1280];
+            loop {
+                tokio::select! {
+                    Some(packet) = packets.recv() => { let _ = app.send(&packet).await; }
+                    Ok(n) = app.recv(&mut buf) => { let _ = inject.send(buf[..n].to_vec()).await; }
+                }
+            }
+        });
+        let one = async |seed: u32| {
+            let stream = apps.connect("192.0.2.15:443".parse().unwrap()).await.unwrap();
+            let (mut read, mut write) = tokio::io::split(stream);
+            let data: Vec<u8> = (0..2_000_000u32).map(|i| (i.wrapping_mul(seed) >> 5) as u8).collect();
+            let (mut back, wanted) = (Vec::new(), data.clone());
+            let up = async { write.write_all(&data).await.unwrap(); write.shutdown().await.unwrap() };
+            tokio::join!(up, async { read.read_to_end(&mut back).await.unwrap(); });
+            assert!(back == wanted, "{seed}: {} bytes of {}", back.len(), wanted.len());
+        };
+        tokio::time::timeout(Duration::from_secs(60), async { tokio::join!(one(7), one(11), one(13)) }).await.unwrap();
+        for task in [pump, server] { task.abort() }
+        vpn.abort();
     }
 }

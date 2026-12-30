@@ -6,6 +6,7 @@
 //! Or one step at a time, for the engine tests (service/tests/wg.sh): `probe start` (SETTINGS and
 //! CONFIG as JSON, OWNER_PID), `probe streams` (the API's numbers, connections and log), `probe stop`;
 //! `probe delay` is the app's URL test of SETTINGS and CONFIG, with no service.
+//! SPOOF: one of jiyu_net::spoof::MODES, which SETTINGS gets, with a web request.
 
 use std::time::{Duration, Instant};
 use tonic::metadata::{Ascii, MetadataValue};
@@ -38,6 +39,15 @@ impl Interceptor for Secret {
     }
 }
 
+/// SETTINGS, with the spoof that SPOOF says.
+fn settings() -> String {
+    let settings = std::env::var("SETTINGS").unwrap_or_default();
+    let Ok(mode) = std::env::var("SPOOF") else { return settings };
+    let mut settings: serde_json::Value = serde_json::from_str(&settings).expect("SETTINGS");
+    settings["spoof"] = serde_json::json!({"enabled": true, "mode": mode, "http": true});
+    settings.to_string()
+}
+
 fn rss_kb(pid: u32) -> u64 {
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
     status.lines().find_map(|l| l.strip_prefix("VmRSS:")).and_then(|v| v.split_whitespace().next()?.parse().ok()).unwrap_or(0)
@@ -62,7 +72,7 @@ async fn step(step: &str, admin: &mut HiddifyAdminBgClient<tonic::service::inter
         "start" => {
             let env = |k: &str| std::env::var(k).unwrap_or_default();
             let owner = env("OWNER_PID").parse().unwrap_or(std::process::id() as i32);
-            let start = AdminBgStartRequest { config_content: env("CONFIG"), config_name: "wg".into(), settings_json: env("SETTINGS"), owner_pid: owner, ..Default::default() };
+            let start = AdminBgStartRequest { config_content: env("CONFIG"), config_name: "wg".into(), settings_json: settings(), owner_pid: owner, ..Default::default() };
             let began = Instant::now();
             match admin.start(start).await {
                 Ok(r) => println!("start: {} in {} ms", r.into_inner().message, began.elapsed().as_millis()),
@@ -75,7 +85,7 @@ async fn step(step: &str, admin: &mut HiddifyAdminBgClient<tonic::service::inter
         // the delay the service's own test has
         "test" => {
             let env = |k: &str| std::env::var(k).unwrap_or_default();
-            match admin.test(AdminBgStartRequest { config_content: env("CONFIG"), settings_json: env("SETTINGS"), ..Default::default() }).await {
+            match admin.test(AdminBgStartRequest { config_content: env("CONFIG"), settings_json: settings(), ..Default::default() }).await {
                 Ok(r) => println!("delay ms: {}", r.into_inner().message),
                 Err(e) => println!("no delay: {}", e.message()),
             }
@@ -118,7 +128,7 @@ async fn step(step: &str, admin: &mut HiddifyAdminBgClient<tonic::service::inter
 async fn main() {
     if std::env::args().nth(1).as_deref() == Some("delay") {
         let env = |name: &str| std::env::var(name).unwrap_or_default();
-        let settings = serde_json::from_str(&env("SETTINGS")).expect("SETTINGS");
+        let settings = serde_json::from_str(&settings()).expect("SETTINGS");
         let data = std::path::PathBuf::from(env("DATA"));
         return match jiyu_net::url_test::delay(&settings, &env("CONFIG"), &data).await {
             Ok(delay) => println!("delay ms: {}", delay.as_millis()),

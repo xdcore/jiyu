@@ -143,7 +143,8 @@ pub async fn fetch(settings: &Value, folder: &Path) -> Result<(), String> {
 /// How what is outside its circuits is reached.
 fn net(settings: &Value, hop: Hop, servers: [Arc<crate::dns::Client>; 2]) -> Result<Net, String> {
     let hello = crate::tls::hello(settings["tls-fingerprint"].as_str().unwrap_or_default());
-    Ok(Net { hop, servers, hello, tricks: crate::fragment::Tricks::from_settings(settings, false)? })
+    // it goes past a filter by bridges, many at once, each made for one: no spoof
+    Ok(Net { hop, servers, hello, tricks: crate::fragment::Tricks { spoof: None, ..crate::fragment::Tricks::from_settings(settings, false)? } })
 }
 
 /// A file of its folder, whole or not at all.

@@ -20,7 +20,6 @@ const ENOUGH: usize = 20;
 
 /// `settings`: the core's, with the server list the app got.
 pub fn bind(ui: &AppWindow, settings: impl Fn() -> Value + 'static) {
-    ui.set_psiphon_cdn_labels(ModelRc::new(VecModel::from_iter(psiphon::CDNS.iter().map(|c| SharedString::from(c.name)))));
     // dropped, the scan ends
     let running: Rc<RefCell<Option<oneshot::Sender<()>>>> = Default::default();
     ui.on_psiphon_scan({
@@ -35,11 +34,22 @@ pub fn bind(ui: &AppWindow, settings: impl Fn() -> Value + 'static) {
             *running.borrow_mut() = Some(stop);
             ui.set_psiphon_scanning(true);
             note(&ui, "Scanning…", false);
-            let (weak, settings, cdn, before) = (weak.clone(), settings(), ui.get_psiphon_cdn() as usize, ui.get_psiphon_edges().to_string());
+            let (weak, settings, cdn, before) = (weak.clone(), settings(), (ui.get_psiphon_cdn() - 1).max(0) as usize, ui.get_psiphon_edges().to_string());
             std::thread::spawn(move || run(&settings, cdn, &before, stopped, &weak));
         }
     });
     ui.on_psiphon_scan_stop(move || drop(running.borrow_mut().take()));
+}
+
+/// The CDNs, after Auto, with `name` the one.
+pub fn show_cdn(ui: &AppWindow, name: &str) {
+    ui.set_psiphon_cdn_labels(ModelRc::new(VecModel::from_iter(std::iter::once("Auto").chain(psiphon::CDNS.iter().map(|c| c.name)).map(SharedString::from))));
+    ui.set_psiphon_cdn(psiphon::CDNS.iter().position(|c| c.name == name).map_or(0, |i| i as i32 + 1));
+}
+
+/// The one picked there; "" is Auto.
+pub fn cdn(ui: &AppWindow) -> &'static str {
+    usize::try_from(ui.get_psiphon_cdn() - 1).ok().and_then(|i| psiphon::CDNS.get(i)).map_or("", |c| c.name)
 }
 
 /// What the protocol picked has to choose: its ports, after Auto, with `port` the one, and whether a name.

@@ -167,6 +167,8 @@ struct Options {
     server: String,
     /// the list the app got
     list: Vec<u8>,
+    /// the one CDN it goes through, and nothing else; None: any, and its servers themselves
+    cdn: Option<&'static Cdn>,
     choice: edges::Choice,
     hello: &'static Hello,
     tricks: Tricks,
@@ -178,16 +180,26 @@ impl Options {
         let p = &s["unblocker"]["psiphon"];
         let text = |key: &str| p[key].as_str().unwrap_or_default().trim().to_string();
         let region = region.filter(|r| !r.is_empty()).map_or_else(|| text("region"), String::from);
+        // one it no longer has is any
+        let protocol = Some(text("protocol")).filter(|p| PROTOCOLS.contains(&p.as_str())).unwrap_or_default();
+        let cdn = CDNS.iter().find(|c| c.name == text("cdn"));
+        if let Some(cdn) = cdn && !protocol.is_empty() && !FRONTED.contains(&protocol.as_str()) {
+            return Err(format!("{} goes through no CDN, and Settings > Psiphon says {} alone: set one of the two to Auto", called(&protocol), cdn.name));
+        }
+        let mut choice = edges::Choice::new(&text("edges"), &text("server-names"))?;
+        if let Some(cdn) = cdn {
+            choice.only(cdn);
+        }
         Ok(Options {
             region: if region == "AUTO" { String::new() } else { region },
-            // one it no longer has is any
-            protocol: Some(text("protocol")).filter(|p| PROTOCOLS.contains(&p.as_str())).unwrap_or_default(),
+            protocol,
+            cdn,
             port: p["port"].as_u64().and_then(|port| port.try_into().ok()).unwrap_or(0),
             server: text("server"),
             list: base64::engine::general_purpose::STANDARD.decode(text("server-list")).unwrap_or_default(),
-            choice: edges::Choice::new(&text("edges"), &text("server-names"))?,
+            choice,
             hello: crate::tls::hello(s["tls-fingerprint"].as_str().unwrap_or("")),
-            tricks: Tricks::from_settings(s, false)?,
+            tricks: Tricks::from_settings(s, false)?.uncounted(),
         })
     }
 }
@@ -295,18 +307,20 @@ impl Finder {
     /// TLS to `address` as the settings' browser makes it, whosever the certificate is: SSH's key tells the server. And
     /// whether it is for HTTP/2.
     async fn tls(&self, address: SocketAddr, name: &str, secret: Option<(&str, bool)>) -> io::Result<(Stream, bool)> {
-        let there = self.open.lock().unwrap().remove(&address);
-        let tcp = match there { Some(tcp) => tcp, None => (self.dial())(address).await? }.roams();
-        let mut ssl = crate::tls::unverified_ssl(name, self.options.hello)?;
-        if let Some((key, timed)) = secret {
-            crate::tls::set_random(&mut ssl, &passthrough(key, timed));
-        }
-        let made = async {
-            let mut tls = crate::tls::TlsStream::new(ssl, Batched::new(self.options.tricks.begin(tcp, self.options.hello).await?)).map_err(other)?;
-            Pin::new(&mut tls).connect().await.map_err(other)?;
-            Ok(tls)
-        };
-        let tls = tokio::time::timeout(HELLO, made).await.map_err(|_| other("TLS: the hello is not answered"))?.map_err(|e: io::Error| other(format!("TLS: {e}")))?;
+        let tls = crate::spoof::again(|| async {
+            let there = self.open.lock().unwrap().remove(&address);
+            let tcp = match there { Some(tcp) => tcp, None => (self.dial())(address).await? }.roams();
+            let mut ssl = crate::tls::unverified_ssl(name, self.options.hello)?;
+            if let Some((key, timed)) = secret {
+                crate::tls::set_random(&mut ssl, &passthrough(key, timed));
+            }
+            let made = async {
+                let mut tls = crate::tls::TlsStream::new(ssl, Batched::new(self.options.tricks.begin(tcp, self.options.hello).await?)).map_err(other)?;
+                Pin::new(&mut tls).connect().await.map_err(other)?;
+                Ok(tls)
+            };
+            tokio::time::timeout(HELLO, made).await.map_err(|_| other("TLS: the hello is not answered"))?.map_err(|e: io::Error| other(format!("TLS: {e}")))
+        }).await?;
         let h2 = tls.ssl().selected_alpn_protocol() == Some(b"h2");
         Ok((Box::new(tls), h2))
     }
@@ -511,11 +525,15 @@ impl Finder {
         let (o, servers) = (&self.options, self.known()?);
         let tactics = self.tactics.lock().unwrap().clone();
         let takes = |p: &&'static str| (o.protocol == *p || o.protocol.is_empty() && tactics.takes(p)) && servers.iter().any(|s| s.runs(p)) && !(p.contains("QUIC") && self.place.hop.tcp_only());
-        let straight: Vec<_> = STRAIGHT.into_iter().filter(takes).collect();
+        let any = o.cdn.is_none();
+        let straight: Vec<_> = STRAIGHT.into_iter().filter(takes).filter(|_| any).collect();
         // of the CDN's with any protocol: the scanner's, which finds what the servers' own entries name as well
-        let fronted: Vec<_> = FRONTED.into_iter().filter(takes).filter(|p| !o.protocol.is_empty() || !self.place.nested && p.contains("-CDN")).collect();
-        let behind: Vec<_> = servers.iter().filter(|s| fronted.iter().any(|p| s.runs(p))).cloned().collect();
-        let volunteers: Vec<_> = CONDUIT.into_iter().filter(takes).filter(|_| !self.place.nested || !o.protocol.is_empty() && !self.place.hop.tcp_only()).collect();
+        let fronted: Vec<_> = FRONTED.into_iter().filter(takes).filter(|p| !o.protocol.is_empty() || !(any && self.place.nested) && p.contains("-CDN")).collect();
+        let behind: Vec<_> = servers.iter().filter(|s| o.cdn.is_none_or(|cdn| s.cdn().name == cdn.name)).filter(|s| fronted.iter().any(|p| s.runs(p))).cloned().collect();
+        if let Some(cdn) = o.cdn && behind.is_empty() {
+            return Err(format!("no server behind {} for this now: get the server list again, or set the CDN to Auto", cdn.name));
+        }
+        let volunteers: Vec<_> = CONDUIT.into_iter().filter(takes).filter(|_| any).filter(|_| !self.place.nested || !o.protocol.is_empty() && !self.place.hop.tcp_only()).collect();
         let reached: Vec<_> = servers.iter().filter(|s| s.signed.is_some() && volunteers.iter().any(|p| s.runs(p))).cloned().collect();
         let all = [&straight[..], &fronted, &volunteers].concat();
         let kept = self.kept(&servers, &all);

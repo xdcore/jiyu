@@ -478,7 +478,7 @@ fn way(o: &Value, kind: &str, client: Client, settings: &Value) -> Result<Fixed,
         let f = o.get("tls_fragment").unwrap_or(&null);
         if bool_of(f, "enabled") && tricks.is_off() {
             let own = serde_json::json!({"fragment-size": f["size"], "fragment-sleep": f["sleep"], "fragment-method": f["method"], "fragment-max-split": f["max_split"]});
-            tricks = crate::fragment::Tricks::from_settings(&serde_json::json!({"tls-tricks": own}), true)?;
+            tricks = crate::fragment::Tricks { spoof: tricks.spoof, ..crate::fragment::Tricks::from_settings(&serde_json::json!({"tls-tricks": own}), true)? };
         }
         let r = t.get("reality").unwrap_or(&null);
         let reality = if bool_of(r, "enabled") {

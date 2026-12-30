@@ -1,6 +1,9 @@
 #!/bin/sh
-# The SNI spoof's five ways (net/src/spoof.rs) through a filter that resets every TLS connection whose first name is not
-# let-through.example.com, three routers before the server: namespaces of its own, no password. DELAY=20: ms on each of two links.
+# The SNI spoof's five ways and the disorder (net/src/spoof.rs, fragment.rs) through a filter that resets every TLS connection whose
+# first name is not let-through.example.com, three routers before the server: namespaces of its own, no password. DELAY=20: ms on each
+# of two links; LOSS=2: percent lost on each of them. TEST=: some of its tests, past_a_filter:chrome (every packet of that browser's is looked at), ends_no_connection (servers that no spoof gets on
+# with, and many at once), before_every_tls (MASQUE, Stealth, WARP's
+# API; NO_ROOT=1: as the app's process, by ttl alone), through_chains, on_a_line_that_loses.
 set -eu
 if [ "${SPOOF_INNER:-}" != 1 ]; then
   cd "$(dirname "$0")/../.."
@@ -22,8 +25,10 @@ def serve(s):
         t.sendall(names.now.encode())
         t.recv(1)
     except Exception as e: print(e, file=sys.stderr)
-s = socket.create_server(("10.77.4.2", 443), backlog=64)
-while True: threading.Thread(target=serve, args=(s.accept()[0],), daemon=True).start()
+def listen(at):
+    s = socket.create_server((at, 443), backlog=1024, family=socket.AF_INET6 if ":" in at else socket.AF_INET)
+    while True: threading.Thread(target=serve, args=(s.accept()[0],), daemon=True).start()
+for at in sys.argv[2:]: threading.Thread(target=listen, args=(at,)).start()
 P
   # what a filter past the first router sees of each connection: every packet has to follow the one before as a kernel's does
   cat >"$work/watch.py" <<'P'
@@ -31,7 +36,7 @@ import collections, signal, socket, struct, sys
 s = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(3))
 s.setsockopt(socket.SOL_SOCKET, 8, 1 << 25)
 s.bind((sys.argv[1], 0))
-flows = collections.defaultdict(list)
+flows, now = collections.defaultdict(list), {}
 def packet(p):
     h = (p[0] & 15) * 4
     if p[0] >> 4 != 4 or p[9] != 6: return
@@ -41,14 +46,21 @@ def packet(p):
         if t[i] == 8: val, ecr = struct.unpack_from("!II", t, i + 2)
         i += 1 if t[i] == 1 else t[i + 1]
     out = b == 443
-    flows[a if out else b].append((out, t[13], struct.unpack_from("!H", p, 4)[0], p[8], seq, ack, struct.unpack_from("!H", t, 14)[0], val, ecr, struct.unpack_from("!H", p, 2)[0] - h - size, p[6]))
+    port = a if out else b
+    if out and t[13] & 2: now[port] = seq  # a port comes again for another connection
+    flows[port, now.get(port)].append((out, t[13], struct.unpack_from("!H", p, 4)[0], p[8], seq, ack, struct.unpack_from("!H", t, 14)[0], val, ecr, struct.unpack_from("!H", p, 2)[0] - h - size, p[6]))
 def over(*_):
-    wrong, seen, fakes = collections.Counter(), 0, 0
+    wrong, seen, fakes, turned = collections.Counter(), 0, 0, 0
     for flow in flows.values():
         data = [f for f in flow if f[0] and f[9]]
         if not data: continue
         seen += 1; last = start = None; echoes = set(); answered = False
-        ttl = max(f[3] for f in flow if f[0])
+        # disorder: some of the rest before the beginning's last. By the ttl way it is so with no trick, and by a fake hello of two
+        # packets in the place of the real one's
+        begins = [(f[4] + 1) % 2**32 for f in flow if f[0] and f[1] & 2]
+        if begins and all(f[3] > 9 for f in data):
+            once = max([i for i, f in enumerate(data) if f[4] == begins[0]], default=0)
+            turned += any(0 < (f[4] - begins[0]) % 2**32 < 2**31 for f in data[:once])
         for out, flags, ident, hops, seq, ack, window, val, ecr, size, fragment in flow:
             if not out:
                 echoes.add(val); answered |= size > 0; continue
@@ -58,25 +70,33 @@ def over(*_):
             # the IP ID is the kernel's own, so near the flow's others; from scratch it was 0 or far off (no filter can
             # demand exactly +1, as other connections take from the same counter)
             near = last is None or min((ident - last[0]) % 65536, (last[0] - ident) % 65536) <= 64
-            if ident == 0 or not near: wrong["ID far from the flow"] += 1
+            if ident == 0 or not near:
+                wrong["ID far from the flow"] += 1
+                print("ID", ident, "after", last and last[0], "flags", flags, "size", size, "answered", answered)
             if last and not answered and not last[2] & 2 and window != last[1]: wrong["window"] += 1
             if not flags & 2 and seq == start: wrong["a sample passed the first router"] += 1
             if flags & 16 and ecr not in echoes: wrong["echo"] += 1
             if not flags & 16 and not flags & 2 and ecr: wrong["echo with no ACK"] += 1
             fakes += not flags & 2 and size > 0 and (not flags & 16 or (seq - start - 1) % 2**32 > 2**31 or last is not None and last[3] - val > 0 or not answered and ack != min(f[5] for f in flow if f[0] and f[5]) )
             last = ident, window, flags, val
-    print(seen, "connections watched,", fakes, "fake packets told by what they must differ in; anything else:", dict(wrong) or "nothing")
-    sys.exit(bool(wrong) or not fakes)
+    print(seen, "connections watched,", turned, "with the second half first,", fakes, "fake packets told by what they must differ in; anything else:", dict(wrong) or "nothing")
+    sys.exit(bool(wrong) or not fakes or turned != int(sys.argv[2]))
 signal.signal(signal.SIGINT, over)
 while True: packet(s.recv(2048))
 P
-  SPOOF_INNER=1 unshare -rn sh -eu "$0"
-  exit
+  # side by side, each in a network of its own
+  all=${TEST:-past_a_filter:chrome past_a_filter:firefox past_a_filter:hellochrome_120 ends_no_connection before_every_tls through_chains on_a_line_that_loses} pids= failed=0
+  for one in $all; do
+    TEST=${one%:*} HELLO=${one#*:} SPOOF_INNER=1 unshare -rn sh -eu "$0" >"$work/$one" 2>&1 & pids="$pids $!"
+  done
+  for p in $pids; do wait $p || failed=1; done
+  for one in $all; do echo "--- $one"; cat "$work/$one"; done
+  exit $failed
 fi
 bg=
 trap 'kill $bg 2>/dev/null || true' EXIT
 for n in m r2 r3 s; do
-  unshare -n sleep 100 &
+  unshare -n sleep 200 &
   eval "$n=$!"
   bg="$bg $!"
 done
@@ -113,15 +133,37 @@ table ip seen {
 	}
 }
 N
+# servers of another kind, on the same machine: one says nothing to a fake packet, one resets for it (the filter lets that one's own
+# name by, so that it works with no spoof), one has no timestamps, to one the filter lets every name by but the fake one's; and one next to us, on IPv6 too
+for net in 5 6 7 8; do
+  at s ip addr add "10.77.$net.2/24" dev lo
+  at r3 ip route add "10.77.$net.0/24" via 10.77.4.2
+done
+at s ip link set lo up
+at m ip link set lo up
+at m ip addr add fd77::1/64 dev y1 nodad
+ip addr add fd77::2/64 dev x1 nodad
+at r3 iptables -A FORWARD -d 10.77.5.2 -p tcp -m string --string let-through.example.com --algo bm -j DROP
+at r3 iptables -A FORWARD -d 10.77.6.2 -p tcp -m string --string let-through.example.com --algo bm -j REJECT --reject-with tcp-reset
+at r3 iptables -t mangle -A FORWARD -d 10.77.7.2 -p tcp --syn -j TCPOPTSTRIP --strip-options timestamp
+at m iptables -A FORWARD -d 10.77.8.2 -p tcp -m string --string let-through.example.com --algo bm -j REJECT --reject-with tcp-reset
+at m iptables -A FORWARD -d 10.77.8.2 -j ACCEPT
+at m iptables -A FORWARD -d 10.77.6.2 -j ACCEPT
 at m iptables -A FORWARD -p tcp --dport 443 -m mark ! --mark 2 -m string --string example --algo bm -j REJECT --reject-with tcp-reset
-if [ "${DELAY:-0}" != 0 ]; then
-  at m tc qdisc add dev x2 root netem delay "${DELAY}ms"
-  at r2 tc qdisc add dev y2 root netem delay "${DELAY}ms"
+if [ "${DELAY:-0}" != 0 ] || [ "${LOSS:-0}" != 0 ]; then
+  at m tc qdisc add dev x2 root netem delay "${DELAY:-0}ms" loss "${LOSS:-0}%"
+  at r2 tc qdisc add dev y2 root netem delay "${DELAY:-0}ms" loss "${LOSS:-0}%"
 fi
-(exec nsenter -t "$s" -n python3 -I "$work/server.py" "$work") >/dev/null 2>"$work/server.log" &
+(exec nsenter -t "$s" -n python3 -I "$work/server.py" "$work" 10.77.4.2 10.77.5.2 10.77.6.2 10.77.7.2 10.77.8.2) >/dev/null 2>"$work/server.log" &
+bg="$bg $!"
+(exec nsenter -t "$m" -n python3 -I "$work/server.py" "$work" 10.77.1.1 fd77::1) >/dev/null 2>&1 &
 bg="$bg $!"
 sleep 0.5
-nsenter -t "$m" -n python3 -I "$work/watch.py" x2 &
+if [ "$TEST" != past_a_filter ]; then
+  ${NO_ROOT:+unshare -U --map-user=1000} "$test" --ignored --nocapture --exact "spoof::tests::$TEST" || { tail -5 "$work/server.log"; exit 1; }
+  exit
+fi
+nsenter -t "$m" -n python3 -I "$work/watch.py" x2 $([ "$HELLO" = hellochrome_120 ] && echo 9 || echo 21) &
 watcher=$!
 bg="$bg $watcher"
 sleep 0.5

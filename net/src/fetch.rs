@@ -3,7 +3,7 @@
 //! redirects followed as Go's client follows them (ten at most).
 
 use crate::chain::{Chain, Hop, Plan};
-use crate::https::Answer;
+pub use crate::https::Answer;
 use crate::inbound::Dial;
 use crate::relay::Target;
 use crate::url_test::Plain;

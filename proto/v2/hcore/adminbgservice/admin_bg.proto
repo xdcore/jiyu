@@ -31,4 +31,6 @@ message AdminBgResponse {
     // service runs as root and cannot set the user's system proxy: the app's own core sets it.
     string system_proxy = 2;
     bool system_proxy_socks = 3;
+    // While a start is under way: what the profile Auto tries now.
+    string says = 4;
 }

@@ -4,6 +4,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
+const ICMP: u8 = 1;
 pub const TCP: u8 = 6;
 pub const UDP: u8 = 17;
 
@@ -112,27 +113,60 @@ pub(crate) fn adjust(check: u16, old: &[u8], new: &[u8]) -> u16 {
     fold(checksum(sum, new))
 }
 
-/// ICMP's port unreachable for an IPv4 packet: from its destination back to its source, quoting its
+/// ICMP's codes for what is not reached: no such port, and what is not let through
+const PORT: u8 = 3;
+pub const PROHIBITED: u8 = 13;
+
+/// ICMP's port unreachable for an IPv4 packet: a UDP flow that is refused.
+pub fn port_unreachable(packet: &[u8]) -> Option<Vec<u8>> {
+    unreachable(packet, PORT)
+}
+
+/// ICMP's "unreachable", and why, for an IPv4 packet: from its destination back to its source, quoting its
 /// header and first 8 bytes of payload (RFC 792). None for IPv6 or a packet too short.
 // shortcut: IPv4 only, as Jiyu TUN; add ICMPv6's when it takes IPv6
-pub fn port_unreachable(packet: &[u8]) -> Option<Vec<u8>> {
+pub fn unreachable(packet: &[u8], why: u8) -> Option<Vec<u8>> {
     if packet.len() < 20 || packet[0] >> 4 != 4 {
         return None;
     }
     let ihl = usize::from(packet[0] & 0x0f) * 4;
     let quoted = &packet[..(ihl + 8).min(packet.len())];
-    let mut icmp = vec![3, 3, 0, 0, 0, 0, 0, 0];
-    icmp.extend_from_slice(quoted);
-    let sum = fold(checksum(0, &icmp));
-    icmp[2..4].copy_from_slice(&sum.to_be_bytes());
-    let mut ip = vec![0x45, 0, 0, 0, 0, 0, 0x40, 0, 64, 1, 0, 0];
-    ip[2..4].copy_from_slice(&((20 + icmp.len()) as u16).to_be_bytes());
-    ip.extend_from_slice(&packet[16..20]);
-    ip.extend_from_slice(&packet[12..16]);
+    let address = |at: usize| Ipv4Addr::new(packet[at], packet[at + 1], packet[at + 2], packet[at + 3]);
+    Some(icmp(address(16), address(12), &[&[3, why, 0, 0, 0, 0, 0, 0], quoted].concat()))
+}
+
+/// An IPv4 packet of this ICMP message, 4 bytes or more, whose checksum is made here.
+pub fn icmp(src: Ipv4Addr, dst: Ipv4Addr, message: &[u8]) -> Vec<u8> {
+    let mut ip = vec![0x45, 0, 0, 0, 0, 0, 0x40, 0, 64, ICMP, 0, 0];
+    ip[2..4].copy_from_slice(&((20 + message.len()) as u16).to_be_bytes());
+    ip.extend(src.octets());
+    ip.extend(dst.octets());
     let sum = fold(checksum(0, &ip));
     ip[10..12].copy_from_slice(&sum.to_be_bytes());
-    ip.extend(icmp);
-    Some(ip)
+    ip.extend_from_slice(message);
+    ip[22..24].fill(0);
+    let sum = fold(checksum(0, &ip[20..]));
+    ip[22..24].copy_from_slice(&sum.to_be_bytes());
+    ip
+}
+
+/// The ICMP message of a whole IPv4 packet, of 8 bytes or more, and whom it is between.
+pub fn message(packet: &[u8]) -> Option<(Ipv4Addr, Ipv4Addr, &[u8])> {
+    // looked at first, as every packet comes by here
+    if packet.get(9) != Some(&ICMP) || packet[0] >> 4 != 4 {
+        return None;
+    }
+    let parsed = parse(packet)?;
+    let (IpAddr::V4(src), IpAddr::V4(dst), ICMP) = (parsed.flow.src, parsed.flow.dst, parsed.flow.protocol) else { return None };
+    let total = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+    let message = packet.get(usize::from(packet[0] & 0x0f) * 4..total)?;
+    // the first of its fragments is not all of it
+    (packet[6] & 0x20 == 0 && message.len() >= 8).then_some((src, dst, message))
+}
+
+/// A ping's `message`: an app's question, to one host.
+pub fn ping(packet: &[u8]) -> Option<(Ipv4Addr, Ipv4Addr, &[u8])> {
+    message(packet).filter(|(_, to, message)| message[..2] == [8, 0] && !to.is_multicast() && !to.is_broadcast())
 }
 
 /// What `forged` changes of the kernel's packet.
@@ -378,6 +412,24 @@ mod tests {
         assert_eq!(&r[28..], &sent[..28], "the header and 8 bytes quoted");
         assert_eq!((fold(checksum(0, &r[..20])), fold(checksum(0, &r[20..]))), (0, 0));
         assert!(port_unreachable(&udp("fd00::1".parse().unwrap(), 1, "fd00::2".parse().unwrap(), 2, b"x").unwrap()).is_none());
+    }
+
+    #[test]
+    fn a_ping_is_read_and_answered() {
+        let (app, site) = (Ipv4Addr::new(172, 19, 0, 1), Ipv4Addr::new(8, 8, 8, 8));
+        let sent = icmp(app, site, &[8, 0, 9, 9, 1, 2, 0, 1, b'x']);
+        let (src, dst, message) = ping(&sent).unwrap();
+        assert_eq!((src, dst, message.len(), &message[4..]), (app, site, 9, &[1, 2, 0, 1, b'x'][..]));
+        assert_eq!((fold(checksum(0, &sent[..20])), fold(checksum(0, &sent[20..]))), (0, 0));
+        let refused = unreachable(&sent, PROHIBITED).unwrap();
+        assert_eq!((&refused[12..20], &refused[20..22]), (&[8, 8, 8, 8, 172, 19, 0, 1][..], &[3, 13][..]));
+        let to_all = |to: [u8; 4]| ping(&icmp(app, to.into(), &[8, 0, 9, 9, 1, 2, 0, 1])).is_none();
+        assert!(to_all([224, 0, 0, 1]) && to_all([255; 4]));
+        // an answer, a piece, one cut short and one of nothing are no question
+        assert!(ping(&icmp(site, app, &[0; 8])).is_none() && ping(&icmp(app, site, &[8, 0, 0, 0])).is_none() && ping(&sent[..25]).is_none());
+        let mut piece = sent.clone();
+        piece[6] = 0x20;
+        assert!(ping(&piece).is_none());
     }
 
     #[test]

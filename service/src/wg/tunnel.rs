@@ -1,6 +1,6 @@
 //! The running Rust engine: the TUN's packets through boringtun to the server over UDP (or TCP with
 //! TunSafe's framing, bare or in a browser's TLS: Proton's Stealth), the app's noise before every handshake initiation, the reserved bytes of WARP,
-//! a new socket after handshakes go unanswered (the WireGuard fork's rebind), the DNS of the TUN
+//! a new socket and a handshake a second once the tunnel is over, as on a phone (`over`), the DNS of the TUN
 //! answered by the rules, and each connection's bytes for the Traffic page.
 
 use super::dns;
@@ -9,9 +9,11 @@ use jiyu_net::noise::Noise;
 use jiyu_net::flow_rules::{self, Action as FlowAction};
 use jiyu_net::offload::{self, Joiner, VIRTIO};
 use jiyu_net::packet::{self, Flow};
+use jiyu_net::ping;
 use jiyu_net::roam::Roaming;
 use jiyu_net::tun::Way;
 use jiyu_net::tunsafe;
+use jiyu_net::warp_link;
 use super::plan::{Peer, Plan, Transport};
 use super::rules::{self, Action, Rule};
 use super::proxy::Carrier;
@@ -31,14 +33,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
 use tokio::sync::{broadcast, watch};
-
-/// The handshake rebind (the fork's h_handshake_rebind.go): after this many unanswered initiations
-/// with no session to lose, twice as many with one; at most once per RekeyAttemptTime.
-const EARLY_REBIND: u32 = 3;
-const LIVE_REBIND: u32 = 6;
-const REKEY_ATTEMPT: Duration = Duration::from_secs(90);
-/// WireGuard's RejectAfterTime: a session older than this has nothing to lose
-const REJECT_AFTER: Duration = Duration::from_secs(180);
 
 /// A line of the engine's log: level as hcore's LogLevel (0 trace .. 4 error).
 #[derive(Clone, Debug)]
@@ -287,10 +281,14 @@ struct Shared {
     tun_index: u32,
     stats: Arc<Stats>,
     log: broadcast::Sender<Line>,
-    // handshakes: initiations unanswered since the last response, the last rebind, a first one done
+    // handshakes: initiations unanswered since the last response, when that was (since boot), a first one done
     unanswered: AtomicU32,
-    last_rebind: Mutex<Option<Instant>>,
+    shaken: Mutex<Duration>,
     connected: AtomicBool,
+    /// the tunnel is over, and another is on its way (`over`)
+    reviving: AtomicBool,
+    /// what reads the link there is
+    reader: Mutex<Option<tokio::task::AbortHandle>>,
     began: Instant,
     keys: (StaticSecret, PublicKey, Option<[u8; 32]>, Option<u16>),
     stop: watch::Receiver<bool>,
@@ -450,6 +448,13 @@ pub(crate) fn marked_udp(peer: SocketAddr) -> std::io::Result<tokio::net::UdpSoc
     socket.connect(peer)?;
     socket.set_nonblocking(true)?;
     tokio::net::UdpSocket::from_std(socket)
+}
+
+/// A socket for pings that bypasses the TUN.
+pub(super) fn marked_ping() -> std::io::Result<tokio::net::UdpSocket> {
+    let socket = ping::socket(true)?;
+    set_mark(socket.as_raw_fd())?;
+    Ok(socket)
 }
 
 /// The ways past the TUN.
@@ -710,21 +715,40 @@ impl Shared {
         proxy.udp(flow).await
     }
 
+    /// A ping, where the packets end here: by the rules through the proxy, past it or refused.
+    async fn ping(&self, packet: Vec<u8>) {
+        let Some(p) = packet::parse(&packet) else { return };
+        let (from, asked) = (SocketAddr::new(p.flow.src, 0), SocketAddr::new(p.flow.dst, 0));
+        let target = self.destination(asked);
+        let IpAddr::V4(to) = target.ip() else { return };
+        self.stats.outgoing(p.flow, packet.len(), false);
+        let action = self.flow_rules.as_ref().map_or(FlowAction::Proxy, |rules| rules.ping(from, target, &self.name_of(asked)));
+        let answer = match (action, &self.proxy) {
+            (FlowAction::Direct | FlowAction::DirectFragment, _) => {
+                self.stats.goes_direct(p.flow.protocol, from, asked);
+                ping::past(&packet, to, marked_ping()).await
+            }
+            // MHR carries web requests alone, whatever is before it
+            (FlowAction::Proxy, Some(proxy)) if self.fake.is_none() => proxy.ping(&packet, to).await,
+            _ => ping::refused(&packet),
+        };
+        if let Some(answer) = answer {
+            self.stats.incoming(&answer);
+            let _ = self.tun[0].write(&answer);
+        }
+    }
+
     fn say(&self, level: i32, text: String) {
         eprintln!("{}: {text}", crate::SERVICE);
         let _ = self.log.send(Line { level, text });
     }
 
-    /// Sends a WireGuard message: the noise first before an initiation, the reserved bytes in.
-    async fn send_wg(self: &Arc<Self>, mut message: Vec<u8>) {
+    /// Sends a WireGuard message: the noise first before an initiation, the reserved bytes in. false: it did not go.
+    async fn send_wg(self: &Arc<Self>, mut message: Vec<u8>) -> bool {
         if message.first() == Some(&1) {
-            // after a rebind the new session's own initiation goes, not the old one's
-            if self.on_initiation().await {
-                let mut tunn = self.tunn.lock().unwrap();
-                let mut out = vec![0u8; 256];
-                if let TunnResult::WriteToNetwork(b) = tunn.format_handshake_initiation(&mut out, false) {
-                    message = b.to_vec();
-                }
+            if self.unanswered.fetch_add(1, Ordering::SeqCst) >= warp_link::TRIES && !self.reviving.load(Ordering::SeqCst) {
+                self.over(&format!("{} handshakes unanswered", warp_link::TRIES));
+                return false;
             }
             if let (Some(noise), Transport::Udp) = (&self.noise, self.transport) {
                 for (packet, delay) in noise.build() {
@@ -742,9 +766,7 @@ impl Shared {
         {
             message[1..4].copy_from_slice(&r);
         }
-        if let Err(e) = self.send_raw(&message).await {
-            self.say(1, format!("WireGuard: send: {e}"));
-        }
+        self.send_raw(&message).await.inspect_err(|e| drop(self.failed(e))).is_ok()
     }
 
     async fn send_raw(self: &Arc<Self>, packet: &[u8]) -> std::io::Result<()> {
@@ -960,7 +982,7 @@ impl Shared {
                 }
             }
         } else if let Err(e) = self.send_many(&batch.data, &batch.messages).await {
-            self.say(1, format!("WireGuard: send: {e}"));
+            self.failed(&e);
         }
         batch.clear();
     }
@@ -968,55 +990,104 @@ impl Shared {
     /// The stream link's writer, with its reader: TCP, or a browser's TLS on it for Stealth.
     async fn dial_tcp(self: &Arc<Self>) -> std::io::Result<tunsafe::Writer> {
         let tls = self.hello.map(|h| (self.server_name.as_str(), h));
-        let (mut read, write) = tunsafe::open(marked_tcp(self.peer).await?, tls, &self.tricks).await?;
+        let (mut read, write) = jiyu_net::spoof::again(|| async { tunsafe::open(marked_tcp(self.peer).await?, tls, &self.tricks).await }).await?;
         let shared = self.clone();
         let generation = self.generation.load(Ordering::SeqCst);
         let mut stop = self.stop.clone();
-        tokio::spawn(async move {
+        self.read_by(tokio::spawn(async move {
             let mut frames = tunsafe::Receive::default();
             loop {
                 let packet = tokio::select! {
                     _ = stop.changed() => return,
                     r = frames.packet(&mut read) => r,
                 };
-                let Ok(packet) = packet else { return };
                 if shared.generation.load(Ordering::SeqCst) != generation {
                     return;
                 }
+                let Ok(packet) = packet else { return shared.over("the server closed the connection") };
                 if shared.incoming.send(packet).is_err() {
                     return;
                 }
             }
-        });
+        }));
         Ok(write)
     }
 
-    /// An initiation goes out: unanswered ones count up to a rebind; whether one was done.
-    async fn on_initiation(self: &Arc<Self>) -> bool {
-        let unanswered = self.unanswered.fetch_add(1, Ordering::SeqCst) + 1;
-        let stale = {
-            let tunn = self.tunn.lock().unwrap();
-            tunn.stats().0.is_none_or(|d| d > REJECT_AFTER)
-        };
-        if (stale && unanswered > EARLY_REBIND) || unanswered > LIVE_REBIND {
-            let due = self.last_rebind.lock().unwrap().is_none_or(|t| t.elapsed() >= REKEY_ATTEMPT);
-            if due {
-                *self.last_rebind.lock().unwrap() = Some(Instant::now());
-                self.unanswered.store(0, Ordering::SeqCst);
-                return self.rebind(unanswered - 1).await;
+    /// The link's socket failed; whether it did, as a packet that is too long is lost alone.
+    fn failed(self: &Arc<Self>, e: &std::io::Error) -> bool {
+        if matches!(e.raw_os_error(), Some(libc::EMSGSIZE | libc::ENOBUFS | libc::ENOMEM | libc::EAGAIN)) {
+            self.say(1, format!("WireGuard: send: {e}"));
+            return false;
+        }
+        self.over(&e.to_string());
+        true
+    }
+
+    /// The tunnel is over, for what `why` says. It is made again as a phone's is (warp_link's `kept`): after a second a new socket, which
+    /// is a new flow to the NAT and the filter, and on it the noise and a handshake each second for 6 s; with no answer the same once
+    /// more after 2 s, 4 s, up to 30.
+    fn over(self: &Arc<Self>, why: &str) {
+        if !self.wireguard() || self.reviving.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.say(2, format!("WireGuard: {why}: a new socket"));
+        let (shared, mut stop) = (self.clone(), self.stop.clone());
+        tokio::spawn(async move {
+            let revive = async {
+                let mut wait = 1;
+                loop {
+                    warp_link::rest(Duration::from_secs(wait)).await;
+                    wait = (wait * 2).min(30);
+                    if shared.rebind().await && shared.shake().await {
+                        break;
+                    }
+                }
+            };
+            tokio::select! {
+                _ = stop.changed() => {}
+                () = revive => {}
+            }
+            shared.reviving.store(false, Ordering::SeqCst);
+        });
+    }
+
+    /// A handshake each second until one is answered; whether one was.
+    async fn shake(self: &Arc<Self>) -> bool {
+        for _ in 0..warp_link::SHAKE.as_secs() {
+            let mut out = vec![0u8; 256];
+            let message = match self.tunn.lock().unwrap().format_handshake_initiation(&mut out, true) {
+                TunnResult::WriteToNetwork(b) => b.to_vec(),
+                _ => return false,
+            };
+            if !self.send_wg(message).await {
+                return false;
+            }
+            let next = Instant::now() + Duration::from_secs(1);
+            while Instant::now() < next {
+                if self.tunn.lock().unwrap().stats().0.is_some() {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }
         false
     }
 
+    /// `reader` in the place of the one before, whose link is no more.
+    fn read_by(&self, reader: tokio::task::JoinHandle<()>) {
+        if let Some(before) = self.reader.lock().unwrap().replace(reader.abort_handle()) {
+            before.abort();
+        }
+    }
+
     /// A new socket (a new port: a new 5-tuple for the NAT and the filter) and a new session, whose
     /// first packets are the noise and an initiation, as at a first connect.
-    async fn rebind(self: &Arc<Self>, unanswered: u32) -> bool {
+    async fn rebind(self: &Arc<Self>) -> bool {
         let link = match self.transport {
             Transport::Udp => match marked_udp(self.peer) {
                 Ok(socket) => Link::Udp(socket),
                 Err(e) => {
-                    self.say(3, format!("WireGuard: a new socket: {e}"));
+                    self.say(1, format!("WireGuard: a new socket: {e}"));
                     return false;
                 }
             },
@@ -1025,7 +1096,6 @@ impl Shared {
         self.generation.fetch_add(1, Ordering::SeqCst);
         *self.link.write().await = Arc::new(link);
         *self.tunn.lock().unwrap() = new_tunn(&self.keys);
-        self.say(2, format!("WireGuard: {unanswered} handshakes unanswered: a new socket"));
         if self.transport == Transport::Udp {
             self.clone().spawn_udp_reader();
         }
@@ -1085,7 +1155,8 @@ impl Shared {
 
     fn spawn_udp_reader(self: Arc<Self>) {
         let generation = self.generation.load(Ordering::SeqCst);
-        tokio::spawn(async move {
+        let shared = self.clone();
+        shared.read_by(tokio::spawn(async move {
             let link = self.link.read().await.clone();
             let Link::Udp(socket) = &*link else { return };
             udp::ready(socket.as_raw_fd());
@@ -1108,16 +1179,17 @@ impl Shared {
                 }
                 if read {
                     self.receive(inbox.messages(), &mut room).await;
-                } else if r.is_err_and(|e| e.kind() != std::io::ErrorKind::WouldBlock) {
+                } else if let Err(e) = r && e.kind() != std::io::ErrorKind::WouldBlock {
+                    if self.failed(&e) { return }
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             }
-        });
+        }));
     }
 
     /// Messages from the server: decrypted into the TUN, and what WireGuard answers sent back.
     async fn receive<'a>(self: &Arc<Self>, messages: impl Iterator<Item = &'a mut [u8]>, room: &mut Arrivals) {
-        let (mut to_network, mut response) = (Vec::new(), false);
+        let (mut to_network, mut shaken) = (Vec::new(), false);
         let mut messages = messages.peekable();
         while messages.peek().is_some() {
             {
@@ -1130,13 +1202,18 @@ impl Shared {
                     if self.reserved.is_some() && message.len() >= 4 && (1..=4).contains(&message[0]) {
                         message[1..4].fill(0);
                     }
-                    response |= message[0] == 2;
+                    let handshake = matches!(message[0], 1 | 2);
                     let mut input: &[u8] = message;
                     loop {
                         let used = room.used;
                         match tunn.decapsulate(None, input, &mut room.data[used..]) {
                             TunnResult::WriteToNetwork(b) => {
                                 to_network.push(b.to_vec());
+                                if handshake && !input.is_empty() {
+                                    // before the timers see the new session, or it were one that slept
+                                    *self.shaken.lock().unwrap() = warp_link::boottime();
+                                    shaken = true;
+                                }
                                 input = &[]; // the queued packets, until Done
                             }
                             // the packet is at the buffer's start
@@ -1154,7 +1231,7 @@ impl Shared {
             }
             self.arrive(room);
         }
-        if response {
+        if shaken {
             self.unanswered.store(0, Ordering::SeqCst);
             if !self.connected.swap(true, Ordering::SeqCst) {
                 self.say(2, format!("WireGuard: connected to {} in {} ms", self.peer, self.began.elapsed().as_millis()));
@@ -1205,6 +1282,11 @@ impl Shared {
             && udp.take(packet)
         {
             self.stats.outgoing(p.flow, packet.len(), p.tcp_end);
+            return;
+        }
+        if (self.kernel.is_some() || self.stack.is_some()) && packet::ping(packet).is_some() {
+            let (shared, packet) = (self.clone(), packet.to_vec());
+            tokio::spawn(async move { shared.ping(packet).await });
             return;
         }
         // the kernel's TCP: into the listener's TUN, rewritten; nothing else is carried
@@ -1673,8 +1755,10 @@ impl Running {
             stats: stats.clone(),
             log: log.clone(),
             unanswered: AtomicU32::new(0),
-            last_rebind: Mutex::new(None),
+            shaken: Mutex::new(warp_link::boottime()),
             connected: AtomicBool::new(false),
+            reviving: AtomicBool::new(false),
+            reader: Mutex::default(),
             began: Instant::now(),
             keys,
             stop: stop_rx.clone(),
@@ -1874,14 +1958,18 @@ impl Running {
                         _ = stop.changed() => return,
                         _ = tick.tick() => {}
                     }
-                    let message = if !shared.wireguard() { None } else {
+                    let (message, slept) = if !shared.wireguard() || shared.reviving.load(Ordering::SeqCst) { (None, false) } else {
                         let mut tunn = shared.tunn.lock().unwrap();
                         let mut out = vec![0u8; 256];
+                        let slept = warp_link::slept(&tunn, *shared.shaken.lock().unwrap());
                         match tunn.update_timers(&mut out) {
-                            TunnResult::WriteToNetwork(b) => Some(b.to_vec()),
-                            _ => None,
+                            TunnResult::WriteToNetwork(b) if !slept => (Some(b.to_vec()), false),
+                            _ => (None, slept),
                         }
                     };
+                    if slept {
+                        shared.over("the computer slept");
+                    }
                     if let Some(message) = message {
                         shared.send_wg(message).await;
                     }

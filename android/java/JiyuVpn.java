@@ -41,6 +41,7 @@ public final class JiyuVpn extends VpnService {
     private final Handler main = new Handler(Looper.getMainLooper());
     private volatile ParcelFileDescriptor shutdown;
     private boolean running;
+    private volatile boolean patient;
     private boolean destroyed;
     private String title = "";
     private Notification.Builder connectedNotification;
@@ -55,6 +56,8 @@ public final class JiyuVpn extends VpnService {
 
     private native String runTunnel(int control, String config, String data, String dns);
     private native String sampleTraffic();
+    // has the window look at what Android says now, not at its next turn
+    static native void wake();
 
     static void setState(Context context, String next) {
         state = next;
@@ -78,10 +81,13 @@ public final class JiyuVpn extends VpnService {
         }
     }
 
-    static boolean start(Context context, String config) {
+    static boolean start(Context context, String config) { return start(context, config, false); }
+
+    /** `patient`: it tries again until it is connected once, as the network may not be there yet. */
+    private static boolean start(Context context, String config, boolean patient) {
         setState(context, "Connecting");
         try {
-            context.startForegroundService(new Intent(context, JiyuVpn.class).putExtra("config", config));
+            context.startForegroundService(new Intent(context, JiyuVpn.class).putExtra("config", config).putExtra("patient", patient));
             return true;
         } catch (RuntimeException e) {
             setState(context, "Disconnected");
@@ -90,9 +96,11 @@ public final class JiyuVpn extends VpnService {
     }
 
     /** Connects what last() says, without a word; false: it takes an activity. */
-    static boolean startLast(Context context) {
+    static boolean startLast(Context context) { return startLast(context, false); }
+
+    static boolean startLast(Context context, boolean patient) {
         String config = last(context);
-        return !config.isEmpty() && (proxyOnly(config) || prepare(context) == null) && start(context, config);
+        return !config.isEmpty() && (proxyOnly(config) || prepare(context) == null) && start(context, config, patient);
     }
 
     /** What Jiyu's notifications are written on, in white or in black: Android sees to that. */
@@ -162,6 +170,7 @@ public final class JiyuVpn extends VpnService {
             pipe = ParcelFileDescriptor.createPipe();
             shutdown = pipe[1];
             running = true;
+            patient = intent != null && intent.getBooleanExtra("patient", false);
             final ParcelFileDescriptor control = pipe[0];
             new Thread(() -> run(control, config), "Jiyu VPN").start();
         } catch (IOException | JSONException | RuntimeException e) {
@@ -248,7 +257,7 @@ public final class JiyuVpn extends VpnService {
             String dns = getSharedPreferences("jiyu", MODE_PRIVATE).getString("dns", DEFAULT_DNS);
             result = runTunnel(cancel.getFd(), config, getFilesDir().getAbsolutePath(), dns);
             // Android starts its Always-on VPN once: behind the kill switch, trying again is ours to do
-            while (!result.isEmpty() && killSwitch(this)) {
+            while (!result.isEmpty() && (patient || killSwitch(this))) {
                 result = stoppedAfter(cancel, result) ? "" : runTunnel(cancel.getFd(), config, getFilesDir().getAbsolutePath(), dns);
             }
         } catch (RuntimeException | IOException e) {
@@ -283,6 +292,7 @@ public final class JiyuVpn extends VpnService {
         main.post(() -> {
             if (destroyed || shutdown == null) return;
             error.set("");
+            patient = false;
             setState(this, "Connected");
             connectedNotification = notification("Connected");
             shownTraffic = null;

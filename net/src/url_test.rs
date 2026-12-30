@@ -5,13 +5,14 @@ use crate::chain::{Chain, Hop, Plan, active, quiet};
 use crate::{dns, https, mhr};
 use serde_json::{Value, json};
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 const DEFAULT: &str = "https://1.1.1.1";
 /// How long MHR's scan for a Google front may take
 const SCAN: Duration = Duration::from_secs(60);
-/// The first request also waits for the proxy's own connection
+/// The first request also waits for the proxy's own connection, and is not what is told
 const FIRST: Duration = Duration::from_secs(20);
 const NEXT: Duration = Duration::from_secs(10);
 
@@ -71,7 +72,7 @@ pub async fn delay(settings: &Value, config: &str, data: &Path) -> Result<Durati
 pub async fn psiphon_server(settings: &Value, ip: &str) -> Result<Duration, String> {
     let mut settings = settings.clone();
     (settings["builtin-profile"], settings["chain-status"]) = ("psiphon".into(), "".into());
-    settings["unblocker"]["psiphon"]["server"] = ip.into();
+    (settings["unblocker"]["psiphon"]["server"], settings["unblocker"]["psiphon"]["cdn"]) = (ip.into(), "".into());
     let url = address(&settings)?;
     let chain = Chain::open(&Plan::single(&settings, ""), dns::Ways::plain(), Path::new(""), quiet()).await?;
     let first = through(&chain.exit, &settings, &url, FIRST).await?;
@@ -96,14 +97,11 @@ pub async fn direct(settings: &Value) -> Result<Duration, String> {
 pub async fn over(settings: &Value, dial: &crate::inbound::Dial) -> Result<Duration, String> {
     let url = running(settings)?;
     let (_, host, port) = https::web_target(&url)?;
-    let ask = || async {
-        let io = dial(host.clone(), port).await.map_err(|e| e.to_string())?;
-        https::get_on(Plain(io), &url, crate::tls::hello("chrome")).await.map(|_| ())
-    };
-    better(FIRST, ask(), ask()).await
+    let io = tokio::time::timeout(FIRST, dial(host, port)).await.map_err(|_| format!("no answer in {} s", FIRST.as_secs()))?.map_err(|e| e.to_string())?;
+    https::delay_on(Plain(io), &url, crate::tls::hello("chrome"), (FIRST, NEXT), &OnceLock::new()).await
 }
 
-/// The better of two requests, as the first also waits for the way to open; one answered is enough.
+/// The better of two requests by MHR, each a connection of the relay's own; one answered is enough.
 async fn better(within: Duration, first: impl Future<Output = Result<(), String>>, second: impl Future<Output = Result<(), String>>) -> Result<Duration, String> {
     let began = Instant::now();
     tokio::time::timeout(within, first).await.map_err(|_| format!("no answer in {} s", within.as_secs()))??;
@@ -123,11 +121,13 @@ async fn relayed(settings: &Value, dial: mhr::Dial, url: &str) -> Result<Duratio
     better(FIRST, ask(), ask()).await
 }
 
-async fn through(exit: &Hop, settings: &Value, url: &str, first: Duration) -> Result<Duration, String> {
+pub(crate) async fn through(exit: &Hop, settings: &Value, url: &str, first: Duration) -> Result<Duration, String> {
     let (_, host, port) = https::web_target(url)?;
     let target = exit.target(settings, &host, port).await?;
-    let ask = || exit.ask(&target, |io| https::get_on(io, url, crate::tls::hello("chrome")));
-    better(first, async { ask().await.map(drop) }, async { ask().await.map(drop) }).await
+    let once = OnceLock::new();
+    let told = exit.ask(&target, |io| https::delay_on(io, url, crate::tls::hello("chrome"), (first, NEXT), &once)).await;
+    // what broke off after an answer was a way all the same
+    told.or_else(|e| once.get().copied().ok_or(e))
 }
 
 /// A stream with a name for Debug, which the TLS under a request wants.
@@ -176,7 +176,7 @@ pub(crate) mod tests {
         }
         tokio::spawn(async move {
             while let Ok((mut tcp, _)) = site.accept().await {
-                assert!(head(&mut tcp).await.starts_with("GET /generate_204 "));
+                assert!(head(&mut tcp).await.contains(" /generate_204 "));
                 tcp.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await.unwrap();
             }
         });
@@ -192,6 +192,45 @@ pub(crate) mod tests {
             }
         });
         (url, port)
+    }
+
+    #[tokio::test]
+    async fn the_way_there_is_no_part_of_the_delay() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Then { Goes, Closes, Breaks }
+        for then in [Then::Goes, Then::Closes, Then::Breaks] {
+            let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let settings = json!({"connection-test-url": format!("http://{}/", site.local_addr().unwrap())});
+            let served = tokio::spawn(async move {
+                let (mut tcp, _) = site.accept().await.unwrap();
+                let (read, mut write) = tcp.split();
+                let mut lines = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(read));
+                // a server's own connection takes long, once
+                let (mut asked, mut wait) = (0, 600);
+                while let Ok(Some(line)) = lines.next_line().await {
+                    assert!(!line.starts_with("GET"), "a page's body is not wanted");
+                    if line.is_empty() {
+                        tokio::time::sleep(Duration::from_millis(wait)).await;
+                        write.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n").await.unwrap();
+                        (asked, wait) = (asked + 1, 20);
+                        match then {
+                            Then::Goes => {}
+                            Then::Closes => break,
+                            Then::Breaks => {
+                                // what is not read when it closes makes it a reset
+                                tcp.peek(&mut [0]).await.unwrap();
+                                break;
+                            }
+                        }
+                    }
+                }
+                asked
+            });
+            let delay = direct(&settings).await.unwrap().as_millis();
+            // one that does not stay has only the first, which is an answer all the same
+            assert!(if then == Then::Goes { (20..300).contains(&delay) } else { delay >= 600 }, "{then:?}: {delay}");
+            assert_eq!(served.await.unwrap(), if then == Then::Goes { 2 } else { 1 });
+        }
     }
 
     #[tokio::test]

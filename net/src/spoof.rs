@@ -1,6 +1,6 @@
-//! The SNI spoof, for a server behind a CDN on a network that lets only some names through: once the connection is made
-//! and before its own ClientHello, the filter sees another for a name it lets through, a browser's as the connection's own
-//! is, which the server never takes. Why it does not is the mode:
+//! The SNI spoof, for a network that lets only some names through, before every TLS that Jiyu opens over TCP (`Tricks::begin`):
+//! once the connection is made and before its own ClientHello, the filter sees another for a name it lets through, a browser's
+//! as the connection's own is, which the server never takes. Why it does not is the mode:
 //! - seq (after patterniha's SNI-Spoofing): its bytes come before the connection's first, which the server has passed.
 //! - timestamp: it was sent, by its timestamp, long before the connection's last packet.
 //! - ack: what it acknowledges is older than any window.
@@ -9,12 +9,15 @@
 //!   is the connection's own first segment, whose pages then get the real ClientHello: the kernel sends that when no
 //!   acknowledgement comes.
 //!
-//! What the fake packet has is a ClientHello, or a plain HTTP request (seq and ttl alone): a filter that takes the connection for
+//! What the fake packet has is a ClientHello, or a plain HTTP request: a filter that takes the connection for
 //! HTTP by its first packet leaves it to its HTTP engine, which does not read the TLS after it.
 //!
 //! All but ttl send packets of our own, on a raw socket: root's. The fake one is never cut, and the real one only by the
 //! TLS tricks, where the user has them on. A filter that reads every ClientHello, not the first alone, is past none of
 //! them: that takes the tricks.
+//!
+//! It is on for every config, so it may end none: what a mode cannot do here the ttl one does, and what that cannot (IPv6, a
+//! server too near) goes without it.
 
 use crate::fragment::{Masked, Tricks};
 use crate::packet::Change;
@@ -42,14 +45,22 @@ const MS: Duration = Duration::from_millis(1);
 const SECOND: Duration = Duration::from_secs(1);
 /// Nearer than this, a TTL would not pass the filter either
 const NEAREST: u8 = 4;
-/// How long a measured way is taken for the same
+/// The TTL where nothing is measured: past the owner's network's filter, nine hops away, and short of a server abroad
+const USUAL: u8 = 10;
+/// How often a connection is made again for `again`: from the farthest server to the nearest filter
+pub(crate) const AGAIN: usize = 16;
+/// How long what is known of a server's network is taken for the same, and how long it goes without the spoof
 const LIFETIME: Duration = Duration::from_secs(6 * 3600);
+const PAUSE: Duration = Duration::from_secs(600);
+
+/// The name of a new install, and where none is set
+pub const DOMAIN: &str = "chatgpt.com";
 
 /// The modes of Settings > Spoof as they are stored.
 pub const MODES: [&str; 5] = ["seq", "ttl", "timestamp", "ack", "no-ack"];
 
 /// Why the server does not take the fake ClientHello.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum Mode {
     /// its bytes are before the connection's first
     Seq,
@@ -63,19 +74,26 @@ enum Mode {
     NoAck,
 }
 
+/// The ttl mode's TTL.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum Ttl {
+    /// this many hops before the server, which are counted first
+    Before(u8),
+    /// this, or for a server that is nearer as many as work
+    From(u8),
+    /// this alone: the page's test of it
+    Only(u8),
+}
+
 /// Settings > Spoof.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Spoof {
     mode: Mode,
     /// what the fake packet asks for
     name: String,
     /// by HTTP, not by a ClientHello
     http: bool,
-    /// where the connections go, in place of the server's own address
-    pub ip: Option<Ipv4Addr>,
-    /// the ttl way's TTL; None: `less` hops before the server, or as many as work
-    ttl: Option<u8>,
-    less: u8,
+    ttl: Ttl,
 }
 
 fn other(e: impl std::fmt::Display) -> io::Error {
@@ -97,18 +115,10 @@ impl Spoof {
             return Ok(None);
         }
         let text = |k: &str| s[k].as_str().unwrap_or("").trim();
-        let name = text("domain").to_ascii_lowercase();
+        let name = Some(text("domain")).filter(|d| !d.is_empty()).unwrap_or(DOMAIN).to_ascii_lowercase();
         if !is_domain(&name) {
             return Err("Spoof: enter a domain the network lets through, like example.com".into());
         }
-        let ip = match text("ip") {
-            "" => None,
-            ip => Some(ip.parse().map_err(|_| "Spoof: enter a valid IPv4 address without a port")?),
-        };
-        let ttl = match text("ttl") {
-            "" => None,
-            ttl => Some(ttl.parse().ok().filter(|t| (1..=64).contains(t)).ok_or("Spoof: a TTL is a number from 1 to 64")?),
-        };
         let mode = match text("mode") {
             "ttl" => Mode::Ttl,
             "timestamp" => Mode::Timestamp,
@@ -116,8 +126,16 @@ impl Spoof {
             "no-ack" => Mode::NoAck,
             _ => Mode::Seq,
         };
-        let http = s["http"] == true && matches!(mode, Mode::Seq | Mode::Ttl);
-        Ok(Some(Arc::new(Spoof { mode, name, http, ip, ttl, less: if s["less"] == 1 { 1 } else { 2 } })))
+        let ttl = match text("ttl") {
+            ttl if mode == Mode::Ttl && !ttl.is_empty() => Ttl::From(ttl.parse().ok().filter(|t| (1..=64).contains(t)).ok_or("Spoof: a TTL is a number from 1 to 64")?),
+            _ => Ttl::Before(if s["less"] == 1 { 1 } else { 2 }),
+        };
+        Ok(Some(Arc::new(Spoof { mode, name, http: s["http"] == true, ttl })))
+    }
+
+    /// For one who looks for a server among many: to count the hops takes some twenty connections to each.
+    pub(crate) fn uncounted(&self) -> Arc<Spoof> {
+        Arc::new(Spoof { ttl: if let Ttl::Before(_) = self.ttl { Ttl::From(USUAL) } else { self.ttl }, ..self.clone() })
     }
 
     /// Whether its packets are ours, on a raw socket.
@@ -126,17 +144,54 @@ impl Spoof {
     }
 }
 
+/// Whether a connection failed by its spoof, which the next one has another way: a TTL that was too high goes a hop less. So the
+/// caller makes it at once.
+pub(crate) fn failed(e: &impl std::fmt::Display) -> bool {
+    e.to_string().contains(NEXT)
+}
+const NEXT: &str = "; the next one goes ";
+
+/// What `open` makes, made again at once each time that its spoof is why it failed.
+pub async fn again<T, E: std::fmt::Display, F: Future<Output = Result<T, E>>>(open: impl Fn() -> F) -> Result<T, E> {
+    for _ in 0..AGAIN {
+        match open().await {
+            Err(e) if failed(&e) => {}
+            made => return made,
+        }
+    }
+    open().await
+}
+
+/// Whether packets of our own may go out.
+fn is_root() -> bool {
+    // SAFETY: only reads the process's own user
+    static ROOT: LazyLock<bool> = LazyLock::new(|| unsafe { libc::geteuid() } == 0);
+    *ROOT
+}
+
+/// The two ends of a connection of the kernel's that has a way for a filter to be on: not a stream inside a tunnel, nor one to this host.
+// shortcut: IPv4 only; IPv6 wants its own header, option names and hop limit
+fn ends(of: &impl AsRawFd) -> Option<(SocketAddrV4, SocketAddrV4)> {
+    if of.as_raw_fd() < 0 {
+        return None;
+    }
+    let socket = socket(of);
+    match (socket.local_addr().ok()?, socket.peer_addr().ok()?) {
+        (SocketAddr::V4(from), SocketAddr::V4(to)) if !to.ip().is_loopback() => Some((from, to)),
+        _ => None,
+    }
+}
+
 impl Tricks {
     /// `tcp`, a connection of the kernel's to the server itself that nothing was sent on yet, with these fragments on
     /// its writes and the spoof before them.
     pub async fn begin<S: AsyncRead + AsyncWrite + AsRawFd + Unpin>(&self, tcp: S, hello: &'static Hello) -> io::Result<Masked<Spoofed<S>>> {
-        let stage = match &self.spoof {
+        let stage = match self.spoof.as_ref().and_then(|spoof| Some((spoof, ends(&tcp)?))) {
             None => Stage::Over,
-            Some(spoof) if spoof.wants_root() => {
-                dropped(&socket(&tcp), spoof, hello).await?;
-                Stage::Over
-            }
-            Some(spoof) => Stage::Taking { spoof: spoof.clone(), hello, held: vec![], ends: vec![] },
+            Some((spoof, ends)) => match if spoof.wants_root() && is_root() { dropped(&socket(&tcp), ends, spoof, hello).await? } else { None } {
+                Some(stage) => stage,
+                None => Stage::Taking { spoof: spoof.clone(), ends, hello, held: Held::default() },
+            },
         };
         Ok(self.wrap(Spoofed { inner: tcp, stage }))
     }
@@ -148,11 +203,36 @@ fn socket(of: &impl AsRawFd) -> ManuallyDrop<TcpStream> {
     ManuallyDrop::new(unsafe { TcpStream::from_raw_fd(of.as_raw_fd()) })
 }
 
-fn v4(address: io::Result<SocketAddr>) -> io::Result<SocketAddrV4> {
-    match address? {
-        SocketAddr::V4(a) => Ok(a),
-        // shortcut: IPv4 only, as Argo; IPv6 wants its own header, option names and hop limit
-        SocketAddr::V6(_) => Err(other("IPv4 only")),
+/// What a socket sends from now on dies at the first router, until it is dropped.
+#[derive(Debug)]
+pub(crate) struct Low {
+    fd: RawFd,
+    option: (i32, i32),
+    own: i32,
+}
+
+impl Low {
+    /// None: no socket of the kernel's.
+    pub(crate) fn new(fd: RawFd) -> Option<Low> {
+        let option = match i32::from_ne_bytes(get(fd, libc::SOL_SOCKET, libc::SO_DOMAIN).ok()?) {
+            libc::AF_INET => (libc::IPPROTO_IP, libc::IP_TTL),
+            libc::AF_INET6 => (libc::IPPROTO_IPV6, libc::IPV6_UNICAST_HOPS),
+            _ => return None,
+        };
+        let own = i32::from_ne_bytes(get(fd, option.0, option.1).ok()?);
+        set(fd, option.0, option.1, 1).ok()?;
+        Some(Low { fd, option, own })
+    }
+
+    /// Whether what was written waits here still, for the kernel's pace: its TTL is the socket's as it goes.
+    pub(crate) fn waits(&self) -> bool {
+        get(self.fd, libc::IPPROTO_TCP, libc::TCP_INFO).map(Info).is_ok_and(|i| i.established() && i.not_sent() > 0)
+    }
+}
+
+impl Drop for Low {
+    fn drop(&mut self) {
+        let _ = set(self.fd, self.option.0, self.option.1, self.own);
     }
 }
 
@@ -215,57 +295,99 @@ impl Info {
     }
 }
 
-/// Every way but the ttl one, whole: packets of ours that the server drops.
-async fn dropped(socket: &TcpStream, spoof: &Spoof, hello: &Hello) -> io::Result<()> {
+/// What came of the packets of ours to a server's network.
+#[derive(Clone, Copy, Default)]
+struct Raw {
+    /// it does not answer them
+    silent: bool,
+    /// connections in a row that were reset for them
+    resets: u8,
+    at: Duration,
+}
+
+/// This side's address, which tells networks apart, the server's /24, and the spoof: another name may fare otherwise.
+type Place = (Ipv4Addr, [u8; 3], Spoof);
+static RAW: LazyLock<Mutex<HashMap<Place, Raw>>> = LazyLock::new(Mutex::default);
+
+/// Every way but the ttl one, whole: packets of ours that the server drops. None: it cannot be done here, and none went.
+async fn dropped(socket: &TcpStream, (from, to): (SocketAddrV4, SocketAddrV4), spoof: &Spoof, hello: &Hello) -> io::Result<Option<Stage>> {
     /// A home router's connection tracking still takes an ACK this old (Linux's MAXACKWINCONST); a server's kernel takes
     /// none older than the largest window it was told, which is less
     const PAST: u32 = 66_000;
-    let (from, to) = (v4(socket.local_addr())?, v4(socket.peer_addr())?);
+    let key = (*from.ip(), network(to), spoof.clone());
+    let known = RAW.lock().unwrap().get(&key).copied().unwrap_or_default();
+    let since = boottime().saturating_sub(known.at);
+    if known.resets >= 2 && since < PAUSE {
+        return Ok(Some(Stage::Over));
+    }
+    let silent = spoof.mode == Mode::NoAck || known.silent && since < LIFETIME;
+    let learned = |raw: Raw| {
+        RAW.lock().unwrap().insert(key.clone(), Raw { at: boottime(), ..raw });
+    };
     let info = Info::of(socket)?;
     let mut change = Change { ttl: socket.ttl()? as u8, seq: 1, ack: Some(0), stamp: 0, push: false };
-    let fake = if spoof.http { request(&spoof.name, 0)? } else { fake(&spoof.name, hello, info.mss(), usize::MAX)? };
+    // all but seq's has the numbers of the real ClientHello's bytes: over its whole first packet, as the ttl way's, for a
+    // filter that skips what it had
+    let length = if spoof.mode == Mode::Seq { 0 } else { info.mss() };
+    let fake = if spoof.http { request(&spoof.name, length)? } else { fake(&spoof.name, hello, info.mss(), &[usize::MAX])? };
     match spoof.mode {
-        Mode::Timestamp if !info.stamped() => return Err(other("the server uses no TCP timestamps: pick another mode")),
+        Mode::Timestamp if !info.stamped() => return Ok(None),
         // from before the connection's first packet, by no more than one that was late on its way
         Mode::Timestamp => change.stamp = (2 * info.rtt().0 + SECOND).as_millis() as u32,
         Mode::Ack => change.ack = Some(PAST.max(info.takes() + 1)),
         Mode::NoAck => change.ack = None,
         Mode::Seq | Mode::Ttl => change.seq = 1u32.wrapping_sub(fake.len() as u32),
     }
-    let raw = raw(socket, from, to)?;
+    let Ok(raw) = raw(socket, from, to) else { return Ok(None) };
     let parts: Vec<&[u8]> = fake.chunks(info.mss()).collect();
+    let mut went = false;
     // one that is lost is sent again
     for _ in 0..2 {
-        for (i, (part, sample)) in parts.iter().zip(samples(socket, from, to, parts.len()).await?).enumerate() {
+        let samples = match samples(socket, from, to, parts.len()).await {
+            Ok(samples) => samples,
+            Err(_) if !went => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        for (i, (part, sample)) in parts.iter().zip(samples).enumerate() {
             let change = Change { seq: change.seq.wrapping_add((i * info.mss()) as u32), push: i + 1 == parts.len(), ..change };
             let packet = crate::packet::forged(&sample, change, part).ok_or_else(|| other("not the kernel's packet"))?;
             // SAFETY: a send from a buffer that lives through it
             if unsafe { libc::send(raw.as_raw_fd(), packet.as_ptr().cast(), packet.len(), libc::MSG_NOSIGNAL) } < 0 {
+                if !went {
+                    return Ok(None);
+                }
                 return Err(other(format!("the fake packet: {}", io::Error::last_os_error())));
             }
+            went = true;
         }
-        if spoof.mode == Mode::NoAck {
+        if silent {
             continue;
         }
         // the server's acknowledgement of what it had: the fake one has passed the filter
-        let until = Instant::now() + SECOND;
+        let (rtt, varies) = info.rtt();
+        let until = Instant::now() + (2 * rtt + 4 * varies + 50 * MS).min(SECOND);
         while Instant::now() < until {
             tokio::time::sleep(2 * MS).await;
             let now = Info::of(socket)?;
             if !now.established() {
-                return Err(other("the connection was reset after the fake packet"));
+                let resets = known.resets.saturating_add(1);
+                learned(Raw { resets, ..known });
+                return Err(other(format!("the connection was reset after the fake packet{NEXT}{}", if resets < 2 { "the same way" } else { "without it" })));
             }
             if now.segments_in() != info.segments_in() {
-                return Ok(());
+                if known.resets > 0 {
+                    learned(Raw { resets: 0, ..known });
+                }
+                return Ok(Some(Stage::Over));
             }
         }
     }
-    if spoof.mode == Mode::NoAck {
-        // no server answers it: sent twice, and the time one takes to get there
-        tokio::time::sleep((info.rtt().0 / 2).clamp(5 * MS, 200 * MS)).await;
-        return Ok(());
+    if !silent {
+        learned(Raw { silent: true, resets: 0, ..known });
     }
-    Err(other("the server did not answer the fake packet, a router on the way may drop it: try the TTL mode"))
+    // some servers do not answer: sent twice, and the time one takes to get there
+    tokio::time::sleep((info.rtt().0 / 2).clamp(5 * MS, 200 * MS)).await;
+    Ok(Some(if spoof.mode == Mode::NoAck { Stage::Over } else { Stage::Unheard(key) }))
 }
 
 /// `count` packets of the kernel's own on this connection, with no data, which ours are made from: whatever this system
@@ -385,7 +507,7 @@ fn same_way(from: &TcpStream, to: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-/// How far the servers of a network are from here.
+/// The TTL to the servers of a network.
 #[derive(Default)]
 struct Way {
     /// one measures, the others wait for it
@@ -393,60 +515,72 @@ struct Way {
     known: Mutex<Known>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Known {
-    /// the lowest TTL that gets there; 0: not measured
-    hops: u8,
-    at: Duration,
-    /// taken off beside the setting's: after a packet that got there all the same, or connections that got no answer. A
-    /// box near the server may see the packet too, and end the connection for it
-    more: u8,
+    /// goes down a hop after a packet that got there all the same, or connections that got no answer: a box near the server
+    /// may see the packet too, and end the connection for it. 0: they go without
+    ttl: u8,
+    /// None: not known
+    at: Option<Duration>,
     /// connections in a row that got no answer
     failed: u8,
 }
 
-impl Known {
-    fn ttl(&self, less: u8) -> Option<u8> {
-        self.hops.checked_sub(less + self.more).filter(|&t| t > 0 && self.hops >= NEAREST)
-    }
+/// What became of a connection with a fake packet.
+#[derive(Clone, Copy, PartialEq)]
+enum Fate {
+    Answered,
+    Unanswered,
+    /// the packet got to the server
+    Reached,
+    /// it was ended for the packet, before the server had any of the real one
+    Reset,
 }
 
-/// By this side's address, which tells networks apart, and the server's /24.
-static WAYS: LazyLock<Mutex<HashMap<(Ipv4Addr, [u8; 3]), Arc<Way>>>> = LazyLock::new(Mutex::default);
+static WAYS: LazyLock<Mutex<HashMap<Place, Arc<Way>>>> = LazyLock::new(Mutex::default);
 
-fn way(from: SocketAddrV4, to: SocketAddrV4) -> Arc<Way> {
-    let [a, b, c, _] = to.ip().octets();
-    WAYS.lock().unwrap().entry((*from.ip(), [a, b, c])).or_default().clone()
+fn network(of: SocketAddrV4) -> [u8; 3] {
+    let [a, b, c, _] = of.ip().octets();
+    [a, b, c]
+}
+
+fn way((from, to): (SocketAddrV4, SocketAddrV4), spoof: &Spoof) -> Arc<Way> {
+    WAYS.lock().unwrap().entry((*from.ip(), network(to), spoof.clone())).or_default().clone()
 }
 
 impl Way {
-    /// The TTL for a packet that dies `less` hops before `socket`'s server.
-    async fn ttl(&self, socket: &TcpStream, less: u8) -> io::Result<u8> {
+    /// The TTL for a packet that does not get to `socket`'s server; None: it goes without one, as the server is too near.
+    async fn ttl(&self, socket: &TcpStream, setting: Ttl) -> Option<u8> {
         let _one = self.measuring.lock().await;
-        let fresh = |k: &Known| k.hops > 0 && boottime().saturating_sub(k.at) < LIFETIME;
-        if !fresh(&self.known.lock().unwrap()) {
-            let hops = measure(socket).await?.ok_or_else(|| other("the hops to the server could not be measured"))?;
-            let mut known = self.known.lock().unwrap();
-            *known = Known { hops, at: boottime(), ..Known::default() };
-        }
-        let known = self.known.lock().unwrap();
-        known.ttl(less).ok_or_else(|| other(format!("the server is only {} hops away, too near for the TTL mode", known.hops)))
+        let known = *self.known.lock().unwrap();
+        let lasts = if known.ttl == 0 { PAUSE } else { LIFETIME };
+        let ttl = if known.at.is_some_and(|at| boottime().saturating_sub(at) < lasts) {
+            known.ttl
+        } else {
+            let ttl = match setting {
+                Ttl::From(ttl) | Ttl::Only(ttl) => ttl,
+                // not every network lets them be counted
+                Ttl::Before(less) => measure(socket).await.ok().flatten().map_or(USUAL, |hops| if hops >= NEAREST { hops - less } else { 0 }),
+            };
+            *self.known.lock().unwrap() = Known { ttl, at: Some(boottime()), failed: 0 };
+            ttl
+        };
+        (ttl > 0).then_some(ttl)
     }
 
-    /// What became of a connection whose packet went `ttl`: Ok(true) it was answered, Ok(false) not, Err the packet got to
-    /// the server. The next ones go a hop less after that, or after two in a row that were not answered; when nothing is
-    /// left of the way it is measured again.
-    fn told(&self, ttl: u8, less: u8, what: Result<bool, ()>) {
+    /// The next ones go a hop less after a packet that was one hop too many, or after two in a row that were not answered.
+    fn told(&self, ttl: u8, setting: Ttl, what: Fate) {
         let mut known = self.known.lock().unwrap();
         // one of a burst that went before the others told
-        if known.ttl(less) != Some(ttl) {
+        if known.ttl != ttl {
             return;
         }
-        known.failed = if what == Ok(false) { known.failed + 1 } else { 0 };
-        if what.is_err() || known.failed >= 2 {
-            (known.more, known.failed) = (known.more + 1, 0);
-            if known.ttl(less).is_none_or(|t| t < NEAREST) {
-                *known = Known::default();
+        known.failed = if what == Fate::Unanswered { known.failed + 1 } else { 0 };
+        if matches!(what, Fate::Reached | Fate::Reset) || known.failed >= 2 {
+            (known.ttl, known.failed) = (ttl - 1, 0);
+            if known.ttl == 0 || known.ttl < NEAREST && what != Fate::Reached {
+                // nothing is left of the way: what was counted is wrong by now, or the spoof is no help there
+                *known = if what == Fate::Reached && matches!(setting, Ttl::Before(_)) { Known::default() } else { Known { ttl: 0, at: Some(boottime()), failed: 0 } };
             }
         }
     }
@@ -455,7 +589,7 @@ impl Way {
 /// The lowest TTL a connection to `socket`'s server opens with: some at once, then every one below their answer.
 async fn measure(socket: &TcpStream) -> io::Result<Option<u8>> {
     const COARSE: [u8; 5] = [4, 6, 12, 20, 24];
-    let (from, to) = (v4(socket.local_addr())?, v4(socket.peer_addr())?);
+    let (from, to) = ends(socket).ok_or_else(|| other("IPv4 only"))?;
     let wait = (2 * Info::of(socket)?.rtt().0 + 100 * MS).min(2500 * MS);
     let open = |ttl: u8| async move {
         let probe = tokio::net::TcpSocket::new_v4()?;
@@ -493,44 +627,46 @@ async fn measure(socket: &TcpStream) -> io::Result<Option<u8>> {
     Ok(Some(round((below + 1..found).flat_map(|t| [t, t]).collect()).await.unwrap_or(found)))
 }
 
-/// A ClientHello as `hello` for `name`, of no more than `most` bytes: a longer one goes without its end. Chrome's
-/// extensions are shuffled and its length varies, and it takes two packets: the name is whole in the first (`mss`), for a
-/// filter that joins none.
-fn fake(name: &str, hello: &Hello, mss: usize, most: usize) -> io::Result<Vec<u8>> {
-    let seen = |fake: &[u8]| fake.windows(name.len()).position(|w| w == name.as_bytes()).is_some_and(|at| at + name.len() <= mss.min(most));
-    let mut made: Option<Vec<u8>> = None;
+/// A ClientHello as `hello` for `name`, no longer than the first of `ends` that has room for the name: a longer one goes without its
+/// end. Chrome's extensions are shuffled and its length varies, and it takes two packets: the name is whole in the first (`mss`), for
+/// a filter that joins none.
+fn fake(name: &str, hello: &Hello, mss: usize, ends: &[usize]) -> io::Result<Vec<u8>> {
+    let mut made = vec![];
     for _ in 0..16 {
         let next = crate::tls::client_hello(name, hello)?;
-        if seen(&next) && made.as_ref().is_none_or(|m| next.len() < m.len()) {
-            made = Some(next);
-        }
-        if made.as_ref().is_some_and(|m| m.len() <= most) {
-            break;
+        if let Some(at) = next.windows(name.len()).position(|w| w == name.as_bytes()) {
+            made.push((at + name.len(), next));
         }
     }
-    let mut made = made.ok_or_else(|| other("the domain is too long"))?;
-    made.truncate(most);
-    Ok(made)
+    let fits = |end: usize| made.iter().filter(move |m| m.0 <= end.min(mss)).min_by_key(|m| m.1.len());
+    let (end, (_, fake)) = ends.iter().find_map(|&end| Some((end, fits(end)?))).ok_or_else(|| other("the domain is too long"))?;
+    Ok(fake[..fake.len().min(end)].to_vec())
 }
 
-/// A web request for `name`, of `length` bytes where that is not 0: a cookie makes it as long.
+/// A web request for `name`, of `length` bytes where that is not 0: a cookie makes it as long, or the path where there is no room for one.
 fn request(name: &str, length: usize) -> io::Result<Vec<u8>> {
-    let head = format!("GET / HTTP/1.1\r\nHost: {name}\r\nUser-Agent: Mozilla/5.0\r\nAccept: */*\r\nConnection: keep-alive\r\n");
-    let (cookie, end) = ("Cookie: id=", "\r\n\r\n");
-    if length == 0 {
-        return Ok((head + "\r\n").into_bytes());
-    }
-    let left = length.checked_sub(head.len() + cookie.len() + end.len()).ok_or_else(|| other("the domain is too long"))?;
-    let id: String = crate::noise::random_bytes(left.div_ceil(2)).iter().map(|b| format!("{b:02x}")).collect();
-    Ok(format!("{head}{cookie}{}{end}", &id[..left]).into_bytes())
+    let made = |cookie: &str| format!("GET / HTTP/1.1\r\nHost: {name}\r\nUser-Agent: Mozilla/5.0\r\nAccept: */*\r\nConnection: keep-alive\r\n{cookie}\r\n");
+    let id = |n: usize| -> String { crate::noise::random_bytes(n.div_ceil(2)).iter().map(|b| format!("{b:02x}")).collect::<String>()[..n].into() };
+    let cookie = |id: &str| format!("Cookie: id={id}\r\n");
+    Ok(if length == 0 {
+        made("")
+    } else if let Some(left) = length.checked_sub(made(&cookie("")).len()) {
+        made(&cookie(&id(left)))
+    } else {
+        short(name, &id(length.checked_sub(short(name, "").len()).ok_or_else(|| other("the domain is too long"))?))
+    }.into_bytes())
+}
+
+/// The shortest of them.
+fn short(name: &str, path: &str) -> String {
+    format!("GET /{path} HTTP/1.1\r\nHost: {name}\r\n\r\n")
 }
 
 /// Sent the ttl way; what its answer will tell.
 struct Sent {
-    /// none: the TTL was set
-    way: Option<Arc<Way>>,
+    way: Arc<Way>,
     ttl: u8,
-    less: u8,
+    setting: Ttl,
     at: Instant,
     /// what is acknowledged once the fake packet's bytes are
     acknowledged: u64,
@@ -538,52 +674,103 @@ struct Sent {
 }
 
 impl Sent {
-    fn told(&self, what: Result<bool, ()>) {
-        if let Some(way) = &self.way {
-            way.told(self.ttl, self.less, what);
+    fn told(&self, what: Fate) {
+        if !matches!(self.setting, Ttl::Only(_)) {
+            self.way.told(self.ttl, self.setting, what);
         }
+    }
+
+    /// Err: acknowledged with nothing sent again, the fake packet itself got there. Or, with `early`, before the real one is there,
+    /// the connection is over: a filter that does not let the fake name through, or a box near the server, ended it.
+    fn check(&self, socket: &TcpStream, early: bool) -> io::Result<()> {
+        let Ok(info) = Info::of(socket) else { return Ok(()) };
+        let (fate, why) = if info.acknowledged() >= self.acknowledged && info.retransmitted() == self.before {
+            (Fate::Reached, "is too high, the fake packet reached the server")
+        } else if early && !info.established() {
+            (Fate::Reset, "is no good, the connection was reset after the fake packet")
+        } else {
+            return Ok(());
+        };
+        self.told(fate);
+        let next = if matches!(self.setting, Ttl::Only(_)) { String::new() } else { format!("{NEXT}a hop less") };
+        Err(other(format!("TTL {} {why}{next}", self.ttl)))
     }
 }
 
-/// The ttl way, whole: `held` is the ClientHello as the tricks cut it, `ends` where each of its writes ended, and when.
-/// What the fake one's length covers goes again as one segment, so of the tricks only the records are left there.
-async fn decoy(socket: ManuallyDrop<TcpStream>, spoof: Arc<Spoof>, hello: &'static Hello, held: Vec<u8>, ends: Vec<(usize, Instant)>) -> io::Result<Sent> {
-    let (way, ttl) = match spoof.ttl {
-        Some(ttl) => (None, ttl),
-        None => {
-            let way = way(v4(socket.local_addr())?, v4(socket.peer_addr())?);
-            let ttl = way.ttl(&socket, spoof.less).await?;
-            (Some(way), ttl)
-        }
-    };
-    let info = Info::of(&socket)?;
-    // the real one goes again in this one's length: as long as its first packet would be, or it were cut
-    let fake = if spoof.http { request(&spoof.name, held.len().min(info.mss()))? } else { fake(&spoof.name, hello, info.mss(), held.len())? };
-    let mut pages = Pages::of(&fake)?;
-    let own = socket.ttl()?;
-    socket.set_ttl(ttl.into())?;
-    let went = pages.send(&socket, &info).await;
-    if went.is_ok() {
-        pages.fill(&held[..fake.len()]);
-    }
-    socket.set_ttl(own)?;
-    went?;
-    let at = Instant::now();
-    // the rest in the tricks' pieces, with their pauses
-    let (mut from, mut before) = (fake.len(), None);
-    for (end, written) in ends.into_iter().filter(|(end, _)| *end > fake.len()) {
-        if let Some(before) = before.replace(written) {
-            tokio::time::sleep(written - before).await;
-        }
-        while from < end {
-            match (&*socket).write(&held[from..end]) {
-                Ok(n) => from += n,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => tokio::time::sleep(MS).await,
-                Err(e) => return Err(e),
+/// The ClientHello as the tricks cut it.
+#[derive(Default)]
+struct Held {
+    bytes: Vec<u8>,
+    /// where each of its writes ended, when it came, and whether it is to die on its way (crate::fragment's disorder)
+    writes: Vec<(usize, Instant, bool)>,
+}
+
+/// The ttl way, whole. The fake packet is as long as the first of the tricks' pieces that has room for it: those go again as one
+/// segment, and the others as they were cut. None: it went without one.
+async fn decoy(socket: ManuallyDrop<TcpStream>, ends: (SocketAddrV4, SocketAddrV4), spoof: Arc<Spoof>, hello: &'static Hello, held: Held) -> io::Result<Option<Sent>> {
+    let Held { bytes, writes } = held;
+    // this process may be none for the mode that is set
+    let setting = if spoof.wants_root() && !is_root() { Ttl::From(USUAL) } else { spoof.ttl };
+    let (mut from, mut sent) = (0, None);
+    // what a hop in a chain carries may be no TLS
+    if bytes[0] == 22 {
+        let way = if let Ttl::Only(_) = setting { Arc::default() } else { way(ends, &spoof) };
+        if let Some(ttl) = way.ttl(&socket, setting).await {
+            let info = Info::of(&socket)?;
+            let pieces: Vec<usize> = writes.iter().map(|w| w.0).collect();
+            // the real one goes again in this one's length: with no tricks as long as its first packet would be, or it were cut
+            let fake = if spoof.http {
+                let least = short(&spoof.name, "").len();
+                let end = pieces.into_iter().find(|&end| end >= least).ok_or_else(|| other("the domain is too long"))?;
+                request(&spoof.name, end.min(info.mss()))?
+            } else {
+                fake(&spoof.name, hello, info.mss(), &pieces)?
+            };
+            let mut pages = Pages::of(&fake)?;
+            let own = socket.ttl()?;
+            socket.set_ttl(ttl.into())?;
+            let went = pages.send(&socket, &info).await;
+            if went.is_ok() {
+                pages.fill(&bytes[..fake.len()]);
+            }
+            socket.set_ttl(own)?;
+            if went? {
+                from = fake.len();
+                let went = Sent { way, ttl, setting, at: Instant::now(), acknowledged: info.acknowledged() + fake.len() as u64, before: info.retransmitted() };
+                // a server ends the connection at once for a web request
+                went.check(&socket, true)?;
+                sent = Some(went);
             }
         }
     }
-    Ok(Sent { way, ttl, less: spoof.less, at, acknowledged: info.acknowledged() + fake.len() as u64, before: info.retransmitted() })
+    // the rest in the tricks' pieces, with their pauses
+    let mut before = None;
+    for (end, written, dies) in writes {
+        if end <= from {
+            continue;
+        }
+        if let Some(before) = before.replace(written) {
+            tokio::time::sleep(written - before).await;
+        }
+        // where the fake one took its place the first piece comes late anyway
+        let low = if dies && sent.is_none() { Low::new(socket.as_raw_fd()) } else { None };
+        while from < end {
+            match (&*socket).write(&bytes[from..end]) {
+                Ok(n) => from += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => tokio::time::sleep(MS).await,
+                Err(e) => {
+                    if let Some(sent) = &sent {
+                        sent.check(&socket, true)?;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        while low.as_ref().is_some_and(Low::waits) {
+            tokio::time::sleep(MS).await;
+        }
+    }
+    Ok(sent)
 }
 
 /// Memory that a segment sent from it holds itself, no copy: what is in it when the segment goes again is what goes.
@@ -617,15 +804,15 @@ impl Pages {
     }
 
     /// Sends it, by a pipe as the kernel wants it (memfd_create would do without, but older Androids end an app for it),
-    /// and waits until it has left this host.
-    async fn send(&self, socket: &TcpStream, info: &Info) -> io::Result<()> {
+    /// and waits until it has left this host. false: this system has no such way, and nothing went.
+    async fn send(&self, socket: &TcpStream, info: &Info) -> io::Result<bool> {
         const MEMORY: i32 = 55;
         let fd = socket.as_raw_fd();
         let (from, to) = io::pipe()?;
         // SAFETY: the memory lives through it, and its pages are held by the pipe after it
         let piped = unsafe { libc::vmsplice(to.as_raw_fd(), &libc::iovec { iov_base: self.at, iov_len: self.size }, 1, 0) };
         if piped != self.size as isize {
-            return Err(other(format!("the fake packet: {}", io::Error::last_os_error())));
+            return Ok(false);
         }
         let (mut left, until) = (self.size, Instant::now() + SECOND);
         while left > 0 {
@@ -633,6 +820,7 @@ impl Pages {
             let n = unsafe { libc::splice(from.as_raw_fd(), std::ptr::null_mut(), fd, std::ptr::null_mut(), left, libc::SPLICE_F_NONBLOCK) };
             match io::Error::last_os_error() {
                 _ if n > 0 => left -= n as usize,
+                e if n < 0 && e.kind() != io::ErrorKind::WouldBlock && left == self.size && Info::of(socket)?.established() => return Ok(false),
                 e if n < 0 && e.kind() != io::ErrorKind::WouldBlock => return Err(other(format!("the fake packet: {e}"))),
                 _ if Instant::now() > until => return Err(other("the fake packet did not go out")),
                 _ => tokio::time::sleep(MS).await,
@@ -652,7 +840,7 @@ impl Pages {
         // a shaper or a virtual interface may hold it still, with the memory given back
         let (rtt, varies) = info.rtt();
         tokio::time::sleep((rtt + varies).clamp(5 * MS, 500 * MS)).await;
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -671,10 +859,18 @@ pub struct Spoofed<S> {
 
 enum Stage {
     /// the ttl way: the ClientHello is taken until it is flushed
-    Taking { spoof: Arc<Spoof>, hello: &'static Hello, held: Vec<u8>, ends: Vec<(usize, Instant)> },
-    Sending(Pin<Box<dyn Future<Output = io::Result<Sent>> + Send>>),
+    Taking { spoof: Arc<Spoof>, ends: (SocketAddrV4, SocketAddrV4), hello: &'static Hello, held: Held },
+    Sending(Pin<Box<dyn Future<Output = io::Result<Option<Sent>>> + Send>>),
     Sent(Sent),
+    /// nothing was heard of the packets that went: the first answer tells
+    Unheard(Place),
     Over,
+}
+
+impl<S: AsRawFd> AsRawFd for Spoofed<S> {
+    fn as_raw_fd(&self) -> RawFd {
+        self.inner.as_raw_fd()
+    }
 }
 
 impl<S: std::fmt::Debug> std::fmt::Debug for Spoofed<S> {
@@ -685,26 +881,31 @@ impl<S: std::fmt::Debug> std::fmt::Debug for Spoofed<S> {
 
 impl<S: AsRawFd> Spoofed<S> {
     fn poll_sent(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Stage::Taking { spoof, hello, held, ends } = &mut self.stage && !held.is_empty() {
-            let sending = decoy(socket(&self.inner), spoof.clone(), hello, std::mem::take(held), std::mem::take(ends));
+        if let Stage::Taking { spoof, ends, hello, held } = &mut self.stage && !held.bytes.is_empty() {
+            let sending = decoy(socket(&self.inner), *ends, spoof.clone(), hello, std::mem::take(held));
             self.stage = Stage::Sending(Box::pin(sending));
         }
         if let Stage::Sending(sending) = &mut self.stage {
             let sent = ready!(sending.as_mut().poll(cx));
             self.stage = Stage::Over;
-            self.stage = Stage::Sent(sent?);
+            self.stage = sent?.map_or(Stage::Over, Stage::Sent);
         }
         Poll::Ready(Ok(()))
     }
 
-    /// What the first answer tells: acknowledged with nothing sent again, the fake packet itself got there.
+    /// What the first answer tells.
     fn answered(&mut self, any: bool) -> io::Result<()> {
-        let Stage::Sent(sent) = std::mem::replace(&mut self.stage, Stage::Over) else { return Ok(()) };
-        if Info::of(&socket(&self.inner)).is_ok_and(|i| i.acknowledged() >= sent.acknowledged && i.retransmitted() == sent.before) {
-            sent.told(Err(()));
-            return Err(other(format!("TTL {} is too high, the fake packet reached the server{}", sent.ttl, if sent.way.is_some() { "; the next one goes a hop less" } else { "" })));
-        }
-        sent.told(Ok(any));
+        let sent = match std::mem::replace(&mut self.stage, Stage::Over) {
+            Stage::Sent(sent) => sent,
+            // it may have been the server's to the fake packet after all: the next one waits for that again
+            Stage::Unheard(place) if !any => {
+                RAW.lock().unwrap().remove(&place);
+                return Ok(());
+            }
+            _ => return Ok(()),
+        };
+        sent.check(&socket(&self.inner), false)?;
+        sent.told(if any { Fate::Answered } else { Fate::Unanswered });
         Ok(())
     }
 }
@@ -713,7 +914,7 @@ impl<S> Drop for Spoofed<S> {
     fn drop(&mut self) {
         // one given up at once tells nothing
         if let Stage::Sent(sent) = &self.stage && sent.at.elapsed() > SECOND {
-            sent.told(Ok(false));
+            sent.told(Fate::Unanswered);
         }
     }
 }
@@ -735,9 +936,9 @@ impl<S: AsyncRead + AsRawFd + Unpin> AsyncRead for Spoofed<S> {
 impl<S: AsyncWrite + AsRawFd + Unpin> AsyncWrite for Spoofed<S> {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        if let Stage::Taking { held, ends, .. } = &mut this.stage {
-            held.extend_from_slice(buf);
-            ends.push((held.len(), Instant::now()));
+        if let Stage::Taking { held, .. } = &mut this.stage {
+            held.bytes.extend_from_slice(buf);
+            held.writes.push((held.bytes.len(), Instant::now(), socket(&this.inner).ttl().is_ok_and(|ttl| ttl == 1)));
             return Poll::Ready(Ok(buf.len()));
         }
         ready!(this.poll_sent(cx))?;
@@ -764,7 +965,7 @@ async fn open(reach: &crate::argo::Reach, to: SocketAddr, name: &str, hello: &'s
     tokio::time::timeout(4 * SECOND, shake).await.map_err(|_| other("no answer"))?.map(drop)
 }
 
-/// What the settings' page tests: the hops to the spoof's address, and which TTLs work there. The one to set, and what to
+/// What the settings' page tests: the hops to Cloudflare, at Argo's address where one is set, and which TTLs work there. The one to set, and what to
 /// say. A TTL works when the packet gets to the filter and not to the server: a name that opens anyway still does with it,
 /// and does not when the fake one asks for a name that is blocked. Where this network lets neither of the two test names
 /// through, when one opens with it.
@@ -772,7 +973,7 @@ pub async fn test(settings: &Value, reach: &crate::argo::Reach) -> Result<(u8, S
     let spoof = Spoof::from_settings(settings)?.ok_or("Spoof: switched off")?;
     let hello = crate::tls::hello(settings["tls-fingerprint"].as_str().unwrap_or(""));
     let [first, second] = TEST_NAMES;
-    let ip = match spoof.ip {
+    let ip = match settings["argo"]["ip"].as_str().and_then(|ip| ip.trim().parse::<Ipv4Addr>().ok()) {
         Some(ip) => ip,
         None => crate::dns::lookup(&reach.servers, second).await?.into_iter().find_map(|ip| if let IpAddr::V4(ip) = ip { Some(ip) } else { None }).ok_or("Spoof: no address to test")?,
     };
@@ -782,7 +983,7 @@ pub async fn test(settings: &Value, reach: &crate::argo::Reach) -> Result<(u8, S
     drop(tcp);
     let plain = async |name| open(reach, to, name, hello, None).await.is_ok() || open(reach, to, name, hello, None).await.is_ok();
     // `name` with a fake one for `shown`
-    let opens = async |name, shown: &str, ttl| open(reach, to, name, hello, Some(Spoof { mode: Mode::Ttl, ttl: Some(ttl), name: shown.into(), ..(*spoof).clone() })).await.is_ok();
+    let opens = async |name, shown: &str, ttl| open(reach, to, name, hello, Some(Spoof { mode: Mode::Ttl, ttl: Ttl::Only(ttl), name: shown.into(), ..(*spoof).clone() })).await.is_ok();
     let always = async |name, ttl| {
         for _ in 0..TRIES {
             if !opens(name, &spoof.name, ttl).await {
@@ -836,21 +1037,27 @@ mod tests {
         for hello in &crate::tls::HELLOS {
             let real = crate::tls::client_hello("a.server.of.argo.example.com", hello).unwrap();
             for name in ["a.ir", &format!("{}.example.com", "long".repeat(12))] {
-                let fake = fake(name, hello, 1400, real.len()).unwrap_or_else(|e| panic!("{} {name}: {e}", hello.name));
+                let fake = fake(name, hello, 1400, &[real.len()]).unwrap_or_else(|e| panic!("{} {name}: {e}", hello.name));
                 assert!(fake.len() <= real.len() && fake[..fake.len().min(1400)].windows(name.len()).any(|w| w == name.as_bytes()));
             }
         }
-        assert!(fake(&"long.".repeat(40), &crate::tls::HELLOS[0], 1400, 100).is_err());
+        assert!(fake(&"long.".repeat(40), &crate::tls::HELLOS[0], 1400, &[100]).is_err());
+        // as long as the first of the tricks' pieces that the name is in
+        let firefox = crate::tls::hello("firefox");
+        for (pieces, length) in [(&[50, 300, 517][..], 300), (&[400, 517], 400)] {
+            let fake = fake("a.ir", firefox, 1400, pieces).unwrap();
+            assert!(fake.len() == length && fake.windows(4).any(|w| w == b"a.ir"), "{pieces:?}: {}", fake.len());
+        }
     }
 
     #[test]
     fn the_fake_request_is_whole_and_as_long_as_asked() {
-        for length in [0, 200, 517, 518, 1460] {
+        for length in [0, 37, 38, 100, 125, 126, 127, 128, 200, 517, 518, 1460] {
             let made = String::from_utf8(request("let.through", length).unwrap()).unwrap();
             assert!(length == 0 || made.len() == length, "{length}: {}", made.len());
-            assert!(made.starts_with("GET / HTTP/1.1\r\nHost: let.through\r\n") && made.ends_with("\r\n\r\n") && made.matches("\r\n\r\n").count() == 1);
+            assert!(made.starts_with("GET /") && made.contains(" HTTP/1.1\r\nHost: let.through\r\n") && made.ends_with("\r\n\r\n") && made.matches("\r\n\r\n").count() == 1);
         }
-        assert!(request("let.through", 60).is_err());
+        assert!(request("let.through", 36).is_err());
     }
 
     #[test]
@@ -858,104 +1065,261 @@ mod tests {
         let of = |v: Value| Spoof::from_settings(&json!({ "spoof": v }));
         assert_eq!(of(json!({"enabled": false, "domain": "nonsense"})), Ok(None));
         assert_eq!(of(json!({"enabled": true, "domain": " Auth.Vercel.com ", "mode": "seq", "ip": ""})).unwrap().as_deref(),
-            Some(&Spoof { mode: Mode::Seq, name: "auth.vercel.com".into(), http: false, ip: None, ttl: None, less: 2 }));
-        assert_eq!(of(json!({"enabled": true, "domain": "a.ir", "mode": "ttl", "ip": "188.114.98.0", "less": 1, "ttl": " 9 "})).unwrap().as_deref(),
-            Some(&Spoof { mode: Mode::Ttl, name: "a.ir".into(), http: false, ip: Some(Ipv4Addr::new(188, 114, 98, 0)), ttl: Some(9), less: 1 }));
+            Some(&Spoof { mode: Mode::Seq, name: "auth.vercel.com".into(), http: false, ttl: Ttl::Before(2) }));
+        let ttl = of(json!({"enabled": true, "domain": "", "mode": "ttl", "less": 1, "ttl": " 9 "})).unwrap().unwrap();
+        assert_eq!((&*ttl, ttl.uncounted().ttl), (&Spoof { mode: Mode::Ttl, name: DOMAIN.into(), http: false, ttl: Ttl::From(9) }, Ttl::From(9)));
+        // another mode's is not read
+        let seq = of(json!({"enabled": true, "mode": "seq", "less": 1, "ttl": "99"})).unwrap().unwrap();
+        assert_eq!((seq.ttl, seq.uncounted().ttl), (Ttl::Before(1), Ttl::From(USUAL)));
         let modes = MODES.map(|m| of(json!({"enabled": true, "domain": "a.ir", "mode": m})).unwrap().unwrap().mode);
         assert_eq!(modes, [Mode::Seq, Mode::Ttl, Mode::Timestamp, Mode::Ack, Mode::NoAck]);
         let http = MODES.map(|m| of(json!({"enabled": true, "domain": "a.ir", "mode": m, "http": true})).unwrap().unwrap().http);
-        assert_eq!(http, [true, true, false, false, false]);
-        for bad in [json!({"enabled": true}), json!({"enabled": true, "domain": "localhost"}), json!({"enabled": true, "domain": "1.1.1.1"}), json!({"enabled": true, "domain": "a..b"}), json!({"enabled": true, "domain": "a.ir", "ip": "1.1.1.1:443"}), json!({"enabled": true, "domain": "a.ir", "ttl": "0"}), json!({"enabled": true, "domain": "a.ir", "ttl": "99"})] {
+        assert_eq!(http, [true; 5]);
+        for bad in [json!({"enabled": true, "domain": "localhost"}), json!({"enabled": true, "domain": "1.1.1.1"}), json!({"enabled": true, "domain": "a..b"}), json!({"enabled": true, "mode": "ttl", "ttl": "0"}), json!({"enabled": true, "mode": "ttl", "ttl": "99"})] {
             assert!(of(bad.clone()).is_err(), "{bad}");
         }
     }
 
     #[test]
     fn a_ttl_that_does_not_work_goes_a_hop_less() {
-        let way = Way::default();
-        let ttl = || way.known.lock().unwrap().ttl(2);
-        *way.known.lock().unwrap() = Known { hops: 14, ..Default::default() };
-        assert_eq!(ttl(), Some(12));
-        way.told(12, 2, Ok(false));
-        way.told(12, 2, Ok(true));
-        way.told(12, 2, Ok(false));
+        let (way, counted) = (Way::default(), Ttl::Before(2));
+        let known = |ttl: u8| *way.known.lock().unwrap() = Known { ttl, at: Some(boottime()), failed: 0 };
+        let ttl = || { let known = way.known.lock().unwrap(); known.at.map(|_| known.ttl) };
+        known(12);
+        way.told(12, counted, Fate::Unanswered);
+        way.told(12, counted, Fate::Answered);
+        way.told(12, counted, Fate::Unanswered);
         assert_eq!(ttl(), Some(12), "not two in a row");
         for _ in 0..5 {
-            way.told(12, 2, Ok(false)); // a burst's are one
+            way.told(12, counted, Fate::Unanswered); // a burst's are one
         }
         assert_eq!(ttl(), Some(11));
-        way.told(11, 2, Err(()));
+        way.told(11, counted, Fate::Reached);
         assert_eq!(ttl(), Some(10));
         for t in (4..=10).rev() {
             assert_eq!(ttl(), Some(t));
-            way.told(t, 2, Ok(false));
-            way.told(t, 2, Ok(false));
+            way.told(t, counted, Fate::Unanswered);
+            way.told(t, counted, Fate::Unanswered);
         }
-        assert_eq!(way.known.lock().unwrap().hops, 0, "measured again");
+        assert_eq!(ttl(), Some(0), "none works: without one for a while");
+        known(2);
+        way.told(2, counted, Fate::Reached);
+        assert_eq!(ttl(), Some(1), "to one that is near");
+        way.told(1, counted, Fate::Reached);
+        assert_eq!(ttl(), None, "nearer than it was: counted again");
+        known(1);
+        way.told(1, Ttl::From(10), Fate::Reached);
+        assert_eq!(ttl(), Some(0), "nothing to count");
+        for t in (4..=9).rev() {
+            known(t);
+            way.told(t, counted, Fate::Reset);
+            assert_eq!(ttl(), Some(if t == 4 { 0 } else { t - 1 }), "ended for the packet: less at once, and none in the end");
+        }
         assert_eq!((middle(&[7, 8, 9, 10, 13]), middle(&[9]), middle(&[4, 5, 9, 10, 11]), middle(&[])), (Some(9), Some(9), Some(10), None));
         assert_eq!((past_filter(&[9, 10, 11, 12, 13]), past_filter(&[9, 13]), past_filter(&[])), (Some(10), Some(9), None));
+    }
+
+    const NAME: &str = "blocked-site.example.org";
+    const SERVER: &str = "10.77.4.2:443";
+    const ALL: [Mode; 5] = [Mode::Seq, Mode::Ttl, Mode::Timestamp, Mode::Ack, Mode::NoAck];
+
+    fn spoof(mode: Mode, name: &str, less: u8) -> Option<Spoof> {
+        Some(Spoof { mode, name: name.into(), http: false, ttl: Ttl::Before(less) })
+    }
+    fn http(mode: Mode, name: &str) -> Option<Spoof> {
+        Some(Spoof { http: true, ..spoof(mode, name, 2).unwrap() })
+    }
+
+    /// A connection to one of spoof.sh's servers, which says the name it was asked for.
+    async fn shake(to: &str, tricks: &Value, spoof: Option<Spoof>, hello: &str) -> io::Result<Duration> {
+        use crate::v2ray::{Outbound, Tls, Transport};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let tricks = Tricks { spoof: spoof.map(Arc::new), ..Tricks::from_settings(&json!({ "tls-tricks": tricks }), false).unwrap() };
+        let tls = Tls { server_name: NAME.into(), insecure: true, hello: crate::tls::hello(hello), tricks, ech: None, reality: None, pins: vec![] };
+        let began = Instant::now();
+        let mut io = Outbound::new(vec![to.parse().unwrap()], Some(tls), Transport::Tcp, crate::mhr::plain_dial()).open().await?;
+        let took = began.elapsed();
+        io.write_all(b"hello").await?;
+        io.flush().await?;
+        let mut said = vec![0; NAME.len()];
+        io.read_exact(&mut said).await?;
+        assert_eq!(said, NAME.as_bytes(), "the server's name");
+        Ok(took)
+    }
+
+    /// The servers of spoof.sh that no spoof, or not every one, gets on with: a config that worked without it does with it.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "service/tests/spoof.sh"]
+    async fn ends_no_connection() {
+        let (off, disorder) = (json!({}), json!({"enable-fragment": true, "fragment-method": "disorder"}));
+        for (what, to) in [("which says nothing to a fake packet", "10.77.5.2:443"), ("that resets for one", "10.77.6.2:443"), ("without timestamps", "10.77.7.2:443"),
+            ("past a filter that blocks the fake name", "10.77.8.2:443"),
+            ("next to us", "10.77.1.1:443"), ("on IPv6", "[fd77::1]:443")] {
+            for mode in ALL {
+                for made in [spoof(mode, "let-through.example.com", 2), http(mode, "let-through.example.com")] {
+                    let mut took = vec![];
+                    for n in 1..=3 {
+                        let tricks = if n == 3 { &disorder } else { &off };
+                        // where packets are lost a reset may come when nobody waits for it: known from then on
+                        let mut tries = if std::env::var_os("LOSS").is_some() { 3 } else { 1 };
+                        took.push(loop {
+                            tries -= 1;
+                            match shake(to, tricks, made.clone(), "firefox").await {
+                                Ok(took) => break took.as_millis(),
+                                Err(e) => assert!(tries > 0, "a server {what}, {mode:?}, connection {n}: {e}"),
+                            }
+                        });
+                    }
+                    println!("a server {what}, {mode:?}, HTTP {}: {took:?} ms", made.unwrap().http);
+                }
+            }
+        }
+        // a TTL with nothing counted, and one the user set, for a server nearer than that
+        for ttl in [USUAL, 5] {
+            let took = shake(SERVER, &off, Some(Spoof { ttl: Ttl::From(ttl), ..http(Mode::Ttl, "let-through.example.com").unwrap() }), "firefox").await.unwrap_or_else(|e| panic!("TTL {ttl}: {e}"));
+            println!("TTL {ttl} set, 4 hops there: {} ms", took.as_millis());
+        }
+        // many at once, as a browser opens them
+        for mode in ALL {
+            for (what, tricks) in [("", &off), (", disorder", &disorder)] {
+                let (began, all) = (Instant::now(), (0..200).map(|_| shake(SERVER, tricks, http(mode, "let-through.example.com"), "chrome")));
+                let failed: Vec<_> = futures_util::future::join_all(all).await.into_iter().filter_map(Result::err).map(|e| e.to_string()).collect();
+                println!("200 at once, {mode:?}{what}: {} ms, failed {failed:?}", began.elapsed().as_millis());
+                assert!(failed.is_empty());
+            }
+        }
+    }
+
+    /// LOSS= percent on the way: nearly all connections are made, each packet that is lost sent again.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "service/tests/spoof.sh"]
+    async fn on_a_line_that_loses() {
+        for (what, tricks) in [("", json!({})), (", disorder", json!({"enable-fragment": true, "fragment-method": "disorder"}))] {
+            for mode in ALL {
+                let all = (0..150).map(|_| shake(SERVER, &tricks, http(mode, "let-through.example.com"), "chrome"));
+                let made = futures_util::future::join_all(all).await;
+                let why: std::collections::BTreeSet<_> = made.iter().filter_map(|r| r.as_ref().err().map(|e| e.to_string())).collect();
+                let good = made.iter().filter(|r| r.is_ok()).count();
+                println!("{mode:?}{what}: {good} of 150 {why:?}");
+                assert!(good >= 142, "{mode:?}{what}");
+            }
+        }
+    }
+
+    /// What dials by itself has the spoof too: each hello gets past the filter to a server that is no server of theirs.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "service/tests/spoof.sh"]
+    async fn before_every_tls() {
+        let to: SocketAddr = SERVER.parse().unwrap();
+        crate::dns::set(&json!({"hosts": [[NAME, "10.77.4.2"]]}));
+        for mode in MODES {
+            for tricks in [json!({}), json!({"enable-fragment": true, "fragment-method": "disorder"}), json!({"enable-fragment": true, "fragment-size": "10-30", "fragment-sleep": "1-2"})] {
+                for on in [true, false] {
+                    let s = json!({"spoof": {"enabled": on, "mode": mode, "domain": "let-through.example.com", "http": true}, "tls-tricks": tricks});
+                    let (tricks, hello) = (Tricks::from_settings(&s, false).unwrap(), crate::tls::hello("chrome"));
+                    if !on && !tricks.is_off() {
+                        continue;
+                    }
+                    let what = format!("{mode}, {tricks:?}");
+                    let stealth = again(|| async { crate::tunsafe::open(crate::mhr::plain_dial()(to).await?, Some((NAME, hello)), &tricks).await }).await;
+                    assert_eq!(stealth.is_ok(), on, "Proton's Stealth, {what}: {:?}", stealth.err());
+                    let private = btls::ec::EcKey::generate(&btls::ec::EcGroup::from_curve_name(btls::nid::Nid::X9_62_PRIME256V1).unwrap()).unwrap().private_key_to_der().unwrap();
+                    let keys = crate::masque::Keys { private, edge_key: vec![], v4: String::new(), v6: String::new(), edge_v4: String::new(), edge_v6: String::new(), edge_h2: String::new() };
+                    let masque = again(|| async { crate::masque::connect_h2(crate::mhr::plain_dial()(to).await.unwrap(), &keys, NAME, hello, true, &tricks, None).await.map(|_| ()) }).await.unwrap_err();
+                    // past its TLS, to a server that has no HTTP/2
+                    assert_eq!(!masque.contains("TLS"), on, "MASQUE, {what}: {masque}");
+                    let api = crate::https::request("GET", &format!("https://{NAME}/"), &[], None, Duration::from_secs(9), hello, &tricks).await.unwrap_err();
+                    assert_eq!(api.to_lowercase().contains("certificate"), on, "WARP's API, {what}: {api}");
+                }
+            }
+        }
+    }
+
+    /// A config alone, one behind the Fragment hop, which cuts nothing here, and the profile Fragment, whose sites get none.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "service/tests/spoof.sh"]
+    async fn through_chains() {
+        use crate::chain::{Chain, Plan};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let config = json!({"outbounds": [{"type": "trojan", "server": "10.77.4.2", "server_port": 443, "password": "p", "tls": {"enabled": true, "server_name": NAME, "insecure": true}}]}).to_string();
+        for (mode, on) in MODES.into_iter().map(|m| (m, true)).chain([("seq", false)]) {
+            let spoof = json!({"enabled": on, "mode": mode, "domain": "let-through.example.com", "http": true});
+            let cut = json!({"fragment-size": "3000"});
+            for (what, settings, config) in [
+                ("alone", json!({"spoof": spoof, "tls-tricks": {}}), config.as_str()),
+                ("behind Fragment", json!({"spoof": spoof, "tls-tricks": cut, "chain-status": "unblocker", "unblocker": {"mode": "fragment"}}), &config),
+                ("Fragment itself", json!({"spoof": spoof, "tls-tricks": cut, "builtin-profile": "fragment"}), ""),
+                ("Fragment itself, disorder", json!({"tls-tricks": {"fragment-method": "disorder"}, "builtin-profile": "fragment"}), ""),
+            ] {
+                let plan = if what == "behind Fragment" { Plan::new(&settings, config).unwrap() } else { Plan::single(&settings, config) };
+                let chain = Chain::open(&plan, crate::dns::Ways::plain(), std::path::Path::new(""), crate::chain::quiet()).await.unwrap();
+                let (mut ours, theirs) = tokio::io::duplex(1 << 16);
+                let exit = chain.exit.clone();
+                let going = tokio::spawn(async move { exit.tcp(theirs, SERVER.parse().unwrap()).await });
+                let said = if what.starts_with("Fragment itself") {
+                    // an app's own TLS
+                    crate::tls::connect_unverified(ours, NAME, crate::tls::hello("chrome")).await.is_ok()
+                } else {
+                    let mut said = vec![0; NAME.len()];
+                    ours.write_all(b"hello").await.unwrap();
+                    ours.read_exact(&mut said).await.is_ok() && said == NAME.as_bytes()
+                };
+                going.abort();
+                assert_eq!(said, on && what != "Fragment itself" || what.ends_with("disorder"), "{mode}, {what}, the spoof on: {on}");
+            }
+        }
     }
 
     /// Through the filter of service/tests/spoof.sh, which lets only let-through.example.com by, to a server four hops away.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "service/tests/spoof.sh"]
     async fn past_a_filter() {
-        use crate::v2ray::{Outbound, Tls, Transport};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        const NAME: &str = "blocked-site.example.org";
-        let to: SocketAddr = "10.77.4.2:443".parse().unwrap();
-        let shake = |tricks: Value, spoof: Option<Spoof>, hello: &'static str| async move {
-            let tricks = Tricks { spoof: spoof.map(Arc::new), ..Tricks::from_settings(&json!({ "tls-tricks": tricks }), false).unwrap() };
-            let tls = Tls { server_name: NAME.into(), insecure: true, hello: crate::tls::hello(hello), tricks, ech: None, reality: None, pins: vec![] };
-            let began = Instant::now();
-            let mut io = Outbound::new(vec![to], Some(tls), Transport::Tcp, crate::mhr::plain_dial()).open().await?;
-            let took = began.elapsed();
-            io.write_all(b"hello").await?;
-            io.flush().await?;
-            let mut said = vec![0; NAME.len()];
-            io.read_exact(&mut said).await?;
-            assert_eq!(said, NAME.as_bytes(), "the server's name");
-            Ok::<_, io::Error>(took)
-        };
-        let spoof = |mode: Mode, name: &str, less: u8| Some(Spoof { mode, name: name.into(), http: false, ip: None, ttl: None, less });
-        let http = |mode: Mode, name: &str| Some(Spoof { http: true, ..spoof(mode, name, 2).unwrap() });
+        let shake = |tricks: Value, spoof: Option<Spoof>, hello: &'static str| async move { shake(SERVER, &tricks, spoof, hello).await };
         let off = json!({});
         let plain = shake(off.clone(), None, "chrome").await;
         assert!(plain.is_err(), "the filter let it through");
         for mode in [Mode::Seq, Mode::Timestamp, Mode::Ack, Mode::NoAck] {
             assert!(shake(off.clone(), spoof(mode, "another.example.com", 2), "chrome").await.is_err(), "{mode:?}: a fake name that is not let through");
         }
-        for mode in [Mode::Seq, Mode::Ttl] {
+        for mode in ALL {
             assert!(shake(off.clone(), http(mode, "another.example.com"), "chrome").await.is_err(), "{mode:?}: a request for a name that is not let through");
         }
         let records = json!({"enable-fragment": true, "fragment-size": "10-30", "fragment-sleep": "0"});
         let slow = json!({"enable-fragment": true, "fragment-size": "100-200", "fragment-sleep": "2-5"});
         let both = json!({"enable-fragment": true, "fragment-method": "sni", "enable-segment-fragment": true, "segment-packets": "1-3", "segment-size": "50-100", "segment-sleep": "1"});
+        let disorder = json!({"enable-fragment": true, "fragment-method": "disorder"});
+        // the real name alone, its second half first
+        let hellos = std::env::var("HELLO").map_or_else(|_| vec!["chrome", "firefox", "hellochrome_120"], |h| vec![&*h.leak()]);
+        for &hello in &hellos {
+            let took = shake(disorder.clone(), None, hello).await.unwrap_or_else(|e| panic!("{hello}, disorder alone: {e}"));
+            println!("{hello}, disorder alone: {} ms", took.as_millis());
+        }
         let long = format!("{}.let-through.example.com", "long".repeat(10));
-        for hello in ["chrome", "firefox", "hellochrome_120"] {
-            for (what, tricks) in [("", &off), (", records", &records), (", slow records", &slow), (", SNI cut and segments", &both)] {
+        for hello in hellos {
+            for (what, tricks) in [("", &off), (", records", &records), (", slow records", &slow), (", SNI cut and segments", &both), (", disorder", &disorder)] {
                 for (way, spoof) in [
                     ("seq", spoof(Mode::Seq, "let-through.example.com", 2)), ("timestamp", spoof(Mode::Timestamp, "let-through.example.com", 2)),
                     ("ack", spoof(Mode::Ack, "let-through.example.com", 2)), ("no ack", spoof(Mode::NoAck, "let-through.example.com", 2)),
                     ("ttl", spoof(Mode::Ttl, "let-through.example.com", 2)), ("ttl, one hop", spoof(Mode::Ttl, "let-through.example.com", 1)), ("ttl, a long name", spoof(Mode::Ttl, &long, 2)),
                     ("seq, HTTP", http(Mode::Seq, "let-through.example.com")), ("ttl, HTTP", http(Mode::Ttl, "let-through.example.com")), ("ttl, HTTP for a long name", http(Mode::Ttl, &long)),
+                    ("timestamp, HTTP", http(Mode::Timestamp, "let-through.example.com")), ("ack, HTTP", http(Mode::Ack, "let-through.example.com")), ("no ack, HTTP", http(Mode::NoAck, "let-through.example.com")),
                 ] {
                     let took = shake(tricks.clone(), spoof, hello).await.unwrap_or_else(|e| panic!("{hello}{what}, {way}: {e}"));
                     println!("{hello}{what}, {way}: {} ms", took.as_millis());
                 }
             }
         }
-        let known = WAYS.lock().unwrap().values().next().unwrap().clone();
-        assert_eq!(known.known.lock().unwrap().hops, 4);
-        // measured too far: it says so, and the next ones go a hop less until it is right
-        known.known.lock().unwrap().hops = 6;
-        let mut said = vec![];
-        for _ in 0..3 {
-            said.push(shake(off.clone(), spoof(Mode::Ttl, "let-through.example.com", 1), "firefox").await.map_err(|e| e.to_string()));
+        let known = |made: &Option<Spoof>| way(("10.77.1.2:1".parse().unwrap(), "10.77.4.2:443".parse().unwrap()), made.as_ref().unwrap());
+        assert_eq!(known(&spoof(Mode::Ttl, "let-through.example.com", 1)).known.lock().unwrap().ttl, 3);
+        // measured too far: the connection is made again, a hop less each time, until it is right
+        for (hops, made) in [5, 6, 9].into_iter().flat_map(|hops| [(hops, spoof(Mode::Ttl, "let-through.example.com", 1)), (hops, Some(Spoof { ttl: Ttl::Before(1), ..http(Mode::Ttl, "let-through.example.com").unwrap() }))]) {
+            let known = known(&made);
+            *known.known.lock().unwrap() = Known { ttl: hops - 1, at: Some(boottime()), failed: 0 };
+            let took = shake(off.clone(), made, "firefox").await.unwrap_or_else(|e| panic!("{hops} hops measured, 4 there: {e}"));
+            println!("{hops} hops measured, 4 there: {} ms", took.as_millis());
+            assert_eq!(known.known.lock().unwrap().ttl, 3);
         }
-        assert!(said[0].as_ref().unwrap_err().contains("TTL 5 is too high") && said[1].as_ref().unwrap_err().contains("TTL 4 is too high"), "{said:?}");
-        assert!(said[2].is_ok(), "{said:?}");
-        let set = shake(off.clone(), Some(Spoof { ttl: Some(9), ..spoof(Mode::Ttl, "let-through.example.com", 2).unwrap() }), "firefox").await.unwrap_err().to_string();
+        let set = shake(off.clone(), Some(Spoof { ttl: Ttl::Only(9), ..spoof(Mode::Ttl, "let-through.example.com", 2).unwrap() }), "firefox").await.unwrap_err().to_string();
         assert!(set.contains("TTL 9 is too high"), "{set}");
     }
 
@@ -969,8 +1333,8 @@ mod tests {
         let on = MODES.contains(&mode);
         json!({
             "tls-tricks": {"enable-fragment": mode == "fragment"},
-            "spoof": {"enabled": on, "mode": mode, "domain": FAKE, "http": http, "ip": "", "ttl": ttl}, "remote-dns-address": "local", "direct-dns-address": "local",
-            "region": "ir", "argo": {"network": "public", "protocol": "B", "spoof": on},
+            "spoof": {"enabled": on, "mode": mode, "domain": FAKE, "http": http, "ttl": ttl}, "remote-dns-address": "local", "direct-dns-address": "local",
+            "region": "ir", "argo": {"network": "public", "protocol": "B"},
         })
     }
 
@@ -978,7 +1342,7 @@ mod tests {
     fn ways() -> Vec<String> {
         // SAFETY: only reads the process's own user
         let root = unsafe { libc::geteuid() } == 0;
-        std::env::var("WAYS").map_or_else(|_| MODES.into_iter().chain(["seq-http", "ttl-http"]).filter(|m| root || m.starts_with("ttl")).map(str::to_string).collect(), |w| w.split(',').map(str::to_string).collect())
+        std::env::var("WAYS").map_or_else(|_| MODES.iter().flat_map(|m| [m.to_string(), format!("{m}-http")]).filter(|m| root || m.starts_with("ttl")).collect(), |w| w.split(',').map(str::to_string).collect())
     }
 
     /// Each way on this network, past a VPN that runs; as root, or only the ttl way is there. For each, a site that opens

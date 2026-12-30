@@ -31,10 +31,11 @@ async fn open(settings: &Value, entry: &Value, content: String) -> Result<String
         }
         let (began, (ours, theirs)) = (Instant::now(), tokio::io::duplex(64 << 10));
         let carried = chain.exit.tcp(theirs, "1.1.1.1:443".parse().unwrap());
-        let asked = https::get_on(ours, SITE, tls::hello("chrome"));
+        let (ten, once) = (Duration::from_secs(10), Default::default());
+        let asked = https::delay_on(ours, SITE, tls::hello("chrome"), (ten, ten), &once);
         let answered = async { tokio::select! { biased; Err(e) = carried => Err(e.to_string()), r = asked => r } };
-        match tokio::time::timeout(Duration::from_secs(10), answered).await {
-            Ok(Ok(status)) => says += &format!(" {status} in {} ms,", began.elapsed().as_millis()),
+        match tokio::time::timeout(2 * ten, answered).await {
+            Ok(Ok(delay)) => says += &format!(" {} ms (with its handshakes {}),", delay.as_millis(), began.elapsed().as_millis()),
             Ok(Err(e)) => says += &format!(" failed ({e}),"),
             Err(_) => says += " unanswered,",
         }

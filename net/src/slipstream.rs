@@ -301,12 +301,12 @@ impl Tunnel {
                     break;
                 }
             }
-            self.ways.ask(|id| self.config.wire.question(id, &[], &packet));
+            self.ways.ask(|id| self.config.wire.question(id, &[], &packet, false));
             self.asked = now;
             self.last.clone_from(&packet);
         }
         // a silent resolver is asked with what the server has already: only whether it answers counts
-        self.ways.probe(|id| self.config.wire.question(id, &[], &self.last));
+        self.ways.probe(|id| self.config.wire.question(id, &[], &self.last, false));
         self.events();
     }
 

@@ -179,7 +179,7 @@ pub fn plan(start: &AdminBgStartRequest) -> Result<Plan, String> {
                 _ => single()?,
             }
         }
-        "psiphon" | "tor" => connections(Some(Proxy::Chain(jiyu_net::chain::Plan::single(&s, &start.config_content))))?,
+        "psiphon" | "tor" | "auto" => connections(Some(Proxy::Chain(jiyu_net::chain::Plan::single(&s, &start.config_content))))?,
         "fragment" => connections(Some(Proxy::Fragment(jiyu_net::fragment::Tricks::from_settings(&s, true)?)))?,
         "argo" => connections(Some(Proxy::Argo(jiyu_net::argo::Options::from_settings(&s)?)))?,
         "proton" => proton(&s)?,

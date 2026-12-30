@@ -333,13 +333,14 @@ impl Relay {
     }
 
     /// TCP and TLS to the front as a Google name, its certificate checked; `http1`: offering only HTTP/1.1.
-    async fn connect(&self, http1: bool) -> Result<crate::tls::TlsStream<crate::fragment::Masked<Roaming>>, Failure> {
+    async fn connect(&self, http1: bool) -> Result<crate::tls::TlsStream<crate::fragment::Masked<crate::spoof::Spoofed<Roaming>>>, Failure> {
         let front = self.front().await.map_err(Failure::Front)?;
         let name = self.server_name().to_string();
-        let tcp = (self.dial)(front).await.map_err(|e| Failure::Front(format!("dial the Google front {front}: {e}")))?;
-        let io = self.options.tricks.wrap(tcp);
-        let tls = if http1 { crate::tls::connect_http1(io, &name, self.options.hello).await } else { crate::tls::connect(io, &name, self.options.hello).await };
-        tls.map_err(|e| Failure::Front(format!("TLS with the Google front {front} as {name}: {e}")))
+        let tls = crate::spoof::again(|| async {
+            let io = self.options.tricks.begin((self.dial)(front).await?, self.options.hello).await?;
+            if http1 { crate::tls::connect_http1(io, &name, self.options.hello).await } else { crate::tls::connect(io, &name, self.options.hello).await }
+        });
+        tls.await.map_err(|e| Failure::Front(format!("TLS with the Google front {front} as {name}: {e}")))
     }
 
     async fn h2(&self) -> Result<H2, Failure> {

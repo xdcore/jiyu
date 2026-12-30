@@ -107,6 +107,7 @@ fn planned(ui: &AppWindow, bank: &Bank) -> Result<Scan, String> {
             let text = std::fs::read(file.trim()).map_err(|e| if file.is_empty() { "Choose a file first.".into() } else { format!("{file}: {e}") })?;
             (Targets::parse(&String::from_utf8_lossy(&text)), u64::MAX, 2)
         }
+        3 => (Targets::resolvers(), u64::MAX, 1),
         // a list is asked twice: one of its own lost on the way would be missed
         _ => (Targets::parse(&ui.get_dnstt_addresses()), u64::MAX, 2),
     };

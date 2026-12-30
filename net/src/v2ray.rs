@@ -236,8 +236,9 @@ impl Outbound {
     }
 
     async fn base_once(&self, alpn: Option<&[u8]>, direct: Option<&Direct>) -> io::Result<Stream> {
-        let mut failed = other("the server has no address");
-        for &address in &self.addresses {
+        let (mut failed, mut at, mut again) = (other("the server has no address"), 0, 0);
+        while let Some(&address) = self.addresses.get(at) {
+            at += 1;
             let tcp = match (self.dial)(address).await {
                 Ok(tcp) => tcp.roams(),
                 Err(e) => {
@@ -250,18 +251,17 @@ impl Outbound {
                 return Ok(if self.transport == Transport::Tcp { Box::new(tcp) } else { Box::new(Batched::new(tcp)) });
             };
             // above the tricks: they still see a write for each flush
-            let tcp = match tls.tricks.begin(tcp, tls.hello).await {
-                Ok(tcp) => Batched::new(tcp),
-                Err(e) => {
-                    failed = e;
-                    continue;
-                }
-            };
-            match (tls.connect(tcp, alpn).await, direct) {
+            let made = async { tls.connect(Batched::new(tls.tricks.begin(tcp, tls.hello).await?), alpn).await };
+            match (made.await, direct) {
                 (Ok(tls), None) => return Ok(Box::new(tls)),
                 (Ok(tls), Some(_)) if tls.ssl().version2() != Some(btls::ssl::SslVersion::TLS1_3) => return Err(other("VLESS: Vision needs TLS 1.3, which the server does not have")),
                 (Ok(tls), Some(direct)) => return Ok(Box::new(Pierced { tls, direct: direct.clone() })),
-                (Err(e), _) => failed = e,
+                (Err(e), _) => {
+                    if crate::spoof::failed(&e) && again < crate::spoof::AGAIN {
+                        (at, again) = (at - 1, again + 1);
+                    }
+                    failed = e;
+                }
             }
         }
         Err(failed)

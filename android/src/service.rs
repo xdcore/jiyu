@@ -31,6 +31,11 @@ pub extern "system" fn Java_com_hiddify_hiddify_JiyuVpn_sampleTraffic<'a>(
     env.with_env(|env| JString::from_str(env, text)).resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_hiddify_hiddify_JiyuVpn_wake<'a>(_env: EnvUnowned<'a>, _class: jni::objects::JClass<'a>) {
+    crate::activity::wake();
+}
+
 fn connection_owner(env: &Env<'_>, service: &JObject<'_>) -> jni::errors::Result<routing::Owner> {
     let vm = env.get_java_vm()?;
     let service = env.new_global_ref(service)?;
@@ -80,7 +85,7 @@ pub extern "system" fn Java_com_hiddify_hiddify_JiyuVpn_runTunnel<'a>(
             if profile.is_empty() {
                 jiyu_net::chain::supported(imported, &settings)?;
             }
-            if !jiyu_net::chain::active(&settings) && matches!(profile, "psiphon" | "tor") && matches!(routing.remote_dns.server().kind,
+            if !jiyu_net::chain::active(&settings) && matches!(profile, "psiphon" | "tor" | "auto") && matches!(routing.remote_dns.server().kind,
                 jiyu_net::dns::Kind::Quic | jiyu_net::dns::Kind::Http3(_)) {
                 return Err("This profile carries DNS over TCP. Choose tcp://, tls:// or https:// for Remote DNS.".into());
             }
@@ -97,6 +102,11 @@ pub extern "system" fn Java_com_hiddify_hiddify_JiyuVpn_runTunnel<'a>(
                 .map_err(|_| "Cannot start the VPN runtime.")?;
             let result = runtime.block_on(async {
                 let cancel = unsafe { AsyncFd::register(control) }.map_err(|_| "Cannot monitor VPN cancellation.")?;
+                if settings["rule-update"] != false {
+                    let used = settings["route-rule"]["rules"].as_array().into_iter().flatten().flat_map(|rule| rule["rule_set"].as_array().into_iter().flatten());
+                    let urls: Vec<String> = used.filter_map(Value::as_str).map(str::to_string).collect();
+                    tokio::spawn(crate::rules::keep_new(data.into(), data.join("rule-sets"), move || urls.clone()));
+                }
                 if settings["inbound-mode"] == "router" {
                     return Err("Router mode requires Linux gateway access.".into());
                 }
@@ -105,7 +115,7 @@ pub extern "system" fn Java_com_hiddify_hiddify_JiyuVpn_runTunnel<'a>(
                 if proxy_only && listeners.is_empty() { return Err("Enable a local or LAN proxy port".into()); }
                 let fake_ip_tunnel = settings["enable-fake-dns"] == true && matches!(profile, "warp" | "warp_masque" | "proton");
                 // an imported config is the shared chain's, whatever its protocol, and so are Psiphon and Tor
-                if !listeners.is_empty() || fake_ip_tunnel || matches!(profile, "" | "psiphon" | "tor") {
+                if !listeners.is_empty() || fake_ip_tunnel || matches!(profile, "" | "psiphon" | "tor" | "auto") {
                     let chain = if jiyu_net::chain::active(&settings) {
                         Some(jiyu_net::chain::Plan::new(&settings, settings["selected-config"].as_str().unwrap_or(""))?)
                     } else if profile == "mhr" {

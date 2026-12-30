@@ -4,38 +4,89 @@
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use std::time::Duration;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 /// The largest answer read
 const MAX_BODY: usize = 64 << 20;
 
 /// Sends `method` to `url` (https only) with `headers` and `body` in `hello`'s TLS, with `tricks`'
-/// fragments; the status and the body, or why not, all within `timeout`.
+/// fragments and spoof; the status and the body, or why not, all within `timeout`.
 pub async fn request(
     method: &str,
     url: &str,
     headers: &[(&str, String)],
     body: Option<Vec<u8>>,
     timeout: Duration,
-    hello: &crate::tls::Hello,
+    hello: &'static crate::tls::Hello,
     tricks: &crate::fragment::Tricks,
 ) -> Result<(u16, Vec<u8>), String> {
     tokio::time::timeout(timeout, send(method, url, headers, body, hello, tricks)).await.map_err(|_| format!("{url}: no answer in {} s", timeout.as_secs()))?
 }
 
-/// Sends a GET over an already connected byte stream with the same TLS and HTTP
-/// handling as a normal request. The caller selects the destination and deadline.
-pub async fn get_on<S>(stream: S, url: &str, hello: &crate::tls::Hello) -> Result<u16, String>
+/// How long `url` takes to answer on a stream that is connected to its host: a HEAD on a connection that is up, as Hiddify's and
+/// Clash's unified delay, so neither the way's handshakes nor TLS's count. The first request, which is answered within `first` with
+/// its TLS, brings all that up; its own time is in `once` then, and is the delay where the site closes after it or a second gets no
+/// answer within `next`.
+pub async fn delay_on<S>(stream: S, url: &str, hello: &crate::tls::Hello, (first, next): (Duration, Duration), once: &OnceLock<Duration>) -> Result<Duration, String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + std::fmt::Debug + 'static,
 {
     let (uri, host, _) = web_target(url)?;
-    let answer = if uri.scheme_str() == Some("https") {
-        exchange(stream, &uri, &host, "GET", &[], None, hello).await
-    } else {
-        exchange_plain(stream, &uri, &host, "GET", &[], None).await
+    let head = |h2| request_of(h2, &uri, &host, "HEAD", &[], None);
+    let began = async {
+        let (mut sender, h2) = if uri.scheme_str() == Some("https") {
+            let tls = crate::tls::connect(stream, &host, hello).await.map_err(|e| format!("{host}: TLS: {e}"))?;
+            let h2 = tls.ssl().selected_alpn_protocol() == Some(b"h2");
+            (Sender::on(tls, h2, &host).await?, h2)
+        } else {
+            (Sender::on(stream, false, &host).await?, false)
+        };
+        let asked = Instant::now();
+        sender.send(head(h2)?).await.map_err(|e| format!("{host}: {e}"))?;
+        Ok::<_, String>((sender, h2, asked.elapsed()))
     };
-    answer.map(|(status, _, _)| status)
+    let (mut sender, h2, took) = tokio::time::timeout(first, began).await.map_err(|_| format!("{host}: no answer in {} s", first.as_secs()))??;
+    let (_, asked) = (once.set(took), Instant::now());
+    let again = tokio::time::timeout(next, sender.send(head(h2)?)).await;
+    Ok(if matches!(again, Ok(Ok(_))) { asked.elapsed() } else { took })
+}
+
+/// An HTTP connection that requests are sent on, one after another.
+enum Sender {
+    One(hyper::client::conn::http1::SendRequest<Full<Bytes>>),
+    Two(hyper::client::conn::http2::SendRequest<Full<Bytes>>),
+}
+
+impl Sender {
+    async fn on<S>(io: S, h2: bool, host: &str) -> Result<Sender, String>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let io = TokioIo::new(io);
+        Ok(if h2 {
+            let (sender, conn) = hyper::client::conn::http2::handshake(TokioExecutor::new(), io).await.map_err(|e| format!("{host}: HTTP/2: {e}"))?;
+            tokio::spawn(conn);
+            Sender::Two(sender)
+        } else {
+            let (sender, conn) = hyper::client::conn::http1::handshake(io).await.map_err(|e| format!("{host}: HTTP/1.1: {e}"))?;
+            tokio::spawn(conn);
+            Sender::One(sender)
+        })
+    }
+
+    async fn send(&mut self, request: http::Request<Full<Bytes>>) -> hyper::Result<http::Response<hyper::body::Incoming>> {
+        match self {
+            Sender::One(s) => {
+                s.ready().await?;
+                s.send_request(request).await
+            }
+            Sender::Two(s) => {
+                s.ready().await?;
+                s.send_request(request).await
+            }
+        }
+    }
 }
 
 /// TCP to the host's addresses, IPv4 first, each given 5 s: an IPv6 route that leads nowhere (a
@@ -67,12 +118,14 @@ async fn send(
     url: &str,
     headers: &[(&str, String)],
     body: Option<Vec<u8>>,
-    hello: &crate::tls::Hello,
+    hello: &'static crate::tls::Hello,
     tricks: &crate::fragment::Tricks,
 ) -> Result<(u16, Vec<u8>), String> {
     let (uri, host, port) = target(url)?;
-    let tcp = dial(&host, port).await?;
-    exchange(tricks.wrap(tcp), &uri, &host, method, headers, body, hello).await.map(|(status, _, body)| (status, body))
+    crate::spoof::again(|| async {
+        let tcp = tricks.begin(dial(&host, port).await?, hello).await.map_err(|e| format!("{host}: {e}"))?;
+        exchange(tcp, &uri, &host, method, headers, body.clone(), hello).await.map(|(status, _, body)| (status, body))
+    }).await
 }
 
 /// An https URL's parts: the URI, its host and port.
@@ -120,14 +173,6 @@ where
     send_on_progress(tls, h2, uri, &host, method, headers, body, progress).await
 }
 
-/// Plain HTTP/1.1 on `io` (an http URL).
-pub(crate) async fn exchange_plain<S>(io: S, uri: &http::Uri, host: &str, method: &str, headers: &[(&str, String)], body: Option<Vec<u8>>) -> Result<Answer, String>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + std::fmt::Debug + 'static,
-{
-    send_on(io, false, uri, host, method, headers, body).await
-}
-
 pub(crate) async fn send_on<S>(io: S, h2: bool, uri: &http::Uri, host: &str, method: &str, headers: &[(&str, String)], body: Option<Vec<u8>>) -> Result<Answer, String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -135,34 +180,28 @@ where
     send_on_progress(io, h2, uri, host, method, headers, body, None).await
 }
 
-pub(crate) async fn send_on_progress<S>(io: S, h2: bool, uri: &http::Uri, host: &str, method: &str, headers: &[(&str, String)], body: Option<Vec<u8>>, progress: Progress<'_>) -> Result<Answer, String>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-{
-    let host = host.to_string();
-
+fn request_of(h2: bool, uri: &http::Uri, host: &str, method: &str, headers: &[(&str, String)], body: Option<Vec<u8>>) -> Result<http::Request<Full<Bytes>>, String> {
     let mut request = http::Request::builder().method(method);
     // HTTP/2 takes the authority from the URI, HTTP/1.1 from Host
     request = if h2 {
         request.uri(uri.clone())
     } else {
-        request.uri(uri.path_and_query().map_or("/", |p| p.as_str())).header(http::header::HOST, uri.authority().map_or(host.as_str(), |a| a.as_str()))
+        request.uri(uri.path_and_query().map_or("/", |p| p.as_str())).header(http::header::HOST, uri.authority().map_or(host, |a| a.as_str()))
     };
     for (name, value) in headers {
         request = request.header(*name, value);
     }
-    let request = request.body(Full::new(Bytes::from(body.unwrap_or_default()))).map_err(|e| e.to_string())?;
-    let io = TokioIo::new(io);
-    let response = if h2 {
-        let (mut sender, conn) = hyper::client::conn::http2::handshake(TokioExecutor::new(), io).await.map_err(|e| format!("{host}: HTTP/2: {e}"))?;
-        tokio::spawn(conn);
-        sender.send_request(request).await
-    } else {
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await.map_err(|e| format!("{host}: HTTP/1.1: {e}"))?;
-        tokio::spawn(conn);
-        sender.send_request(request).await
-    }
-    .map_err(|e| format!("{host}: {e}"))?;
+    request.body(Full::new(Bytes::from(body.unwrap_or_default()))).map_err(|e| e.to_string())
+}
+
+pub(crate) async fn send_on_progress<S>(io: S, h2: bool, uri: &http::Uri, host: &str, method: &str, headers: &[(&str, String)], body: Option<Vec<u8>>, progress: Progress<'_>) -> Result<Answer, String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let host = host.to_string();
+    let request = request_of(h2, uri, &host, method, headers, body)?;
+    let mut sender = Sender::on(io, h2, &host).await?;
+    let response = sender.send(request).await.map_err(|e| format!("{host}: {e}"))?;
     let status = response.status().as_u16();
     let names = response.headers().iter().filter_map(|(n, v)| Some((n.as_str().to_string(), v.to_str().ok()?.to_string()))).collect();
     let length = response.headers().get(http::header::CONTENT_LENGTH)

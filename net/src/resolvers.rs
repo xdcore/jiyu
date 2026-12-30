@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 /// Whose TXT record is asked for: over 512 bytes and under 1232, so it also shows who carries big answers.
 pub const DOMAIN: &str = "google.com";
 const IRAN: &str = include_str!("iran_ipv4.txt");
+const RESOLVERS: &str = include_str!("iran_resolvers.txt");
 /// An address no one has (TEST-NET-1): an answer from it is the network's own.
 const NOBODY: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 53);
 /// How long an answer may take: the resolver asks abroad first.
@@ -55,6 +56,11 @@ pub struct Targets {
 impl Targets {
     pub fn iran() -> Targets {
         Targets::parse(IRAN)
+    }
+
+    /// Those of Iran's addresses that others found to be resolvers.
+    pub fn resolvers() -> Targets {
+        Targets::parse(RESOLVERS)
     }
 
     /// IPv4 addresses, CIDRs and ranges (1.2.3.0-1.2.3.99, 1.2.3.0-99), however they are separated; what follows a # is a
@@ -433,6 +439,8 @@ mod tests {
     fn irans_ranges_are_all_read() {
         let t = Targets::iran();
         assert_eq!((t.total, t.skipped), (10_800_128, 0));
+        let t = Targets::resolvers();
+        assert_eq!((t.total, t.skipped), (59_812, 0));
     }
 
     #[test]

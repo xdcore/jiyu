@@ -1017,10 +1017,16 @@ async fn psiphon_chain(protocol: &str, entry: &str, tactics: Option<Value>, edge
         std::fs::write(dir.join("psiphon/tactics.json"), json!({"Tag": "lab", "Tactics": {"Parameters": parameters}}).to_string()).unwrap();
     }
     let ip = crate::psiphon::server_entries(entry)[0].ip.clone();
-    let settings = json!({"builtin-profile": "psiphon", "unblocker": {"psiphon": {"protocol": protocol, "server": ip, "edges": edges}}});
     let began = std::time::Instant::now();
     let log: crate::chain::Log = if std::env::var_os("TRACE").is_some() { Arc::new(move |_, m| println!("{:6.2} {m}", began.elapsed().as_secs_f32())) } else { crate::chain::quiet() };
-    Chain::open(&Plan::single(&settings, ""), crate::dns::Ways::plain(), &dir, log).await.unwrap_or_else(|e| panic!("{protocol}: {e}"))
+    psiphon_by(json!({"protocol": protocol, "server": ip, "edges": edges}), &dir, log).await.unwrap_or_else(|e| panic!("{protocol}: {e}"))
+}
+
+/// The tunnel that these settings of its page find; with SPOOF= a mode, past the spoof.
+async fn psiphon_by(page: Value, dir: &Path, log: crate::chain::Log) -> Result<Arc<Chain>, String> {
+    let spoof = std::env::var("SPOOF").map_or(Value::Null, |mode| json!({"enabled": true, "mode": mode, "http": true}));
+    let settings = json!({"builtin-profile": "psiphon", "unblocker": {"psiphon": page}, "spoof": spoof});
+    Chain::open(&Plan::single(&settings, ""), crate::dns::Ways::plain(), dir, log).await
 }
 
 /// Conduit: Psiphon's own server and broker, the latter behind the CDN, and volunteers' devices on Psiphon's own code, one of
@@ -1141,5 +1147,21 @@ async fn psiphon() {
         assert!(chain.exit.parts().is_some() && chain.exit.tcp_only() && !chain.exit.takes_udp(443) && chain.exit.takes_udp(udp.port()));
         datagrams(&chain.exit, SocketAddr::new(on, udp.port()), &[4, 1200, 8000], protocol).await;
         println!("{protocol}: fine");
+    }
+    // one CDN alone: a server behind it as before, and none that is behind another or that is reached straight
+    let dir = std::env::temp_dir().join(format!("jiyu-psiphon-{}", free()));
+    std::fs::create_dir_all(dir.join("psiphon")).unwrap();
+    std::fs::write(dir.join("psiphon/servers"), format!("{known}\n{fronted}")).unwrap();
+    for (cdn, server, protocol, why) in [
+        ("Akamai", "10.99.0.15", "", ""), ("Akamai", "10.99.0.15", "FRONTED-MEEK-CDN-OSSH", ""), ("", "10.99.0.11", "", ""), ("Akamai", "10.99.0.11", "", "no server behind Akamai"),
+        ("Fastly", "10.99.0.15", "", "no server behind Fastly"), ("Akamai", "10.99.0.11", "OSSH", "OSSH goes through no CDN"),
+    ] {
+        let page = json!({"cdn": cdn, "server": server, "protocol": protocol, "edges": "10.99.0.16/28"});
+        let made = tokio::time::timeout(TEN * 2, psiphon_by(page, &dir, crate::chain::quiet())).await.unwrap_or_else(|_| panic!("{cdn} {server} {protocol}: not in time"));
+        match made {
+            Ok(chain) if why.is_empty() => greeting(&chain.exit, "10.99.0.1".parse().unwrap(), cdn).await,
+            Err(e) if !why.is_empty() => assert!(e.contains(why), "{e}"),
+            made => panic!("{cdn} {server} {protocol}: {:?}, not {why:?}", made.err()),
+        }
     }
 }

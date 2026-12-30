@@ -272,7 +272,17 @@ In `service/src/wg/` and the crate `net/`, which Android shares:
   `warp://` and `masque://` links, OpenVPN
 - one config through another (`detour`), as many as there are
 - Argo with ECH, Settings > Fragment: the filter sees `cloudflare-ech.com`; alone, or with the ClientHello cut or a spoof before it
-- Argo past an SNI spoof, Settings > Spoof: SEQ, TTL, timestamp, old ACK or no ACK flag on Linux, TTL on Android
+- Every TLS over TCP past an SNI spoof, Settings > Spoof, on by default (a web request for `chatgpt.com`): your configs, Argo,
+  Psiphon, Proton's Stealth, MASQUE over HTTP/2 and MHR. SEQ, TTL, timestamp, old ACK or no ACK flag on Linux, TTL on Android
+- The ClientHello in tiny records, cut in its server name, or with that cut's halves in the wrong order (Disorder), Settings > Fragment
+
+### Auto
+
+**Built in > Auto**, which a new install starts on, is for those who do not test every way by hand: one tap. It tries WARP,
+Argo, Psiphon, Tor, the DNS tunnel and up to ten of your own configs, keeps those that open YouTube's and Telegram's servers,
+loads 1 MB through each, one at a time, and connects with the best. The next time what was good goes first. A way that dies is
+replaced under the VPN that runs. Off and on again within three minutes of a connect: it takes another.
+**Settings > General > Connect when Jiyu starts** (on Android, when the phone starts) needs no tap at all.
 
 ### URL test
 
@@ -340,11 +350,13 @@ links of its Tor are read in **Settings > DNSTT > Protocol**, and under **Mine**
 **Built in > DNSTT** connects through DNS resolvers: DNSTT, NoizDNS, VayDNS,
 MasterDNS, Slipstream and Soar, spread over 1, 8, 12 or 16 of them. Paste a link in
 **Settings > DNSTT > Protocol**, or pick the protocol and write its domain and key.
-**Resolver Bank** finds resolvers: among Iran's ranges, in a file, or in a list you
-write. MasterDNS's answers are not encrypted, and Slipstream's server is not
+**Resolver Bank** finds resolvers: among Iran's ranges, among 60,000 known ones there,
+in a file, or in a list you write. MasterDNS's answers are not encrypted, and Slipstream's server is not
 verified: only HTTPS or SSH inside them is private.
 
 ### Routing and OpenVPN
+
+The rule-set files are downloaded anew each day, through the VPN (**Settings > Routing**, on by default).
 
 Linux and Android evaluate routing rules in Rust. Linux resolves process names
 and executable paths from local sockets. Android uses the VPN connection owner's
@@ -359,7 +371,7 @@ SSH, OSSH, TLS-OSSH, Shadowsocks, QUIC and meek straight to a server, and meek t
 addresses are blocked, through a volunteer's device (Conduit) or by an address where nothing is (Conjure). What its servers
 say of the network (tactics) decides which of them come first. For the CDN the edges come from DNS, by the names the servers' entries say, and the TLS says the name
 of another site there that the filter lets through; Settings > Psiphon takes an SNI and addresses of your own instead, and scans
-a CDN's official ranges for addresses that work under that SNI. UDP goes
+a CDN's official ranges for addresses that work under that SNI, and **CDN** keeps Psiphon to one CDN alone. UDP goes
 over a channel that its servers have for it (`net/src/psiphon/udp.rs`; seven of eight tried carried it), but for QUIC, which is
 refused so that apps take TCP at once.
 
@@ -473,6 +485,7 @@ under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
 On Linux it connects through its own VPN service, JiyuAdminBG on port
 18030, beside Hiddify's. `packaging/build-deb.sh` builds the `.deb`, whose install sets the service up (apt asks for the
 password); without it, Jiyu asks for the password at the first connect.
+`packaging/build-arch.sh` then makes Arch Linux's package out of that `.deb`: `sudo pacman -U dist/jiyu-<version>-1-x86_64.pkg.tar.zst`.
 
 ```bash
 cargo build --release

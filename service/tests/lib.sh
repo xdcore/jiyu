@@ -12,6 +12,26 @@ table inet firewall {
 	}
 }
 RULES
+# SPOOF=: a mode of the spoof for every connect (examples/probe.rs), and a filter before the server that resets each TLS over TCP
+# with no web request before it
+[ -z "${SPOOF:-}" ] || $S nft -f - <<'RULES'
+table ip spoofed {
+	set ok { type ipv4_addr . inet_service . inet_service; flags dynamic, timeout; timeout 1h; }
+	counter after { }
+	counter without { }
+	chain input {
+		type filter hook input priority -5; policy accept;
+		iifname "v1" meta l4proto tcp @ih,0,40 0x474554202f add @ok { ip saddr . tcp sport . tcp dport } accept
+		iifname "v1" meta l4proto tcp @ih,0,24 0x160301 ip saddr . tcp sport . tcp dport @ok counter name "after" accept
+		iifname "v1" meta l4proto tcp @ih,0,24 0x160301 counter name "without" reject with tcp reset
+	}
+}
+RULES
+spoofed() { # at the end: every TLS had one
+  [ -n "${SPOOF:-}" ] || return 0
+  $S nft list counters table ip spoofed | tr -d '\n\t' >"$work/spoofed"; echo "the spoof's filter: $(cat "$work/spoofed")"
+  check "every TLS came after the spoof's request" "grep -q 'after {[ ]*packets [1-9]' $work/spoofed && grep -q 'without {[ ]*packets 0 ' $work/spoofed"
+}
 check() {
   if sh -c "$2" >/dev/null 2>&1; then echo "ok   $1"; else echo "FAIL $1"; fails=$((fails + 1)); fi
 }

@@ -201,6 +201,7 @@ for way in ${WAYS:-$all}; do
   check "a blocked name refused" 'dig +tries=1 +time=3 @172.19.0.53 blocked.test | grep -q REFUSED'
   check "twenty downloads at once, whole" "for i in \$(seq 20); do curl -s -m 30 http://203.0.113.80:8080/random -o '$work/d'\$i & done; wait; for i in \$(seq 20); do cmp '$work/d'\$i '$work/www/random' || exit 1; done"
   check "ten uploads at once, whole" "want=\"3000000 \$(python3 -I -c 'import sys, zlib; print(zlib.crc32(open(sys.argv[1], \"rb\").read()))' '$work/www/random')\"; for i in \$(seq 10); do curl -s -m 30 -H 'Expect:' -T '$work/www/random' http://203.0.113.80:8081/check -o '$work/u'\$i & done; wait; for i in \$(seq 10); do [ \"\$(cat '$work/u'\$i)\" = \"\$want\" ] || exit 1; done"
+  check "a ping is refused at once" 'ping -c 1 -W 8 203.0.113.80 2>&1 | grep -q "Packet filtered"'
   check "a closed port ends the connection" 'timeout 5 sh -c "! curl -s http://203.0.113.80:9/"'
   rm -f "$work/slow"
   curl -s --limit-rate 30k -o "$work/slow" http://203.0.113.80:8080/big &
@@ -219,6 +220,7 @@ for way in ${WAYS:-$all}; do
   check "the TUN gone" '! ip link show tun-jiyu'
 done
 
+spoofed
 kill $svc 2>/dev/null || true
 wait $svc 2>/dev/null || true
 echo "--- service log"

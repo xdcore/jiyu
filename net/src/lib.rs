@@ -3,6 +3,7 @@
 pub mod acks;
 mod anytls;
 pub mod argo;
+pub mod auto;
 pub mod awg;
 mod blake3;
 mod cbor;
@@ -29,6 +30,7 @@ pub mod noise;
 pub mod offload;
 pub mod openvpn;
 pub mod packet;
+pub mod ping;
 pub mod pool;
 pub mod proton;
 pub mod psiphon;

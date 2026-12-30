@@ -251,8 +251,8 @@ mod tests {
         futures_util::future::join_all(all.into_iter().map(|own| async move {
             let up = open(own.clone(), &fresh()).await.unwrap();
             let (mut app, ours) = tokio::io::duplex(1 << 16);
-            let exit = up.exit().clone();
-            tokio::spawn(async move { exit.tcp(ours, echo).await });
+            let (exit, by) = (up.exit().clone(), own["bridge"].clone());
+            tokio::spawn(async move { println!("{by} ended: {:?}", exit.tcp(ours, echo).await) });
             for quiet in [0, 80] {
                 tokio::time::sleep(quiet * SECOND).await;
                 app.write_all(b"still there?").await.unwrap();

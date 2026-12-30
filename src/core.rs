@@ -99,6 +99,12 @@ async fn install_service() -> Result<(), String> {
     }
 }
 
+/// What the profile Auto tries while a connect of the service's is under way; "" for the others.
+pub async fn says() -> String {
+    let Ok((channel, secret)) = service().await else { return String::new() };
+    HiddifyAdminBgClient::with_interceptor(channel, secret).status(hcommon::Empty {}).await.map(|r| r.into_inner().says).unwrap_or_default()
+}
+
 /// The delay in ms the service's own test has (its rpc Test), for what this process may not open; `server`: of that
 /// Argo server alone.
 pub async fn service_delay(settings: &serde_json::Value, config: &str, server: &str) -> Result<u64, String> {

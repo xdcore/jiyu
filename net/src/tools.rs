@@ -209,30 +209,14 @@ async fn http(target: &str, live: Option<Dial>, ways: Ways, settings: &Value, da
     Ok(lines.join("\n"))
 }
 
-/// The kernel's own socket for pings, which needs no root: it numbers them, and gives back the answers to them alone.
-fn echoes(v4: bool, device: Option<String>) -> std::io::Result<tokio::net::UdpSocket> {
-    use std::os::fd::FromRawFd;
-    let (family, protocol) = if v4 { (libc::AF_INET, libc::IPPROTO_ICMP) } else { (libc::AF_INET6, libc::IPPROTO_ICMPV6) };
-    // SAFETY: a new socket, ours alone; what a UDP one does in std does here too
-    let socket = unsafe {
-        let fd = libc::socket(family, libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, protocol);
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        std::net::UdpSocket::from_raw_fd(fd)
-    };
-    let socket = tokio::net::UdpSocket::from_std(socket)?;
-    if let Some(device) = device {
-        let _ = socket.bind_device(Some(device.as_bytes()));
-    }
-    Ok(socket)
-}
-
 async fn ping(target: &str, through: bool, ways: Ways, settings: &Value) -> Result<String, String> {
     let (host, _) = place(target)?;
     let ip = if through { dns::system(&host, 0).await.map_err(|e| format!("{host}: {e}"))?.into_iter().map(|a| a.ip()).min_by_key(IpAddr::is_ipv6) } else { addresses(&host, &ways, settings).await?.into_iter().next() };
     let ip = ip.ok_or_else(|| format!("{host}: no address"))?;
-    let socket = echoes(ip.is_ipv4(), if through { None } else { crate::argo::default_interface() }).map_err(|e| format!("This system lets no app ping: {e}"))?;
+    let socket = crate::ping::socket(ip.is_ipv4()).map_err(|e| format!("This system lets no app ping: {e}"))?;
+    if !through && let Some(device) = crate::argo::default_interface() {
+        let _ = socket.bind_device(Some(device.as_bytes()));
+    }
     socket.connect((ip, 0)).await.map_err(|e| format!("{ip}: {e}"))?;
     let (mut lines, mut times) = (vec![format!("{host} ({ip})")], vec![]);
     for n in 1..=PINGS {
@@ -263,7 +247,7 @@ async fn ping(target: &str, through: bool, ways: Ways, settings: &Value) -> Resu
         }
     }
     if times.is_empty() {
-        lines.push(if through { "No answer: most protocols carry no ping, WireGuard and WARP do.".into() } else { "No answer: it is not reached, or it answers no pings.".into() });
+        lines.push(if through { "No answer: most protocols carry no ping, WireGuard, WARP and Proton do.".into() } else { "No answer: it is not reached, or it answers no pings.".into() });
         return Err(lines.join("\n"));
     }
     lines.push(format!("{} of {PINGS} answered, {:.1} ms on average", times.len(), times.iter().sum::<f64>() / times.len() as f64));

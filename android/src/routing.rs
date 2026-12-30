@@ -88,6 +88,17 @@ impl Routing {
         self.match_rule(tcp, ([127, 0, 0, 1], 0).into(), destination, name, "", &[], false, true)
     }
 
+    /// The name an address was looked up as, while it is known; else none.
+    fn name_of(&self, to: SocketAddr) -> String {
+        let resolved = self.resolved.lock().unwrap();
+        resolved.get(&to.ip()).filter(|entry| entry.until > Instant::now()).and_then(|entry| entry.name.clone()).unwrap_or_default()
+    }
+
+    /// What the rules say of a ping, or of what else is neither TCP nor UDP.
+    pub(crate) fn ping(&self, src: SocketAddr, dst: SocketAddr) -> Action {
+        self.matcher.ping(src, self.destination(dst), &self.name_of(dst))
+    }
+
     pub(crate) fn flow(
         &self,
         tcp: bool,
@@ -97,19 +108,11 @@ impl Routing {
         payload: &[u8],
         final_match: bool,
     ) -> Action {
-        let known = self
-            .resolved
-            .lock()
-            .unwrap()
-            .get(&dst.ip())
-            .and_then(|entry| {
-                (entry.until > Instant::now()).then(|| entry.name.clone()).flatten()
-            });
         self.match_rule(
             tcp,
             src,
             self.destination(dst),
-            known.as_deref().unwrap_or(""),
+            &self.name_of(dst),
             packages,
             payload,
             false,

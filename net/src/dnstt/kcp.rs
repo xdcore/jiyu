@@ -56,6 +56,9 @@ pub struct Kcp {
     pub forgotten: bool,
     /// when the server last acknowledged something new, or had all
     pub moved: Instant,
+    /// the other way round each time the data of the last packet goes: a filter that dropped it for a word in its letters
+    /// is to see others
+    pub turn: bool,
 }
 
 /// a after b, on a counter that comes round again
@@ -68,7 +71,7 @@ impl Kcp {
     pub fn new(conversation: u32, mtu: usize) -> Kcp {
         Kcp {
             conversation, most: mtu - HEADER, start: Instant::now(), queue: VecDeque::new(), window: VecDeque::new(), next: 0, theirs: 32,
-            srtt: 0, variation: 0, rto: 1000, came: BTreeMap::new(), expected: 0, acks: Vec::new(), tell: false, again: 0, latest: 0, #[cfg(test)] counts: [0; 3], moved: Instant::now(), had: (0, Instant::now()), forgotten: false,
+            srtt: 0, variation: 0, rto: 1000, came: BTreeMap::new(), expected: 0, acks: Vec::new(), tell: false, again: 0, latest: 0, #[cfg(test)] counts: [0; 3], moved: Instant::now(), turn: false, had: (0, Instant::now()), forgotten: false,
         }
     }
 
@@ -200,6 +203,9 @@ impl Kcp {
     pub fn packet(&mut self, ahead: u32) -> Vec<u8> {
         let (now, mtu) = (self.now(), self.most + HEADER);
         let mut out = Vec::with_capacity(mtu);
+        // with no data each time, too: the word may be in what all packets begin with
+        self.turn = !self.turn;
+        let mut turn = None;
         let (conversation, expected, room) = (self.conversation, self.expected, (ahead + self.came.len() as u32).min(RECEIVE) as u16);
         let mut segment = |command: u8, timestamp: u32, number: u32, data: &[u8]| {
             if out.len() + HEADER + data.len() > mtu {
@@ -230,6 +236,7 @@ impl Kcp {
                 return out;
             }
             s.times += 1;
+            self.turn = *turn.get_or_insert((s.number ^ s.times) & 1 == 1);
             s.rto = (s.rto * 3 / 2).min(MOST_RTO);
             s.due = now.wrapping_add(s.rto);
         }
@@ -237,6 +244,7 @@ impl Kcp {
             if !segment(PUSH, now, self.next, &self.queue[0]) {
                 break;
             }
+            self.turn = *turn.get_or_insert((self.next ^ 1) & 1 == 1);
             let data = self.queue.pop_front().expect("one is there");
             self.window.push_back(Sent { number: self.next, data, due: now.wrapping_add(self.rto), rto: self.rto, times: 1 });
             self.next = self.next.wrapping_add(1);

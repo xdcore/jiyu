@@ -274,7 +274,8 @@ fn android_main(app: AndroidApp) {
     let Some(data) = app.internal_data_path() else { return };
     ui.set_android_psiphon_ready(true);
     ui.set_android_mhr_ca_install_ready(true);
-    let saved = settings::load(&data);
+    let mut saved = settings::load(&data);
+    let renewed = settings::renew(&data, &mut saved);
     settings::show(&ui, &saved);
     ui.on_look_changed({
         let (weak, app) = (ui.as_weak(), app.clone());
@@ -300,8 +301,14 @@ fn android_main(app: AndroidApp) {
     let (lists, _server_events) = servers::bind(&ui, &data);
     let (proton, _proton_events) = proton::bind(&ui, &app, &data);
     let path = data.join("profiles.json");
-    let mut store: Library = fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    // a new install connects by itself, with nothing to pick
+    let new = Library { show_builtins: !path.exists(), builtin_key: "auto".into(), ..Default::default() };
+    let mut store: Library = fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(new);
     store.path = path;
+    if renewed {
+        (store.show_builtins, store.builtin_key) = (true, "auto".into());
+        store.save(&ui);
+    }
     store.show(&ui);
     let library = Rc::new(RefCell::new(store));
     let (tx, rx) = mpsc::channel();
@@ -440,8 +447,9 @@ fn android_main(app: AndroidApp) {
         }
     });
     ui.on_settings_changed({
-        let (weak, data, library, lists, proton) = (ui.as_weak(), data.clone(), library.clone(), lists.clone(), proton.clone());
+        let (weak, app, data, library, lists, proton) = (ui.as_weak(), app.clone(), data.clone(), library.clone(), lists.clone(), proton.clone());
         move || if let Some(ui) = weak.upgrade() {
+            let _ = android(&app, "connect-on-start", if ui.get_connect_on_start() { "yes" } else { "" });
             settings::show_chain(&ui, &settings::load(&data));
             let now = settings::snapshot(&ui);
             here(&now);
@@ -472,7 +480,7 @@ fn android_main(app: AndroidApp) {
         let weak = ui.as_weak();
         move |i| if let Some(ui) = weak.upgrade() { crate::utls::open_family(&ui, i.max(0) as usize); }
     });
-    ui.on_spoof_domain_ok(|domain| jiyu_net::spoof::is_domain(&domain));
+    ui.on_spoof_domain_ok(|domain| domain.trim().is_empty() || jiyu_net::spoof::is_domain(&domain));
     ui.on_ipv4_ok(|ip| ip.trim().is_empty() || ip.trim().parse::<std::net::Ipv4Addr>().is_ok());
     ui.on_ttl_ok(|ttl| ttl.trim().is_empty() || ttl.trim().parse::<u8>().is_ok_and(|t| (1..=64).contains(&t)));
     ui.on_spoof_test({
@@ -581,6 +589,17 @@ fn android_main(app: AndroidApp) {
                 } else {
                     request["builtin-profile"] = if key == "warp" { request["warp-mode"].clone() } else { key.into() };
                 }
+                if key == "auto" {
+                    // each way it tries is one alone: the user's own too, the one picked first, and the DNS tunnel, which is slow
+                    request["chain-status"] = "off".into();
+                    let (picked, others): (Vec<_>, Vec<_>) = store.entries.iter().enumerate().partition(|(i, _)| *i == store.selected);
+                    let own = picked.into_iter().chain(others).take(jiyu_net::auto::CONFIGS).map(|(_, (_, item))| {
+                        serde_json::json!({ "name": profile_row(item).name.as_str(), "config": profiles::single(item) })
+                    });
+                    let tunnel = tunnels::picked(&data).ok().map(|(name, config)| serde_json::json!({ "name": name, "config": config, "late": true }));
+                    request["auto"] = serde_json::json!({ "configs": own.chain(tunnel).collect::<Vec<_>>() });
+                    return Ok(request);
+                }
             } else {
                 let content = content.or_else(|| selected.clone()).unwrap_or_default();
                 jiyu_net::chain::supported(&content, &request)?;
@@ -630,8 +649,11 @@ fn android_main(app: AndroidApp) {
     let timer = slint::Timer::default();
     let weak = ui.as_weak();
     let (mut last_sample, mut last_work, mut last_look) = (None, String::new(), String::new());
-    timer.start(slint::TimerMode::Repeated, Duration::from_millis(300), move || {
+    TICK.set(Box::new(move || {
         let Some(ui) = weak.upgrade() else { return };
+        let says = android(&app, "tick", "").unwrap_or_default();
+        let mut says = says.splitn(7, '\n');
+        let [back, left, notified, look, import, status, error] = std::array::from_fn(|_| says.next().unwrap_or(""));
         while let Ok((run, result)) = results.try_recv() {
             match result {
                 Some((key, outcome)) => pings::took(&ui, run, &key, outcome),
@@ -654,14 +676,14 @@ fn android_main(app: AndroidApp) {
                 Err(e) => import_message(&ui, &e),
             }
         }
-        if android(&app, "take-back", "").is_ok_and(|value| value == "yes") && !ui.invoke_navigate_back() {
+        if back == "yes" && !ui.invoke_navigate_back() {
             let _ = android(&app, "move-to-background", "");
         }
-        if let Ok(file) = android(&app, "take-import", "") && !file.is_empty() {
-            ui.set_dnstt_file(file.into());
+        if !import.is_empty() {
+            ui.set_dnstt_file(import.into());
         }
         // the tile connects what is picked now, with no app open
-        if android(&app, "take-left", "").is_ok_and(|value| value == "yes") {
+        if left == "yes" {
             let picked = request(&ui, None).ok().map(|settings| (key(&settings), settings));
             let key = picked.as_ref().map_or("", |p| &p.0);
             if android(&app, "last-key", "").is_ok_and(|last| last != key) {
@@ -675,24 +697,26 @@ fn android_main(app: AndroidApp) {
         if (ui.get_page(), ui.get_section()) == (1, 6) {
             ui.set_inbound_locked(android(&app, "kill-switch", "").is_ok_and(|value| value == "yes"));
         }
-        if let Ok(reply) = android(&app, "poll", "") {
-            if let Some((status, error)) = reply.split_once('\n') {
-                let (state, text) = match status {
-                    "Connected" => ("on", "Connected"),
-                    "Connecting" => ("connecting", "Connecting…"),
-                    "Stopping" => ("stopping", "Disconnecting…"),
-                    _ => ("off", "Disconnected"),
-                };
-                ui.set_state(state.into());
-                ui.set_status_text(text.into());
-                if !error.is_empty() {
-                    ui.set_message(error.into());
-                }
+        // empty: Android said nothing, so all is as it was
+        if !status.is_empty() {
+            let (state, text) = match status {
+                "Connected" => ("on", "Connected"),
+                "Connecting" => ("connecting", "Connecting…"),
+                "Stopping" => ("stopping", "Disconnecting…"),
+                _ => ("off", "Disconnected"),
+            };
+            // the service is of this process
+            let auto = jiyu_net::auto::says();
+            ui.set_state(state.into());
+            ui.set_status_text(if state == "connecting" && !auto.is_empty() { auto.as_str() } else { text }.into());
+            ui.set_auto_way(auto.into());
+            if !error.is_empty() {
+                ui.set_message(error.into());
             }
         }
-        if let Ok(now) = android(&app, "look", "") && now != last_look {
-            take_look(&ui, &now);
-            last_look = now;
+        if !look.is_empty() && look != last_look {
+            take_look(&ui, look);
+            last_look = look.into();
         }
         // what is to go on with the screen off
         let work = working(&ui);
@@ -712,7 +736,7 @@ fn android_main(app: AndroidApp) {
         } else {
             last_sample = None;
         }
-        if android(&app, "take-notification-connect", "").is_ok_and(|value| value == "yes")
+        if notified == "yes"
             && ui.get_state() == "off"
         {
             ui.set_page(0);
@@ -720,8 +744,22 @@ fn android_main(app: AndroidApp) {
             ui.set_menu_open(false);
             ui.invoke_toggle_connection();
         }
-    });
+    }));
+    timer.start(slint::TimerMode::Repeated, Duration::from_millis(300), tick);
     let _ = ui.run();
+    TICK.set(Box::new(|| ()));
+}
+
+// what the window looks at: a few times a second, and at once when Java asks for it
+thread_local!(static TICK: RefCell<Box<dyn FnMut()>> = RefCell::new(Box::new(|| ())));
+
+fn tick() {
+    TICK.with(|tick| if let Ok(mut tick) = tick.try_borrow_mut() { tick() });
+}
+
+/// From any thread: Back is not to wait for the next turn.
+pub(crate) fn wake() {
+    let _ = slint::invoke_from_event_loop(tick);
 }
 
 /// Android's look, as `MainActivity` says it: dark or light, and its colour in hex, 0 for none (before Android 12).

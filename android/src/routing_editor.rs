@@ -228,7 +228,7 @@ fn bind_downloads(ui: &AppWindow, editor: &Rc<RefCell<Editor>>) {
                                 let _ = updates.send(Download::Active(url.clone(), part));
                             }
                         };
-                        let result = download(&url, &dir, &mut progress).await;
+                        let result = rules::download(&url, &dir, &mut progress).await;
                         if updates.send(Download::Result(url, result)).is_err() { return }
                     }
                 }),
@@ -257,18 +257,4 @@ fn bind_downloads(ui: &AppWindow, editor: &Rc<RefCell<Editor>>) {
             }
         });
     });
-}
-
-async fn download(url: &str, dir: &Path, progress: &mut (dyn FnMut(Option<f32>) + Send)) -> Result<(), String> {
-    use jiyu_net::{fetch, tls};
-    let way = fetch::Way::Direct { hello: tls::hello(""), tricks: &Default::default() };
-    let (status, _, bytes) = fetch::get_progress(&way, url, &[], Duration::from_secs(35), Some(progress)).await?;
-    if !(200..300).contains(&status) { return Err(format!("HTTP {status}")); }
-    rules::check(url, &bytes)?;
-    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let path = dir.join(rules::file_name(url));
-    let part = path.with_extension("part");
-    let result = fs::write(&part, bytes).and_then(|_| fs::rename(&part, path));
-    if result.is_err() { let _ = fs::remove_file(part); }
-    result.map_err(|e| e.to_string())
 }

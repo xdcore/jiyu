@@ -190,7 +190,7 @@ async fn run_test(s: &Value, deadline: Duration, mut report: impl FnMut(usize, &
         let list = &mut keys[i].1;
         match list.iter_mut().find(|(q, _)| q.host == peer.host && q.port == peer.port && q.transport == peer.transport) {
             Some((_, owners)) => owners.push(server),
-            None => list.push((peer, vec![server])),
+            None => list.push((Peer { tricks: peer.tricks.uncounted(), ..peer }, vec![server])),
         }
     }
     let slots = Arc::new(tokio::sync::Semaphore::new(AT_ONCE));
@@ -302,9 +302,11 @@ async fn way(peer: &Peer, private: &[u8; 32], noise: Option<&crate::noise::Noise
         });
         (Some(socket), None, Reading(reading))
     } else {
-        let tcp = crate::roam::Roaming::out(tokio::net::TcpStream::connect(address).await.map_err(|e| format!("not reached: {e}"))?);
         let tls = peer.hello.map(|h| (peer.server_name.as_str(), h));
-        let (mut read, write) = crate::tunsafe::open(tcp, tls, &peer.tricks).await.map_err(|e| e.to_string())?;
+        let (mut read, write) = crate::spoof::again(|| async {
+            let tcp = crate::roam::Roaming::out(tokio::net::TcpStream::connect(address).await.map_err(|e| format!("not reached: {e}"))?);
+            crate::tunsafe::open(tcp, tls, &peer.tricks).await.map_err(|e| e.to_string())
+        }).await?;
         let reading = tokio::spawn(async move {
             let mut frames = crate::tunsafe::Receive::default();
             while let Ok(packet) = frames.packet(&mut read).await {

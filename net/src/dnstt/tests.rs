@@ -34,11 +34,20 @@ struct Kind {
     lost: u32,
     /// the most questions a second; 0: any
     most: u32,
+    /// a question with this in a label is lost, as by the filter
+    word: &'static str,
 }
-const FINE: Kind = Kind { delay: 40, lost: 0, most: 0 };
-const DEAD: Kind = Kind { delay: 0, lost: 100, most: 0 };
+const FINE: Kind = Kind { delay: 40, lost: 0, most: 0, word: "" };
+const DEAD: Kind = Kind { delay: 0, lost: 100, ..FINE };
 
-/// A resolver that asks `server` itself, with an id and a socket of its own as real ones do; how many it was asked.
+/// Whether a label of a question has `word`.
+fn has(question: &[u8], word: &str) -> bool {
+    let labels = wire::name(question, 12).unwrap().0;
+    !word.is_empty() && labels.iter().any(|l| l.windows(word.len()).any(|w| w.eq_ignore_ascii_case(word.as_bytes())))
+}
+
+/// A resolver that asks `server` itself, with an id and a socket of its own as real ones do; how many it was asked (with
+/// a `word`: how many it lost for it).
 async fn resolver(server: SocketAddr, kind: Kind) -> (SocketAddr, Arc<AtomicU32>) {
     let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let (at, count) = (socket.local_addr().unwrap(), Arc::new(AtomicU32::new(0)));
@@ -48,7 +57,11 @@ async fn resolver(server: SocketAddr, kind: Kind) -> (SocketAddr, Arc<AtomicU32>
         let (mut second, mut asked) = (Instant::now(), 0);
         loop {
             let Ok((n, from)) = socket.recv_from(&mut buf).await else { continue };
-            counted.fetch_add(1, Ordering::Relaxed);
+            let dropped = has(&buf[..n], kind.word);
+            counted.fetch_add(u32::from(dropped || kind.word.is_empty()), Ordering::Relaxed);
+            if dropped {
+                continue;
+            }
             if second.elapsed() > Duration::from_secs(1) {
                 (second, asked) = (Instant::now(), 0);
             }
@@ -251,6 +264,61 @@ async fn against_their_servers() {
     futures_util::future::join_all(runs).await;
 }
 
+/// The options that change what a question is made of, with their servers.
+fn makes() -> Vec<(&'static str, &'static str, Vec<&'static str>, Value)> {
+    vec![
+        ("dnstt", "dnstt-server", vec![], json!({})),
+        ("noizdns", "noizdns-server", vec![], json!({})),
+        ("noizdns", "noizdns-server", vec![], json!({"stealth": true})),
+        ("vaydns", "vaydns-server", vec![], json!({})),
+        ("vaydns", "vaydns-server", vec!["-dnstt-compat"], json!({"compat": true})),
+        ("vaydns", "vaydns-server", vec!["-clientid-size", "5"], json!({"client_id": 5, "name_length": 253, "labels": 2})),
+    ]
+}
+
+#[test]
+fn no_question_has_the_filters_word() {
+    for (protocol, _, _, more) in makes() {
+        let list = [SocketAddr::from(([127, 0, 0, 1], 53))];
+        let content: Value = serde_json::from_str(&config(&tunnel(protocol, &list, more.clone()), &[]).unwrap()).unwrap();
+        let config = Config::parse(&content["outbounds"][0]["transport"], &json!({})).unwrap();
+        // but for the word that is in the client's own id
+        let client = vec![0; config.wire.client_id];
+        for _ in 0..20_000 {
+            let question = config.wire.question(1, &client, &random_bytes(config.mtu), random_bytes(1)[0] & 1 == 1);
+            assert!(!has(&question, "v2ra"), "{protocol} {more}");
+            let (labels, end) = wire::name(&question, 12).unwrap();
+            assert!(end - 12 <= 255 && labels.iter().all(|l| l.len() <= 63), "{protocol} {more}: a name of {}", end - 12);
+        }
+        // the same packet again, in other letters
+        let packet = random_bytes(config.mtu);
+        let [one, two] = [false, true].map(|turn| wire::name(&config.wire.question(1, &client, &packet, turn), 12).unwrap().0.concat());
+        let same = one.iter().rev().zip(two.iter().rev()).skip(15).filter(|(a, b)| a == b).count();
+        assert!(same < one.len() / 4, "{protocol} {more}: {same} of {} letters the same", one.len());
+    }
+}
+
+/// An upload past a filter that drops each question with a word in it, one we know nothing of: what is lost goes again in
+/// other letters. The one we know never goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "needs the tunnels' servers in target/servers"]
+async fn past_a_filter_of_words() {
+    let (proxy, site) = (socks("user", "pass").await, site().await);
+    let runs = makes().into_iter().flat_map(|m| ["v2r", "v2ra"].map(|word| (m.clone(), word))).map(|((protocol, program, args, more), word)| async move {
+        let (_server, at) = server(program, &args, proxy).await;
+        let (way, dropped) = resolver(at, Kind { word, ..FINE }).await;
+        let chain = chain(&tunnel(protocol, &[way], more.clone())).await;
+        let what = format!("{protocol} {more} past {word}");
+        let mut io = connection(&chain, site).await;
+        let up = tokio::time::timeout(Duration::from_secs(50), carry(&mut io, 1000, 400_000)).await;
+        let dropped = dropped.load(Ordering::Relaxed);
+        println!("{what}: {:.0} KB/s up, {dropped} dropped", up.as_ref().map_or(0.0, |u| u.1 / 1e3));
+        (up.is_ok() && (dropped > 0) == (word == "v2r")).then_some(()).ok_or(what)
+    });
+    let failed: Vec<_> = futures_util::future::join_all(runs).await.into_iter().filter_map(Result::err).collect();
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
 /// The original client's bytes a second down through one resolver, no limit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore = "needs the tunnels' servers and clients in target/servers"]
@@ -334,7 +402,7 @@ async fn speed(protocol: &str, at: SocketAddr, site: SocketAddr, kinds: &[Kind],
 #[ignore = "needs the tunnels' servers in target/servers"]
 async fn spread() {
     let (proxy, site) = (socks("user", "pass").await, site().await);
-    let limited = Kind { delay: 80, lost: 0, most: 100 };
+    let limited = Kind { delay: 80, most: 100, ..FINE };
     let lossy = Kind { lost: 5, ..limited };
     let dead = |n: usize| [vec![DEAD; 2], vec![limited; n - 2]].concat();
     let cases = [
@@ -528,12 +596,32 @@ async fn masterdns_against_its_server() {
     futures_util::future::join_all(runs).await;
 }
 
+/// Without a cipher the same bytes are always the same letters: those with the filter's word get through all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs masterdns-server in target/servers"]
+async fn masterdns_past_the_filters_word() {
+    let site = site().await;
+    let (_server, at, key) = master(0).await;
+    let (way, dropped) = resolver(at, Kind { word: "v2ra", ..FINE }).await;
+    let chain = chain(&masters(&[way], &key, 0, 1)).await;
+    let mut io = connection(&chain, site).await;
+    // seven bytes that are 000v2ra0000, here and there: in one of seven places they are a block of the letters'
+    let word = b"000v2ra0000".iter().fold(0u64, |v, l| v * 36 + u64::from((*l as char).to_digit(36).unwrap()));
+    let data = (0..700).flat_map(|i| [&word.to_be_bytes()[1..], &random_bytes(150 + i % 7)].concat()).collect::<Vec<_>>();
+    io.write_u32(data.len() as u32 | 1 << 31).await.unwrap();
+    io.write_all(&data).await.unwrap();
+    let sum = tokio::time::timeout(Duration::from_secs(40), io.read_u32()).await;
+    println!("{} KB up, {} dropped", data.len() / 1000, dropped.load(Ordering::Relaxed));
+    assert_eq!(sum.expect("stuck").unwrap(), data.iter().fold(0u32, |s, b| s.wrapping_mul(31).wrapping_add((*b).into())));
+    assert_eq!(dropped.load(Ordering::Relaxed), 0);
+}
+
 /// Ours and MasterDnsVPN's own client through the same kind of resolvers, and what each does when all goes wrong.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore = "needs masterdns-server and masterdns-client in target/servers"]
 async fn masterdns_beside_its_client() {
     let site = site().await;
-    let cases = [("0% lost", FINE, 4), ("10% lost", Kind { lost: 5, ..FINE }, 4), ("100 questions a second each", Kind { most: 100, delay: 80, lost: 0 }, 8)];
+    let cases = [("0% lost", FINE, 4), ("10% lost", Kind { lost: 5, ..FINE }, 4), ("100 questions a second each", Kind { most: 100, delay: 80, ..FINE }, 8)];
     for (what, kind, count) in cases {
         let mut speeds = Vec::new();
         for ours in [true, false] {

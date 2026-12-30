@@ -1,6 +1,7 @@
 use crate::activity::AppWindow;
 use jiyu_net::fetch::ROUTES;
 use jiyu_net::ech::WITH;
+use jiyu_net::fragment::METHODS;
 use jiyu_net::psiphon::{PROTOCOLS, REGIONS, called};
 use serde_json::{Value, json};
 use slint::{ModelRc, SharedString, VecModel};
@@ -38,6 +39,15 @@ pub(crate) fn labels<'a>(items: impl IntoIterator<Item = &'a str>) -> ModelRc<Sh
 pub(crate) fn load(data: &Path) -> Value {
     std::fs::read(data.join("builtins.json")).ok()
         .and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// `builtin::renew`, and keeps it.
+pub(crate) fn renew(data: &Path, value: &mut Value) -> bool {
+    if !crate::builtin::renew(value) {
+        return false;
+    }
+    let _ = std::fs::write(data.join("builtins.tmp"), value.to_string()).and_then(|()| std::fs::rename(data.join("builtins.tmp"), data.join("builtins.json")));
+    true
 }
 
 pub(crate) fn save(data: &Path, ui: &AppWindow) -> std::io::Result<()> {
@@ -149,6 +159,8 @@ pub(crate) fn show(ui: &AppWindow, value: &Value) {
     ui.set_inbound_lan_port(value["lan-sharing-port"].as_u64().unwrap_or(12338).to_string().into());
     ui.set_fake_dns(flag(&value["enable-fake-dns"]));
     ui.set_remote_only(value["remote-dns-only"] != false);
+    ui.set_connect_on_start(flag(&value["connect-on-start"]));
+    ui.set_rule_update(value["rule-update"] != false);
     ui.set_chain_cut(value["chain-cut"] != false);
     ui.set_chain_status(CHAIN_STATUSES.iter().position(|p| value["chain-status"] == p.0).unwrap_or(0) as i32);
     let modes = chain_modes(value["chain-status"].as_str().unwrap_or("off"));
@@ -213,13 +225,12 @@ pub(crate) fn show(ui: &AppWindow, value: &Value) {
     ui.set_argo_bridge(text(&argo["bridge"]));
     ui.set_argo_domain(text(&argo["domain"]));
     ui.set_argo_ip(text(if argo["ip"].is_null() { &argo["falcon-ip"] } else { &argo["ip"] }));
-    ui.set_argo_spoof(flag(&argo["spoof"]));
     ui.set_argo_picked(text(&argo["server"]));
     ui.set_argo_route(route_index(argo["route"].as_str().unwrap_or_default()));
     ui.set_argo_region(position(ARGO_REGIONS, &value["region"], 0));
 
     let dnstt = &value["dnstt"];
-    ui.set_dnstt_mode(dnstt["mode"].as_i64().unwrap_or_default().clamp(0, 2) as i32);
+    ui.set_dnstt_mode(dnstt["mode"].as_i64().unwrap_or_default().clamp(0, 3) as i32);
     ui.set_dnstt_count(text(&dnstt["count"]));
     ui.set_dnstt_most(text(&dnstt["most"]));
     ui.set_dnstt_domain(text(&dnstt["domain"]));
@@ -229,7 +240,6 @@ pub(crate) fn show(ui: &AppWindow, value: &Value) {
     ui.set_spoof_mode(1);
     ui.set_spoof_domain(text(&spoof["domain"]));
     ui.set_spoof_content(i32::from(flag(&spoof["http"])));
-    ui.set_spoof_ip(text(&spoof["ip"]));
     ui.set_spoof_ttl(text(&spoof["ttl"]));
     ui.set_spoof_less(i32::from(spoof["less"] != 1));
 
@@ -246,7 +256,7 @@ pub(crate) fn show(ui: &AppWindow, value: &Value) {
     ui.set_trick_ech_labels(labels(WITH.iter().map(|w| w.1)));
     ui.set_trick_ech_with(WITH.iter().position(|w| tricks["ech-with"] == w.0).unwrap_or(0) as i32);
     ui.set_trick_segments(flag(&tricks["enable-segment-fragment"]));
-    ui.set_trick_method_index(i32::from(tricks["fragment-method"] == "sni"));
+    ui.set_trick_method_index(position(&METHODS, &tricks["fragment-method"], 0));
     ui.set_trick_size(tricks["fragment-size"].as_str().unwrap_or("1-10").into());
     ui.set_trick_sleep(tricks["fragment-sleep"].as_str().unwrap_or("0").into());
     ui.set_trick_max_split(tricks["fragment-max-split"].as_str().unwrap_or("").into());
@@ -266,6 +276,7 @@ pub(crate) fn show(ui: &AppWindow, value: &Value) {
     crate::edges::show_choices(ui, p["protocol"].as_str().unwrap_or_default(), p["port"].as_u64().unwrap_or_default() as u16);
     ui.set_psiphon_route(route_index(p["route"].as_str().unwrap_or_default()));
     ui.set_psiphon_pinned(text(&p["server"]));
+    crate::edges::show_cdn(ui, p["cdn"].as_str().unwrap_or_default());
     ui.set_psiphon_edges(text(&p["edges"]));
     ui.set_psiphon_names(text(&p["server-names"]));
 }
@@ -285,6 +296,7 @@ pub(crate) fn snapshot(ui: &AppWindow) -> Value {
         "protocol": psiphon_protocol.unwrap_or_default(),
         "port": crate::edges::port(ui, psiphon_protocol.unwrap_or_default()),
         "server": ui.get_psiphon_pinned().as_str(),
+        "cdn": crate::edges::cdn(ui),
         "edges": ui.get_psiphon_edges().trim(),
         "server-names": ui.get_psiphon_names().trim(),
         "route": psiphon_route,
@@ -361,7 +373,6 @@ pub(crate) fn snapshot(ui: &AppWindow) -> Value {
             "bridge": ui.get_argo_bridge().trim(),
             "domain": ui.get_argo_domain().trim(),
             "ip": ui.get_argo_ip().trim(),
-            "spoof": ui.get_argo_spoof(),
             "server": ui.get_argo_picked().as_str(),
             "route": route,
             "fetch": { "mode": route_mode },
@@ -378,7 +389,6 @@ pub(crate) fn snapshot(ui: &AppWindow) -> Value {
             "mode": "ttl",
             "domain": ui.get_spoof_domain().trim(),
             "http": ui.get_spoof_content() == 1,
-            "ip": ui.get_spoof_ip().trim(),
             "ttl": ui.get_spoof_ttl().trim(),
             "less": ui.get_spoof_less() + 1,
         },
@@ -393,7 +403,7 @@ pub(crate) fn snapshot(ui: &AppWindow) -> Value {
             "enable-fragment": ui.get_trick_hello(),
             "enable-ech": ui.get_trick_ech(),
             "ech-with": WITH.get(ui.get_trick_ech_with() as usize).map_or("", |w| w.0),
-            "fragment-method": if ui.get_trick_method_index() == 1 { "sni" } else { "" },
+            "fragment-method": selected(&METHODS, ui.get_trick_method_index()),
             "enable-segment-fragment": ui.get_trick_segments(),
             "fragment-size": ui.get_trick_size().trim(),
             "fragment-sleep": ui.get_trick_sleep().trim(),
@@ -409,7 +419,10 @@ pub(crate) fn snapshot(ui: &AppWindow) -> Value {
     (settings["theme"], settings["colour"]) = (theme.into(), colour.into());
     settings["fewer-acks"] = ui.get_inbound_fewer_acks().into();
     settings["remote-dns-only"] = ui.get_remote_only().into();
+    settings["connect-on-start"] = ui.get_connect_on_start().into();
+    settings["rule-update"] = ui.get_rule_update().into();
     settings["chain-cut"] = ui.get_chain_cut().into();
+    settings["defaults"] = crate::builtin::DEFAULTS.into();
     settings
 }
 

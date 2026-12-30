@@ -210,6 +210,26 @@ impl Matcher {
         query: bool,
         done: bool,
     ) -> Action {
+        self.of(if tcp { "tcp" } else { "udp" }, src, dst, name, owner, data, query, done)
+    }
+    /// What is said of a packet that is neither TCP's nor UDP's, a ping: a rule for one of these alone says nothing of it, nor
+    /// one for some app, as nobody knows whose it is.
+    pub fn ping(&self, src: SocketAddr, dst: SocketAddr, name: &str) -> Action {
+        self.of("icmp", src, dst, name, Owner::default(), &[], false, true)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn of(
+        &self,
+        network: &str,
+        src: SocketAddr,
+        dst: SocketAddr,
+        name: &str,
+        owner: Owner<'_>,
+        data: &[u8],
+        query: bool,
+        done: bool,
+    ) -> Action {
+        let tcp = network == "tcp";
         if tcp && self.sniff && !query && !done
             && (data.len() < 5
                 || (data[0] == 22
@@ -237,7 +257,7 @@ impl Matcher {
                 continue;
             }
             if !query && !matches!(rule.network.as_str(), "" | "all")
-                && rule.network != if tcp { "tcp" } else { "udp" }
+                && rule.network != network
             {
                 continue;
             }
@@ -361,6 +381,26 @@ fn sni(b: &[u8]) -> Option<&str> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A rule that sends UDP past the tunnel, or an app, does not take the pings with it.
+    #[test]
+    fn a_ping_goes_by_the_rules_for_everything_alone() {
+        let rule = |more: Value| {
+            let mut rule = json!({"enabled": true, "outbound": "direct"});
+            rule.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            rule
+        };
+        let settings = json!({"route-rule": {"rules": [
+            rule(json!({"network": "udp"})), rule(json!({"network": "tcp"})), rule(json!({"package_name": ["app.test"]})),
+            rule(json!({"port_range": ["1:65535"]})), rule(json!({"protocol": ["quic"]})),
+            {"enabled": true, "outbound": "block", "ip_cidr": ["203.0.113.0/24"]}, rule(json!({"ip_cidr": ["192.0.2.0/24"]})), rule(json!({"domain_suffix": [".ir"]})),
+        ]}});
+        let matcher = Matcher::new(&settings, &Default::default(), true).unwrap();
+        let ping = |to: &str, name: &str| matcher.ping("10.0.0.1:0".parse().unwrap(), SocketAddr::new(to.parse().unwrap(), 0), name);
+        assert_eq!([ping("8.8.8.8", ""), ping("203.0.113.9", ""), ping("192.0.2.9", ""), ping("8.8.8.8", "a.ir")], [Action::Proxy, Action::Block, Action::Direct, Action::Direct]);
+        let addr = "8.8.8.8:9".parse().unwrap();
+        assert_eq!(matcher.action(false, addr, addr, "", Owner::default(), &[], false, true), Action::Direct, "UDP goes by its own");
+    }
 
     #[test]
     fn process_and_source_rules_match_in_order() {

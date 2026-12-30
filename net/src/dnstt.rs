@@ -158,8 +158,8 @@ impl Config {
         let base = Wire { domain, short: false, client_id: 8, padding: (3, 8), name: 254, labels: 0, label: whole, record: 16, answer: 4096 };
         let wire = match kind {
             "dnstt" => base,
-            "noizdns" if on("stealth") => Wire { padding: (0, 8), name: 253, label: 25..=40, answer: 1232, ..base },
-            "noizdns" => Wire { padding: (0, 8), answer: 1232, ..base },
+            "noizdns" if on("stealth") => Wire { padding: (1, 8), name: 253, label: 25..=40, answer: 1232, ..base },
+            "noizdns" => Wire { padding: (1, 8), answer: 1232, ..base },
             "vaydns" => {
                 let name = s("record");
                 let record = if name.is_empty() { 16 } else { RECORDS.iter().find(|r| r.0.eq_ignore_ascii_case(name)).ok_or_else(|| format!("VayDNS: no record {name}"))?.1 };
@@ -174,7 +174,7 @@ impl Config {
                     Wire { name, labels, record, ..base }
                 } else {
                     let client_id = match n("client_id") { 0 => 2, n => n.min(16) };
-                    Wire { short: true, client_id, padding: (0, 4), name, labels, record, ..base }
+                    Wire { short: true, client_id, padding: (1, 4), name, labels, record, ..base }
                 }
             }
             // QUIC's packets as they are
@@ -531,13 +531,13 @@ impl Tunnel {
             if !self.kcp.owes() {
                 self.owed = None;
             }
-            let (wire, client) = (&self.config.wire, &self.client);
-            self.ways.ask(|id| wire.question(id, client, &packet));
+            let (wire, client, turn) = (&self.config.wire, &self.client, self.kcp.turn);
+            self.ways.ask(|id| wire.question(id, client, &packet, turn));
             self.asked = now;
             self.tokens -= 1.0;
         }
         let (wire, client) = (&self.config.wire, &self.client);
-        self.ways.probe(|id| wire.question(id, client, &[]));
+        self.ways.probe(|id| wire.question(id, client, &[], false));
     }
 
     /// How long nothing is to be done, if nothing comes.

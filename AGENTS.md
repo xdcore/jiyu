@@ -29,6 +29,14 @@ plain WireGuard and VMess, Trojan and VLESS have faster ways of their own on Lin
 what goes where). What a config may have is `chain::supported`; `proxy.rs` reads each outbound, and an option it does not know
 is an error that names it.
 
+- Auto (`net/src/auto.rs`), what a new install starts on: for those who try nothing by hand. A chain like any other on both systems, so it
+  races inside the engine, and what wins stays open: WARP (its two ways one after the other, as they share an account), Argo's two
+  protocols with the spoof (one as the user has it, one by ttl) and without, then at the addresses of DNS, Psiphon, ten of the user's own
+  configs, and after 15 s Tor and the DNS tunnel. A way counts once a site of Google's and Telegram's open through it; its cost is four
+  delays and the time of 1 MB, one way at a time. `Chain::now` is what carries a new connection: `keep` puts another way there when the one
+  dies, looked at every 20 s while it is used. `auto.json` has what was good, which goes first and is taken at once while it is as good;
+  a way left within 3 minutes goes last the next time. It cuts nothing and never asks another DNS than the user's, so where that one is
+  blocked Argo is out. Test: `auto.sh`; on the internet `auto::tests::live`.
 - A new protocol is a `relay::Protocol` (its name, its longest datagram, `open`), read in `proxy::protocol`, with a test in
   `net/src/against.rs` against a server that is not ours.
 - Removed for good, left out of an import and refused by name (`proxy::removed`, `proxy::refused`): DNSTT, MasterDNS, Soar,
@@ -37,6 +45,8 @@ is an error that names it.
 - Psiphon, the profile and the chain hop, is a `relay::Protocol` too (`psiphon::Tunnel`), which dials by itself; a
   connect waits up to 55 s for its first tunnel. The settings are `unblocker.psiphon` on both systems. Its UDP: `psiphon/udp.rs`.
 - What an exit does not take (`Protocol::takes`, by port) is refused with an ICMP error, so that apps go back to TCP at once.
+- Pings (`net/src/ping.rs`): through an exit of IP packets (WARP, Proton, WireGuard, OpenVPN), past the tunnel where a rule says so, and
+  refused at once by a proxy, which has no ICMP; never a made-up answer. IPv4 alone.
 - Tor the same way (`tor::Tunnel`, settings `unblocker.tor`): the profile, a hop before or after another, and a config of the type
   `tor` (`bridge`, one of `tor::CHOICES`, `lines`, and `exit`, a country's code of `tor::EXITS`). Its first connect may take 110 s
   (`tor::FIRST`), as the directory comes with it.
@@ -47,6 +57,9 @@ is an error that names it.
   it after the first handshake and each rebind (`packet::echoes`: pings of 1420 bytes down, with DF); `warp_link::measured` is Android's and chains'. MASQUE
   stays at 1280, all that Cloudflare supports there. Packets go in batches: big TCP
   packets from the TUN split, those for it joined (`net/src/offload.rs`), UDP GSO, GRO and recvmmsg (`udp.rs`).
+  A tunnel that is over (three initiations unanswered, its socket failed, the computer slept through the session's life) is made again as a
+  phone's is (`over`, `shake`; warp_link's `TRIES`, `SHAKE`, `slept`): each time a new socket, on it the noise and a handshake a second for 6 s,
+  after 1, 2, 4... 30 s. Another network took 88 s before, 1.3 s now. Test: `ONLY=ends wg.sh`.
 - `proxy.rs`: Jiyu TUN's TCP and UDP carried connection by connection: VMess, Trojan, VLESS, Argo, Fragment and chains (which
   every other config is); the DNS through the proxy too.
 - `lanes.rs`: one thread, and another only once those there are full, given up again after: up to three for VMess, Trojan, VLESS
@@ -69,30 +82,42 @@ is an error that names it.
 
 - TLS: `tls.rs`, the system's roots read once (each handshake read them twice before, 20 ms), browsers' TLS on BoringSSL (btls, with Jiyu's patch `vendor/btls-sys/patches/jiyu.patch`): Chrome 114 to 155 and Firefox
   102 to 148, each ClientHello tested against the uTLS one the core sends (`hellos/`). `fragment.rs`: the TLS tricks (tiny records,
-  SNI cut, TCP segments, as Xray's). `reality.rs` (the hello's session ID through a hook of the patch, ML-DSA-65), `ech.rs`, `https.rs`.
+  SNI cut, TCP segments, as Xray's; disorder, byedpi's: the SNI cut's first half dies at the first router, so the kernel sends it again
+  after the second). `reality.rs` (the hello's session ID through a hook of the patch, ML-DSA-65), `ech.rs`, `https.rs`.
 - ECH (`ech.rs`): a config's own, and Argo's by a tick on the Fragment page, with a fingerprint that has it (`takes_ech`). All sites at
   Cloudflare share one key, those too that have none in DNS; it is asked of the user's DNS servers, else got over Argo's fetch route.
   Cloudflare takes it under the outer name `cloudflare-ech.com` alone, in that very spelling, which the owner's network drops, in TLS and
   in DNS over UDP (2026-12-27; `crypto.cloudflare.com` has the same key and passes): so `ech-with` combines it with Fragment (tiny
-  records get through there, the SNI cut does not) or Spoof. A server that has another key by now tells it, and `v2ray.rs` takes it
+  records get through there, the SNI cut does not); the spoof, where it is on, works with either. A server that has another key by now tells it, and `v2ray.rs` takes it
   (`ech_now`). Domain fronting is no way for Argo: Cloudflare answers 403 to another site's name.
-- `spoof.rs`: the SNI spoof (Settings > Spoof, for what asks for it: Argo's switch), a fake ClientHello, as the connection's own
-  browser, for a name the filter lets through. `Tricks::begin` puts it under the TLS tricks, which never cut it; nothing cuts the
+- `spoof.rs`: the SNI spoof (Settings > Spoof), a fake ClientHello, as the connection's own browser, for a name the filter lets
+  through, or a web request. It is before every TLS over TCP to a server, by `Tricks::begin` in the place of `wrap`: a new way that opens
+  one uses `begin`, inside `spoof::again` (or asks `spoof::failed`), as a TTL that was too high wants the connection made anew. Without it,
+  by the owner's word or as it is no help there: Tor's bridges, DNS over TLS, the profile Fragment (the apps' own TLS to the sites), what
+  goes inside another hop (the hop Fragment has it then), OSSH and all else that is no TLS. It has no address: each has that on its own page.
+  On for every install since 1.1.0, so it ends no connection: a mode that cannot be done (no root, no timestamps) is done by ttl, and that,
+  where the server is under 4 hops away, on IPv6 or this host, by nothing; two resets for the fake packet and it is left out there for 10
+  minutes; a server that does not answer it (some drop it in silence) is not waited for again. Test: `ends_no_connection`.
+  `begin` puts it under the TLS tricks, which never cut it; nothing cuts the
   real one but the tricks the user has on (the owner's rule). `MODES`, by why the server drops the packet: seq (before its window),
-  timestamp (10 minutes old), ack (66,000 bytes old: past a server's window, within what a home router's NAT takes), no-ack (no ACK
+  timestamp (from before the connection's first packet), ack (66,000 bytes old: past a server's window, within what a home router's NAT takes), no-ack (no ACK
   flag; no server answers it). Each but ttl is forged (`packet::forged`) from a real
   packet of the kernel's own on the connection (one is made to go by toggling TCP_REPAIR, kept from the server by the socket's
   TTL of 1, and caught on an `AF_PACKET` tap), so every field (IP ID, DF, TOS, window, the timestamp it echoes) is the kernel's
   but for the one the mode changes; it goes whole over an `IPPROTO_RAW` socket. Root's, so Linux only, and the app's own tests of them are the service's (rpc `Test`). ttl: sent from pages that
   then get the real hello, which the kernel sends again; no root, the only one of Android.
-  "Content" (`http`, for seq and ttl alone) makes the fake packet a web request: a filter that gives the connection to its HTTP engine
+  "Content" (`http`) makes the fake packet a web request: a filter that gives the connection to its HTTP engine
   for it never reads the ClientHello after. On the owner's network (2026-12-28, TTL 10) a blocked site opened 12 times of 12 by it,
-  4 of 12 by the fake ClientHello. By ttl it is as long as the real hello's first packet (a cookie), or that one were cut.
+  4 of 12 by the fake ClientHello. In all but seq it has the numbers of the real hello's
+  bytes, so it is as long as that one's first packet (a cookie); by ttl that one were cut otherwise, and with tricks on it is as long as the
+  first of their pieces that has room for it, so that their cuts stay. SEQ, timestamp, ack and no-ack with it: `spoof.sh` alone yet.
   Judge a mode on a network with the reverse test (`live`): a site that opens anyway must open past a fake name that is let through
   (the server dropped the packet) and must not past a blocked one (the filter read it). A blocked site opening proves nothing where
   the filter reads every ClientHello (a blacklist, as the owner's network on 2026-12-22): only the tricks open it there.
+  A TTL that was too high, counted or set, goes a hop less for that server on the same connect, till one works. Who tries many servers
+  (Psiphon, Proton's test) counts no hops, some 20 connections each: it begins with 10 (`uncounted`).
   The test of the page sets a TTL just past the filter, as Argo's servers may be nearer than the one tested.
-- `url_test.rs`: the URL test of Home and the config list, of a profile's own tunnel with no TUN, or of the connection there
+- `url_test.rs`: the URL test (the second of two HEADs on one connection, `https::delay_on`, so no handshake counts, as Hiddify's) of Home and the config list, of a profile's own tunnel with no TUN, or of the connection there
   is; the apps' side is `src/url_test.rs` and `android/src/activity.rs` (`bind_pings`), their shared results `src/pings.rs`.
 - A protocol's stream: `framing.rs` (frames, a header before the bytes, UDP as sized datagrams, UDP over TCP).
 - Protocols over TCP: `shadowsocks.rs` (AEAD, 2022), its plugins `sip003.rs`, `shadowtls.rs` (1 to 3), `anytls.rs` (kept sessions,
@@ -134,7 +159,7 @@ is an error that names it.
   those DNS gives for the entries' own names nine in ten, so these come first. The hello has another site's name (`NAMES`): the owner's
   network (2026-12-23) drops every hello to Akamai but those of a few well known names, and `aN.*.akamai.net` with them. Fastly takes any
   name; Cloudflare none but the server's own, so its hello has none, which few of its addresses take but those the entry names. 40 new
-  addresses a second at most.
+  addresses a second at most. The page's CDN (`cdn`): Auto, or one that Psiphon then keeps to, with nothing straight and no volunteers.
 - What Psiphon and Tor share: `front.rs` (requests under another site's name, by a CDN), `webrtc.rs` (a data channel to a volunteer: ICE,
   BoringSSL's DTLS, SCTP), `conjure.rs`; `cbor.rs` is Conduit's.
 - Tor: `tor.rs` looks for a way in (`race`: another every 0.4 s, the faster kind waited for; what worked is first the next time) and
@@ -176,7 +201,11 @@ is an error that names it.
   Through it DNS by UDP goes by TCP, and a ping only where the VPN's TUN takes this process's packets.
 - `resolvers.rs`: DNSTT's resolver scan and bank (`resolver_bank.txt` in the data folder). One socket, nothing kept of silent
   addresses; batches of 10 s with control questions, slower for good once those are lost. Never scan past 50 a second on the
-  owner's network: 300 cut their internet. Its ranges `iran_ipv4.txt`. Its test on the internet: `resolvers::tests::live`, `LIST=` a file.
+  owner's network: 300 cut their internet. Its ranges `iran_ipv4.txt`, and `iran_resolvers.txt`, 60,000 known resolvers (Known resolvers on the page). Its test on the internet: `resolvers::tests::live`, `LIST=` a file.
+- A filter drops the DNS question with `v2ra` in a label (found 2026-12-29), which the letters of data have by chance, one in thousands. What
+  goes again must go in other letters, or the tunnel stands still: DNSTT, NoizDNS and VayDNS leave out a byte before the packet every other
+  time (`Wire::question`, `Kcp::turn`), MasterDNS ends a label inside the word (`masterdns.rs` `question`), the others encrypt anew.
+  Tests: `past_a_filter_of_words`, `masterdns_past_the_filters_word`.
 - DNS tunnels: `tunnel_links.rs` reads every link they are shared in into one flat config; its fixture `slipnet_links.jsonl` is
   what SlipNet's own Kotlin exporter made and its importer read. SlipNet's SSH, Naive, SOCKS5 and VLESS are ordinary configs
   (`outbounds`), for the config list; its Snowflake is `tor`, the page's seventh protocol, which `dnstt::config` makes a `tor` config. Its TLS checks no certificate, so theirs is `insecure`. A sender's lock and device are ignored and the end only
@@ -226,9 +255,12 @@ good for an hour from its first use. Never look for it, or for a key, in Jiyu's 
   processor's fast cores, `cores.sh`: measure nothing beside them): `netns.sh`, `wg.sh`, `vmess.sh` (`PROXY=trojan` or `vless`
   against Xray; memory with `MEMORY=1`), `mhr.sh`, `chain.sh`, `openvpn.sh`, `plain.sh` (SOCKS, HTTP, Shadowsocks, the DNS
   tunnels, their resolvers over HTTPS and TLS too, and the URL test of each; `WAYS=` some, `KEEP=` a folder for the logs).
+- `auto.sh`: the profile Auto, three proxies of which one is dead and one dies (90 s); `THEN=` a script of yours in its network.
 - `stack.sh [apps|lines]`: `net/examples/stack.rs` on a TUN as Android's, then uploads in a tunnel over lines that delay, lose, double and
   reorder, beside the kernel's; `GO=gvisor` for sing-box's, `ONLY=` one, `RTT= RATE= LOSS=` a line. `cores.sh`'s cores.
-- `spoof.sh`: every way of the spoof through a filter that resets every other name, three routers before the server; `DELAY=20`.
+- `spoof.sh`: every way of the spoof, and disorder, through a filter that resets every other name, three routers before the server;
+  `DELAY=20`, `TEST=` some. `SPOOF=seq` (any mode but ttl, the server is too near there) before `wg.sh`, `vmess.sh` or `mhr.sh`: the service
+  with the spoof, and a filter that resets each TLS with none before it. Before `against.sh psiphon`: the spoof alone.
   It taps each connection past the first router and fails if a fake packet differs from the flow in anything but its mode's change.
   On the internet, as root for all but ttl: `spoof::tests::live`, and `live_argo` for Argo's servers by each way beside none
   (`ARGO_LIST=` the app's `argo_server_list`, `WAYS=ttl10,ttl10-http,fragment`, `SERVERS=8`).
@@ -277,9 +309,11 @@ Android's side of each is the file of the same name in `android/src/`.
 | Psiphon: options (region, protocol, its port, the SNI), servers by country and protocol (rows as Proton's), tests, IPs of the user's for the CDN, the scan of a CDN | `net/src/psiphon.rs`, `src/psiphon.rs`; `src/countries.rs`, `src/edges.rs` (both apps) |
 | Tor: the kind of bridge, bridges of the user's, new ones from its service, the exit's country | `net/src/tor.rs`, `src/tor.rs` (the page, both apps) |
 | Proton VPN: SRP login, CAPTCHA, 2FA, server list (cached) with loads and scores (`apply_status`, after ProtonVPN/proton-vpn-binary-status), Test, Smart location, WireGuard UDP/TCP/TLS, secrets sealed (Android Keystore); on Android a new login speaks as Proton's Android app with the phone's real details and can make a guest account, desktops stay its Windows app | `src/proton.rs` (account in its own owner-only `proton.json`), `src/proton_api.rs`, `src/captcha.rs` (WebKitGTK's window in a process of its own), `net/src/proton.rs` |
-| TLS tricks: ClientHello fragment (tiny records, or method SNI cut) and TCP segment fragment, apart, each with a max split; presets; ECH for Argo | `net/src/fragment.rs`, `src/tricks.rs`, `net/src/ech.rs` |
-| SNI spoof: a fake name before the real one, in a ClientHello or a web request, five modes on Linux, ttl on Android, its domain and address, the test that finds the TTL | `net/src/spoof.rs`; `src/store.rs` `Spoof` |
-| Routing rule-set files (date, Download), region rule by its TLD, built-in QUIC block rule | `src/rules.rs`, `net/src/rules.rs`, `net/src/flow_rules.rs` |
+| TLS tricks: ClientHello fragment (tiny records, SNI cut or disorder) and TCP segment fragment, apart, each with a max split; presets; ECH for Argo | `net/src/fragment.rs`, `src/tricks.rs`, `net/src/ech.rs` |
+| SNI spoof: a fake name before the real one, in a ClientHello or a web request, five modes on Linux, ttl on Android, its domain, the test that finds the TTL | `net/src/spoof.rs`; `src/store.rs` `Spoof` |
+| Auto, the profile that finds the best way by itself | `net/src/auto.rs`; `auto_configs` in `src/main.rs`, `request` in `activity.rs` |
+| Connect when Jiyu starts, or the phone | `connect_at_start` in `src/main.rs`, `android/java/JiyuBoot.java` |
+| Routing rule-set files (date, Download, each day anew through the VPN: `keep_new`), region rule by its TLD, built-in QUIC block rule | `src/rules.rs`, `net/src/rules.rs`, `net/src/flow_rules.rs` |
 | VPN service installed by the package, no password at connect, on demand by systemd's socket, stops when idle | `service/src/main.rs`, `install.rs`, `packaging/build-deb.sh` |
 | Kill switch (nftables, the app and the engine exempt by cgroup) and TCP terminate on connect | `service/src/killswitch.rs`, `wg/terminate.rs` |
 | Kill switch on Android: the system's Always-on VPN with its block, which exempts Jiyu's own sockets, so direct rules work; `addDisallowedApplication` for another app would cut it off | `android/java/JiyuVpn.java` (`killSwitch`, `onStartCommand`) |
@@ -289,10 +323,13 @@ Android's side of each is the file of the same name in `android/src/`.
 | URL test of Home and the config list, only on a tap | `net/src/url_test.rs`, `src/url_test.rs` |
 | DNSTT: DNS tunnels, a config for each protocol from a link or by hand (in `dns_tunnels.json`), spread over 1, 8, 12 or 16 resolvers; the resolver scanner (Global, a file, by hand; test domain, speed limit) and bank, saved as txt for other apps | `net/src/dnstt.rs`, `slipstream.rs`, `soar.rs`, `masterdns.rs`, `tunnel_links.rs`, `net/src/resolvers.rs`; `src/tunnels.rs`, `src/resolvers.rs` (the page, both apps) |
 | MHR: web requests through the user's Apps Script, a CA per install (never in backups), Google front scanner, MHR fetch route | `net/src/mhr.rs`, `src/mhr_ca.rs` |
-| Argo: public / bridge / falcon, each at a Cloudflare address of the user's if one is set, or through the spoof, whose address is then the only one read; the ClientHello is cut only by the TLS tricks the user set; its servers close port 80; the session is signed out of at the end | `net/src/argo.rs`, `src/argo.rs` |
+| Argo: public / bridge / falcon, each at a Cloudflare address, `argo::IP` at first, the user's, or DNS's where it is blank; the ClientHello is cut only by the TLS tricks the user set; its servers close port 80; the session is signed out of at the end | `net/src/argo.rs`, `src/argo.rs` |
 
 On Android an `opacity` on a row of a list is a layer of the GPU's each: dim by colour (`IconTile`'s `dim`). System Proxy is Linux's alone. What must outlive a
 dark screen (scans, server tests) is said by `working` in `activity.rs`, and `JiyuWork.java`, a foreground service, holds the wake lock for it.
+
+A default that every install is to get, whatever it has: `Settings::renew` in `src/store.rs` and `renew` in `android/src/builtin.rs`, once
+each, by `DEFAULTS`. Of 1.1.0: Argo's address, the spoof (on, `chatgpt.com`, a web request), and the profile Auto at that first start.
 
 A new setting touches, in order: `src/store.rs`, its page in `ui/app.slint`, `src/main.rs`, `android/src/settings.rs`, then
 the engine (`service/src/wg/plan.rs`, `net/`).
@@ -317,6 +354,7 @@ A new gRPC call must also be allowed in the service (`ALLOWED` in `service/src/e
 Linux x64: `packaging/build-deb.sh` builds Jiyu and its service into `dist/`
 (version in `Cargo.toml`, `service/`, `net/` and `android/` too, and in `android/AndroidManifest.xml` with a higher
 `versionCode`). The package's has an epoch, `1:`, as 1.0.0 came after 9.9.41.
+`packaging/build-arch.sh` makes Arch's package out of that deb, with nothing compiled again.
 
 GitHub builds both (`.github/workflows/build.yml`, by hand or for a tag `v*`, in the private repository `xdcore/jiyu`), with the same
 scripts. What git does not have comes from the repository's secrets: `PSIPHON_TACTICS` (base64), `TOR_BUILT_IN`, `SLIPNET_KEY` and

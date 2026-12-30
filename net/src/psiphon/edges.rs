@@ -122,6 +122,13 @@ impl Choice {
         let names = names.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';')).filter(|n| !n.is_empty()).map(String::from);
         Ok(Choice { theirs: theirs.map(Arc::new), names: names.collect() })
     }
+
+    /// For `cdn` alone: with no address of its own, the user's list is for another.
+    pub fn only(&mut self, cdn: &Cdn) {
+        // some of a long one tell
+        let its = |t: &Arc<Targets>| (0..t.total).step_by((t.total / 256).max(1) as usize).any(|i| Cdn::of(t.at(i).into()).name == cdn.name);
+        self.theirs = self.theirs.take().filter(its);
+    }
 }
 
 /// How often each name got through, less how often it did not. One that is on its way counts as a failure until it is back,
@@ -352,7 +359,7 @@ impl Finder {
 /// Told: each address that was looked at, and each that a tunnel came up through, with how long that took.
 pub async fn scan(settings: &Value, cdn: usize, ways: crate::dns::Ways, told: impl Fn(IpAddr, Option<Duration>)) -> Result<(), String> {
     let mut settings = settings.clone();
-    settings["unblocker"]["psiphon"]["edges"] = "".into();
+    (settings["unblocker"]["psiphon"]["edges"], settings["unblocker"]["psiphon"]["cdn"]) = ("".into(), "".into());
     let place = Place { hop: crate::chain::Hop::direct(ways.clone()), servers: crate::dns::Client::both(&settings, &ways)?, data: None, nested: false, log: crate::chain::quiet() };
     let finder = Arc::new(Finder::new(place, Options::from_settings(&settings, None)?));
     finder.scan(CDNS.get(cdn).ok_or("no such CDN")?, &told).await
@@ -385,6 +392,12 @@ mod tests {
         assert_eq!((choice.theirs.unwrap().total, choice.names.len()), (4 + 1 + 10 + 2, 2));
         assert!(Choice::new(" ", "").unwrap().theirs.is_none());
         assert!(Choice::new("nothing", "").is_err());
+        // of one CDN alone: a list with none of its addresses is left out
+        for (list, cdn, left) in [("2.16.0.0/30 151.101.0.1", 1, true), ("2.16.0.0/30", 1, false), ("2.16.0.0/30", 0, true), ("104.16.0.0/16", 0, false), ("104.16.0.0/16", 2, true)] {
+            let mut choice = Choice::new(list, "").unwrap();
+            choice.only(&CDNS[cdn]);
+            assert_eq!(choice.theirs.is_some(), left, "{list} for {}", CDNS[cdn].name);
+        }
     }
 
     /// The page's scan on the internet, for 25 s: `LIST=` the app's list, `CDN=1` Fastly, `NAME=` an SNI.
