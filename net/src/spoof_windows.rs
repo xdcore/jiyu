@@ -116,9 +116,12 @@ impl Info {
     }
 }
 
-/// The interface `from` leaves by, on `to` too.
+/// `to` goes past the tunnel where `from` does. The option itself is no guide: it is read in another byte order than it is set in.
 pub(super) fn same_way(from: &TcpStream, to: RawFd) -> io::Result<()> {
-    set(to, IPPROTO_IP, IP_UNICAST_IF, get(from.as_raw_fd(), IPPROTO_IP, IP_UNICAST_IF)?)
+    if get(from.as_raw_fd(), IPPROTO_IP, IP_UNICAST_IF)? == 0 {
+        return Ok(());
+    }
+    crate::windows::past(&*std::mem::ManuallyDrop::new(stream(to)), from.peer_addr()?.ip())
 }
 
 /// A socket's end is a reset: nothing of it stays at the server.
@@ -139,6 +142,7 @@ struct Address {
 const OUTBOUND: u32 = 1 << 17;
 /// The IP and TCP checksums are right
 const SUMMED: u32 = 1 << 21 | 1 << 22;
+const SNIFF: u64 = 1;
 const SEND_ONLY: u64 = 8;
 
 type Open = unsafe extern "C" fn(*const u8, i32, i16, u64) -> HANDLE;
@@ -149,10 +153,22 @@ type Shutdown = unsafe extern "C" fn(HANDLE, i32) -> i32;
 
 type Ends = (SocketAddrV4, SocketAddrV4);
 
-/// WinDivert, open: one way for packets out, and one in that has only those of `OURS`.
+/// The two sides' timestamps as a server's SYN-ACK has them, and when it came: Windows puts none on its probes.
+#[derive(Clone, Copy)]
+struct Stamps {
+    own: u32,
+    theirs: u32,
+    at: Instant,
+}
+/// Of so many connections, the newest
+const STAMPS: usize = 512;
+
+/// WinDivert, open: one way for packets out, one in that has only those of `OURS`, and one that sees the servers' SYN-ACKs.
 pub(super) struct Divert {
     out: isize,
     own: isize,
+    answers: isize,
+    stamps: Mutex<HashMap<Ends, Stamps>>,
     send: Send,
     shutdown: Shutdown,
     close: Close,
@@ -171,8 +187,11 @@ pub(super) fn is_root() -> bool {
 /// The driver is let go, till a connection wants it again: some games start beside none.
 pub fn rest() {
     if let Some(divert) = DIVERT.lock().unwrap().take() {
-        // SAFETY: a handle that is open till the last holder drops it; the thread that reads it ends
-        unsafe { (divert.shutdown)(divert.own as HANDLE, 1) };
+        // SAFETY: handles that are open till the last holder drops them; the threads that read them end
+        unsafe {
+            (divert.shutdown)(divert.own as HANDLE, 1);
+            (divert.shutdown)(divert.answers as HANDLE, 1);
+        }
     }
 }
 
@@ -226,10 +245,36 @@ impl Divert {
             // SAFETY: opened above, and nobody else's
             unsafe { close(own as HANDLE) };
         })?;
-        let divert = Arc::new(Divert { out, own, send, shutdown, close, waiting: Mutex::default() });
-        let taker = divert.clone();
+        let answers = made("inbound and !loopback and ip and tcp.Syn and tcp.Ack", 1, SNIFF).inspect_err(|_| {
+            // SAFETY: as above
+            unsafe { (close(own as HANDLE), close(out as HANDLE)) };
+        })?;
+        let divert = Arc::new(Divert { out, own, answers, send, shutdown, close, waiting: Mutex::default(), stamps: Mutex::default() });
+        let (taker, looker) = (divert.clone(), divert.clone());
         std::thread::Builder::new().name("jiyu-divert".into()).spawn(move || taker.take(recv))?;
+        std::thread::Builder::new().name("jiyu-answers".into()).spawn(move || looker.look(recv))?;
         Ok(divert)
+    }
+
+    /// Keeps the timestamps of each connection that opens, until `rest`.
+    fn look(&self, recv: Recv) {
+        let (mut packet, mut size, mut address) = (vec![0u8; 65_575], 0, Address { time: 0, bits: 0, reserved: 0, layer: [0; 16] });
+        // SAFETY: room of the size told, and an address of its layout
+        while unsafe { recv(self.answers as HANDLE, packet.as_mut_ptr(), packet.len() as u32, &mut size, &mut address) } != 0 {
+            let packet = &packet[..size as usize];
+            let (Some(((from, to), _)), Some((theirs, own))) = (read(packet), stamps(packet)) else { continue };
+            let mut all = self.stamps.lock().unwrap();
+            if all.len() >= STAMPS && let Some(oldest) = all.iter().min_by_key(|one| one.1.at).map(|one| *one.0) {
+                all.remove(&oldest);
+            }
+            all.insert((to, from), Stamps { own, theirs, at: Instant::now() });
+        }
+    }
+
+    /// `probe` with the timestamps that a packet of its connection has now, where they were seen.
+    fn stamp(&self, ends: &Ends, probe: &[u8]) -> Option<Vec<u8>> {
+        let known = *self.stamps.lock().unwrap().get(ends)?;
+        stamped(probe, known.own.wrapping_add(known.at.elapsed().as_millis() as u32), known.theirs)
     }
 
     /// The connections' own packets, each to whoever waits for one of its connection; until `rest`.
@@ -270,6 +315,7 @@ impl Drop for Divert {
         unsafe {
             (self.close)(self.own as HANDLE);
             (self.close)(self.out as HANDLE);
+            (self.close)(self.answers as HANDLE);
         }
     }
 }
@@ -282,6 +328,31 @@ fn read(packet: &[u8]) -> Option<(Ends, usize)> {
     let port = |at: usize| u16::from_be_bytes([tcp[at], tcp[at + 1]]);
     let carries = tcp.len().saturating_sub(usize::from(tcp[12] >> 4) * 4);
     Some(((SocketAddrV4::new(ip(12), port(0)), SocketAddrV4::new(ip(16), port(2))), carries))
+}
+
+/// Where a TCP header's options have the timestamps: this packet's and the one it echoes.
+fn stamps(packet: &[u8]) -> Option<(u32, u32)> {
+    let tcp = packet.get(usize::from(packet.first()? & 15) * 4..)?;
+    let mut options = tcp.get(20..usize::from(tcp.get(12)? >> 4) * 4)?;
+    loop {
+        options = match *options {
+            [1, ref rest @ ..] => rest,
+            [8, 10, a, b, c, d, e, f, g, h, ..] => return Some((u32::from_be_bytes([a, b, c, d]), u32::from_be_bytes([e, f, g, h]))),
+            [kind, size, ..] if kind > 1 => options.get(usize::from(size).max(2)..)?,
+            _ => return None,
+        }
+    }
+}
+
+/// The header of `probe`, which has no options, with timestamps as Windows writes them.
+fn stamped(probe: &[u8], own: u32, theirs: u32) -> Option<Vec<u8>> {
+    let end = usize::from(probe.first()? & 15) * 4 + 20;
+    let mut packet = probe.get(..end).filter(|p| p[end - 8] >> 4 == 5)?.to_vec();
+    packet[end - 8] = 8 << 4 | packet[end - 8] & 15;
+    packet.extend([1, 1, 8, 10]);
+    packet.extend(own.to_be_bytes());
+    packet.extend(theirs.to_be_bytes());
+    Some(packet)
 }
 
 pub(super) fn raw(_: &TcpStream, _: SocketAddrV4, _: SocketAddrV4) -> io::Result<Arc<Divert>> {
@@ -316,10 +387,16 @@ pub(super) async fn samples(socket: &TcpStream, from: SocketAddrV4, to: SocketAd
         }
         Ok(samples)
     };
-    let samples = gather.await;
+    let samples: io::Result<Vec<Vec<u8>>> = gather.await;
     divert.waiting.lock().unwrap().remove(&(from, to));
     socket.set_ttl(own)?;
-    samples
+    let stamps = Info::of(socket)?.stamped();
+    Ok(samples?.into_iter().map(|probe| if stamps { divert.stamp(&(from, to), &probe).unwrap_or(probe) } else { probe }).collect())
+}
+
+/// Whether a packet has timestamps: one opened before the driver was there is not known to.
+pub(super) fn has_stamps(sample: &[u8]) -> bool {
+    stamps(sample).is_some()
 }
 
 /// The pages of a file that a segment is sent from: what is in them when it goes again is what goes.
@@ -368,7 +445,9 @@ impl Pages {
                 let (mut size, mut flags) = (0, 0);
                 // SAFETY: the same socket and overlapped one, waited for to its end
                 if unsafe { WSAGetOverlappedResult(socket.as_raw_fd() as SOCKET, &at, &mut size, 1, &mut flags) } == 0 {
-                    return Err(other(format!("the fake packet: {}", io::Error::last_os_error())));
+                    let e = io::Error::last_os_error();
+                    let now = Info::of(socket)?;
+                    return if now.established() && now.0.BytesOut == before { Ok(false) } else { Err(other(format!("the fake packet: {e}"))) };
                 }
             }
         }
@@ -411,7 +490,81 @@ mod tests {
             println!("after {:?} the packet {:02x?}", began.elapsed(), sample);
             tokio::time::sleep(100 * MS).await;
         }
-        let pages = Pages::of(&[7; 600]).unwrap();
-        println!("pages sent: {:?}", pages.send(&socket, &Info::of(&socket).unwrap()).await);
+        println!("by interface {:?}", get(socket.as_raw_fd(), IPPROTO_IP, IP_UNICAST_IF));
+        crate::windows::past(&*socket, "1.1.1.1".parse().unwrap()).unwrap();
+        println!("past a tunnel, by interface {:?}", get(socket.as_raw_fd(), IPPROTO_IP, IP_UNICAST_IF));
+        for way in ["file 36 0 t", "file 36 1 t", "file 4 0 t", "file 32 0 t", "file 0 0 t", "file 36 0 n", "file 4 0 n", "memory"] {
+            for low in [false, true] {
+                println!("sent from {way}, dies {low}: {}", replaced(way, low).await.unwrap_or_else(|e| format!("failed: {e}")));
+            }
+        }
+    }
+
+    /// Sends bytes from memory that the system reads itself, puts a web request in their place, and says what came of it.
+    async fn replaced(way: &str, low: bool) -> io::Result<String> {
+        let web = b"GET / HTTP/1.1\r\nHost: 1.1.1.1\r\nConnection: close\r\nX-Pad: ";
+        let mut request = web.to_vec();
+        request.resize(596, b'a');
+        request.extend(b"\r\n\r\n");
+        let mut tcp = crate::congestion::connect("1.1.1.1:80".parse().unwrap()).await?;
+        let socket = std::mem::ManuallyDrop::new(stream(tcp.as_raw_fd()));
+        let (fd, own) = (socket.as_raw_fd() as SOCKET, socket.ttl()?);
+        if low {
+            socket.set_ttl(3)?;
+        }
+        let before = Info::of(&socket)?;
+        // SAFETY: an event of its own
+        let done = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        // for good: the system may read them for as long as the connection is there
+        let at = Box::leak(Box::new(windows_sys::Win32::System::IO::OVERLAPPED { hEvent: done, ..Default::default() }));
+        let memory = Box::leak(vec![7u8; 600].into_boxed_slice());
+        let words: Vec<&str> = way.split(' ').collect();
+        let mut file = None;
+        let r = if words[0] == "file" {
+            let name = std::env::temp_dir().join(format!("jiyu-try-{}", COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+            use std::os::windows::fs::OpenOptionsExt;
+            let mut made = File::options().read(true).write(true).create_new(true).attributes(if words[3] == "t" { 0x100 } else { 0x80 }).custom_flags(0x0400_0000).open(name)?;
+            made.write_all(memory)?;
+            // SAFETY: what it points to lives for good
+            let r = unsafe { TransmitFile(fd, made.as_raw_handle() as HANDLE, 600, if words[2] == "1" { 600 } else { 0 }, at, std::ptr::null(), words[1].parse().unwrap()) } != 0;
+            let e = io::Error::last_os_error();
+            file = Some(made);
+            if r { Ok(()) } else { Err(e) }
+        } else {
+            set(socket.as_raw_fd(), SOL_SOCKET, SO_SNDBUF, 0)?;
+            let (part, mut sent) = (WSABUF { len: 600, buf: memory.as_mut_ptr() }, 0);
+            // SAFETY: as above
+            let r = unsafe { WSASend(fd, &part, 1, &mut sent, 0, at, None) };
+            if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+        };
+        tokio::time::sleep(25 * MS).await;
+        let after = Info::of(&socket)?;
+        let ended = at.Internal;
+        match &mut file {
+            Some(file) => {
+                file.rewind()?;
+                file.write_all(&request)?;
+            }
+            None => memory.copy_from_slice(&request),
+        }
+        socket.set_ttl(own)?;
+        let mut answer = vec![0; 64];
+        let read = tokio::time::timeout(4 * SECOND, tokio::io::AsyncReadExt::read(&mut tcp, &mut answer)).await;
+        let said = match read { Ok(Ok(n)) => String::from_utf8_lossy(&answer[..n]).lines().next().unwrap_or("closed").to_string(), other => format!("{other:?}") };
+        Ok(format!("{r:?}, state {} to {}, bytes out {} to {}, its status {ended:#x}, then {:#x}; the answer: {said}", before.0.State, after.0.State, before.0.BytesOut, after.0.BytesOut, at.Internal))
+    }
+
+    #[test]
+    fn timestamps_put_and_read() {
+        let mut probe = vec![0x45; 41];
+        probe[32] = 0x50;
+        let packet = stamped(&probe, 7, 9).unwrap();
+        assert_eq!((packet.len(), stamps(&packet), stamps(&probe[..40])), (52, Some((7, 9)), None));
+        assert!(stamped(&packet, 1, 2).is_none(), "it has options");
+        // as a SYN-ACK has them: MSS, SACK, the timestamps, NOP, the window
+        let mut answer = packet[..40].to_vec();
+        answer[32] = 0xa0;
+        answer.extend([2, 4, 5, 180, 4, 2, 8, 10, 0, 0, 1, 0, 0, 0, 2, 0, 1, 3, 3, 7]);
+        assert_eq!(stamps(&answer), Some((256, 512)));
     }
 }

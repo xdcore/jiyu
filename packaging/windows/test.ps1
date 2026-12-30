@@ -35,11 +35,11 @@ foreach ($number in 8, 32) {
   try {
     Set-NetTCPSetting -SettingName InternetCustom -DelayedAckFrequency $number -DelayedAckTimeout 10
     Get-NetTCPSetting -SettingName InternetCustom | Format-List DelayedAckFrequency, DelayedAckTimeout, CongestionProvider | Out-String | Write-Host
-    netsh int tcp add supplementalsubnet template=internetcustom address=203.0.113.0/24
+    netsh int tcp add supplementalsubnet template=internetcustom family=ipv4 address=203.0.113.0/24
     netsh int tcp show supplementalsubnets
     Write-Host "one ACK for $number packets:"
     Acks
-    netsh int tcp delete supplementalsubnet address=203.0.113.0/24
+    netsh int tcp delete supplementalsubnet family=ipv4 address=203.0.113.0/24
   } catch { Write-Host "not so: $_" }
 }
 
@@ -159,7 +159,12 @@ $env:OWNER_PID = $PID
 
 Write-Host '== the spoof: a site that opens with a fake packet before it, by each way'
 & .\test-net.exe --ignored --nocapture --exact spoof::tests::live 2>&1 | Tee-Object spoof.log | Select-String 'opened|panicked|test result' | ForEach-Object { "$_" }
-& .\test-net.exe --ignored --nocapture this_windows 2>&1 | Select-String 'TTL|stamped|after|pages|panicked' | ForEach-Object { "$_" }
+pktmon start --capture --pkt-size 120 --file-name stamps.etl | Out-Null
+& .\test-net.exe --ignored --nocapture this_windows 2>&1 | Select-String 'TTL|stamped|after|interface|sent from|panicked' | ForEach-Object { "$_" }
+pktmon stop | Out-Null
+pktmon etl2txt stamps.etl --out stamps.log | Out-Null
+Get-Content stamps.log | Select-String 'TS val' | Select-String '> 1\.1\.1\.1\.(443|80):' | Select-Object -First 40 | ForEach-Object { "$_".Trim() }
+Remove-Item stamps.etl
 $env:WAYS = 'timestamp-http,seq-http'
 foreach ($site in 'www.wikipedia.org', 'github.com', 'www.google.com') {
   $env:SITE = $site

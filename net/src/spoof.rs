@@ -143,6 +143,11 @@ impl Spoof {
             ttl if mode == Mode::Ttl && !ttl.is_empty() => Ttl::From(ttl.parse().ok().filter(|t| (1..=64).contains(t)).ok_or("Spoof: a TTL is a number from 1 to 64")?),
             _ => Ttl::Before(if s["less"] == 1 { 1 } else { 2 }),
         };
+        // the driver has to see a connection open to know its timestamps
+        #[cfg(windows)]
+        if mode != Mode::Ttl {
+            is_root();
+        }
         Ok(Some(Arc::new(Spoof { mode, name, http: s["http"] == true, ttl })))
     }
 
@@ -375,6 +380,10 @@ async fn dropped(socket: &TcpStream, (from, to): (SocketAddrV4, SocketAddrV4), s
             Err(_) if !went => return Ok(None),
             Err(e) => return Err(e),
         };
+        #[cfg(windows)]
+        if spoof.mode == Mode::Timestamp && !went && !samples.iter().all(|sample| system::has_stamps(sample)) {
+            return Ok(None);
+        }
         for (i, (part, sample)) in parts.iter().zip(samples).enumerate() {
             let change = Change { seq: change.seq.wrapping_add((i * info.mss()) as u32), push: i + 1 == parts.len(), ..change };
             let packet = crate::packet::forged(&sample, change, part).ok_or_else(|| other("not the kernel's packet"))?;
