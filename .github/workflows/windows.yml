@@ -1,0 +1,20 @@
+name: Windows
+# The Windows port, on a real Windows: for its branch alone, never a release
+on:
+  push:
+    branches: [windows]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - shell: pwsh
+        run: |
+          cmd /c ver
+          rustc -O packaging/windows/probe.rs -o probe.exe
+          ./probe.exe
+          netsh int tcp show supplemental
+          netsh int tcp show global

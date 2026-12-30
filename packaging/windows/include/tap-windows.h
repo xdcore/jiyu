@@ -1,0 +1,12 @@
+/* What OpenVPN's core names of the TAP driver's own header. Jiyu gives it a TUN of its own, so none of this ever runs. */
+#pragma once
+#define TAP_WIN_CONTROL_CODE(request) CTL_CODE(FILE_DEVICE_UNKNOWN, request, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define TAP_WIN_IOCTL_GET_VERSION TAP_WIN_CONTROL_CODE(2)
+#define TAP_WIN_IOCTL_CONFIG_POINT_TO_POINT TAP_WIN_CONTROL_CODE(5)
+#define TAP_WIN_IOCTL_SET_MEDIA_STATUS TAP_WIN_CONTROL_CODE(6)
+#define TAP_WIN_IOCTL_GET_LOG_LINE TAP_WIN_CONTROL_CODE(8)
+#define TAP_WIN_IOCTL_CONFIG_TUN TAP_WIN_CONTROL_CODE(10)
+#define TAP_WIN_SUFFIX ".tap"
+#define ADAPTER_KEY "SYSTEM\\CurrentControlSet\\Control\\Class\\{4D36E972-E325-11CE-BFC1-08002BE10318}"
+#define NETWORK_CONNECTIONS_KEY "SYSTEM\\CurrentControlSet\\Control\\Network\\{4D36E972-E325-11CE-BFC1-08002BE10318}"
+#define USERMODEDEVICEDIR "\\\\.\\Global\\"
