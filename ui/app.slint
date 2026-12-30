@@ -1367,6 +1367,8 @@ export component AppWindow inherits Window {
     default-font-size: 14px;
 
     in property <bool> android-ui;
+    /// The desktop's app on Windows
+    in property <bool> windows-ui;
     in property <bool> android-builtin-ready;
     in property <string> android-builtin-note;
     in property <bool> android-psiphon-ready;
@@ -3115,6 +3117,7 @@ export component AppWindow inherits Window {
                     Text {
                         text: root.mhr-ca-note != "" ? root.mhr-ca-note : root.android-ui ?
                             "For HTTPS, install the certificate in Android's security settings. The app making the request must trust user certificates." :
+                            root.windows-ui ? "Install adds it to those you trust, which every browser here reads: Windows shows it and asks you." :
                             "Install adds it to the system (asks for your password). Chrome, Brave, Edge and Chromium don't read the system's store: with libnss3-tools installed (sudo apt install libnss3-tools) Install adds it to theirs too; otherwise save the certificate and import it in the browser: Settings > Privacy and security > Security > Manage certificates > Authorities > Import, and trust it for websites. Firefox: Settings > Privacy & Security > Certificates > View Certificates > Authorities > Import, tick 'Trust this CA to identify websites'.";
                         color: Theme.muted;
                         font-size: 12px;
@@ -5256,7 +5259,7 @@ export component AppWindow inherits Window {
                             font-weight: 600;
                         }
                         Note {
-                            text: "This system's own browser, for every connection: " + (root.android-ui ? "Chrome on Android." : "Firefox on Linux.");
+                            text: "This system's own browser, for every connection: " + (root.android-ui ? "Chrome on Android." : root.windows-ui ? "Chrome on Windows." : "Firefox on Linux.");
                         }
                     }
                 }

@@ -383,9 +383,9 @@ Linux x64: `packaging/build-deb.sh` builds Jiyu and its service into `dist/`
 `versionCode`). The package's has an epoch, `1:`, as 1.0.0 came after 9.9.41.
 `packaging/build-arch.sh` makes Arch's package out of that deb, with nothing compiled again.
 
-GitHub builds both (`.github/workflows/build.yml`, by hand or for a tag `v*`, in the private repository `xdcore/jiyu`), with the same
+GitHub builds all three (`.github/workflows/build.yml`, by hand or for a tag `v*`, in the private repository `xdcore/jiyu`), with the same
 scripts. What git does not have comes from the repository's secrets: `PSIPHON_TACTICS` (base64), `TOR_BUILT_IN`, `SLIPNET_KEY` and
-`ANDROID_KEYSTORE` (base64), the key that the phone's Jiyu is signed with. A run on `main` or a tag whose builds both pass
+`ANDROID_KEYSTORE` (base64), the key that the phone's Jiyu is signed with. A run on `main` or a tag whose builds all pass
 makes the release `v<version>`; one that is there already is left as it is and the run fails: raise the version first.
 
 Windows x64, on Linux: `packaging/build-windows.sh` makes `dist/Jiyu-<version>-setup.exe` (mingw's posix g++, nasm, NSIS; here the last two are

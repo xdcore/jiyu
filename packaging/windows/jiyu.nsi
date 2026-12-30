@@ -33,9 +33,10 @@ VIAddVersionKey LegalCopyright "XD and Claude"
 !insertmacro MUI_LANGUAGE English
 
 Function .onInit
+  ; the call that gives the TUN its DNS server came with 2004
   ${IfNot} ${RunningX64}
-  ${OrIfNot} ${AtLeastWin10}
-    MessageBox MB_ICONSTOP "Jiyu needs a 64-bit Windows 10 or newer." /SD IDOK
+  ${OrIfNot} ${AtLeastBuild} 19041
+    MessageBox MB_ICONSTOP "Jiyu needs a 64-bit Windows 10, version 2004 or newer, or Windows 11." /SD IDOK
     Abort
   ${EndIf}
   SetShellVarContext all

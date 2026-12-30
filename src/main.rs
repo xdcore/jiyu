@@ -125,6 +125,7 @@ fn main() -> Result<(), slint::PlatformError> {
     fonts::own()?;
     let ui = AppWindow::new()?;
     ui.set_app_version(env!("CARGO_PKG_VERSION").into());
+    ui.set_windows_ui(cfg!(windows));
     ui.set_inbound_bbr_kernel(jiyu_net::congestion::kernel_has_bbr());
     // the desktop entry's name: the dock groups the window under its icon (Wayland app id, X11 class);
     // it needs the platform AppWindow::new made, and is read when the window is shown

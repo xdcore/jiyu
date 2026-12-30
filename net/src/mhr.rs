@@ -917,8 +917,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("jiyu-mhr-ca-{}", std::process::id()));
         let (cert, key) = (dir.join("ca.crt"), dir.join("ca.key"));
         let ca = Authority::ensure(&cert, &key).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(std::fs::metadata(&key).unwrap().permissions().mode() & 0o777, 0o600);
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&key).unwrap().permissions()) & 0o777, 0o600);
         assert_eq!(Authority::ensure(&cert, &key).unwrap().pem(), ca.pem(), "kept, not made again");
         let leaf = ca.leaf("Example.COM.").unwrap();
         let mut store = btls::x509::store::X509StoreBuilder::new().unwrap();
