@@ -493,7 +493,10 @@ mod tests {
         println!("by interface {:?}", get(socket.as_raw_fd(), IPPROTO_IP, IP_UNICAST_IF));
         crate::windows::past(&*socket, "1.1.1.1".parse().unwrap()).unwrap();
         println!("past a tunnel, by interface {:?}", get(socket.as_raw_fd(), IPPROTO_IP, IP_UNICAST_IF));
-        for way in ["file 36 0 t", "file 36 1 t", "file 4 0 t", "file 32 0 t", "file 0 0 t", "file 36 0 n", "file 4 0 n", "memory"] {
+        println!("sends by {:?}", get(socket.as_raw_fd(), IPPROTO_TCP, TCP_CONGESTION_ALGORITHM));
+        let plain = TcpStream::connect(to).unwrap();
+        println!("sends by {:?}, one that chose nothing", get(plain.as_raw_fd(), IPPROTO_TCP, TCP_CONGESTION_ALGORITHM));
+        for way in ["file 36 0 t", "file 4 0 t", "file 32 0 t", "memory"] {
             for low in [false, true] {
                 println!("sent from {way}, dies {low}: {}", replaced(way, low).await.unwrap_or_else(|e| format!("failed: {e}")));
             }
@@ -525,6 +528,8 @@ mod tests {
             use std::os::windows::fs::OpenOptionsExt;
             let mut made = File::options().read(true).write(true).create_new(true).attributes(if words[3] == "t" { 0x100 } else { 0x80 }).custom_flags(0x0400_0000).open(name)?;
             made.write_all(memory)?;
+            // it is sent from where the file stands, whatever the overlapped one says
+            made.rewind()?;
             // SAFETY: what it points to lives for good
             let r = unsafe { TransmitFile(fd, made.as_raw_handle() as HANDLE, 600, if words[2] == "1" { 600 } else { 0 }, at, std::ptr::null(), words[1].parse().unwrap()) } != 0;
             let e = io::Error::last_os_error();

@@ -1,6 +1,6 @@
 fn main() {
     // functions that came out the same are kept once
-    if std::env::var("PROFILE").as_deref() == Ok("release") {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") && std::env::var("PROFILE").as_deref() == Ok("release") {
         println!("cargo:rustc-link-arg-bins=-Wl,--icf=all");
     }
     // the service's API, server and client (the engine module serves the same): proto/ is the core's copy

@@ -1,6 +1,6 @@
 # test.ps1 FOLDER: Jiyu on a real Windows that is thrown away after it (GitHub's), as an administrator. FOLDER has the test programs, the
 # app, the service, `probe` and the drivers. Pictures of the app go to FOLDER\pictures
-param([string]$Folder)
+param([string]$Folder, [switch]$Quick)
 $ErrorActionPreference = 'Continue'
 $script:fails = 0
 function Check($Name, $Ok, $Why = '') {
@@ -9,6 +9,31 @@ function Check($Name, $Ok, $Why = '') {
 function Trace { (curl.exe -s -m 15 https://www.cloudflare.com/cdn-cgi/trace) -join ' ' }
 Set-Location $Folder
 New-Item -ItemType Directory -Force pictures | Out-Null
+
+if ($Quick) {
+  # one question asked of a real Windows, and nothing else
+  function Look { & .\test-net.exe --ignored --nocapture this_windows 2>&1 | Select-String 'sends by|sent from|panicked' | ForEach-Object { "$_" } }
+  function Which {
+    $l = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 4188); $l.Start()
+    $open = foreach ($to in '127.0.0.1:4188', '1.1.1.1:443', '8.8.8.8:443') { $c = [Net.Sockets.TcpClient]::new(); $c.Connect($to.Split(':')[0], $to.Split(':')[1]); $c }
+    Get-NetTCPConnection -State Established | Where-Object RemotePort -in 4188, 443 | Format-Table RemoteAddress, RemotePort, AppliedSetting | Out-String | Write-Host
+    $open | ForEach-Object { $_.Close() }; $l.Stop()
+  }
+  Look; Which
+  $script = @('set supplemental template=internetcustom congestionprovider=bbr2 delayedackfrequency=8 delayedacktimeout=10',
+    'add supplementalsubnet template=internetcustom family=ipv4 address=0.0.0.0/1', 'add supplementalsubnet template=internetcustom family=ipv4 address=128.0.0.0/1',
+    'add supplementalsubnet template=automatic family=ipv4 address=127.0.0.0/8', 'add supplementalsubnet template=automatic family=ipv4 address=10.0.0.0/8',
+    'add supplementalsubnet template=internetcustom family=ipv6 address=2000::/3') | ForEach-Object { "int tcp $_" }
+  Set-Content way.txt $script
+  Measure-Command { netsh -f way.txt | Out-Host } | ForEach-Object { "netsh took $($_.TotalMilliseconds) ms" }
+  netsh int tcp show supplementalsubnets
+  netsh int tcp show supplemental template=internetcustom
+  Look; Which
+  Set-Content back.txt ((($script | Select-Object -Skip 1) -replace ' add ', ' delete ' -replace 'template=\S+ ', '') + 'int tcp set supplemental template=internetcustom congestionprovider=cubic delayedackfrequency=2 delayedacktimeout=40')
+  netsh -f back.txt
+  netsh int tcp show supplementalsubnets
+  exit 0
+}
 
 Write-Host '== the tests of the code'
 $env:HELLOS = "$PSScriptRoot\..\..\net\src\hellos"
