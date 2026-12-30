@@ -12,7 +12,7 @@ New-Item -ItemType Directory -Force pictures | Out-Null
 
 if ($Quick) {
   # one question asked of a real Windows, and nothing else
-  & .\test-service.exe --ignored --nocapture templates 2>&1 | ForEach-Object { "$_" }
+  & .\test-service.exe --ignored --nocapture a_template_for 2>&1 | ForEach-Object { "$_" }
   exit 0
 }
 
@@ -34,9 +34,10 @@ $nics | Format-Table Name, InterfaceDescription, ifIndex, LinkSpeed | Out-String
 Get-NetIPAddress -AddressFamily IPv4 | Format-Table InterfaceAlias, IPAddress, PrefixLength | Out-String -Width 160 | Write-Host
 function Sent { ($nics | Get-NetAdapterStatistics | Measure-Object SentUnicastPackets -Maximum).Maximum }
 
-Write-Host '== the ACKs of a slow download by TCP'
-function Acks { & .\test-service.exe --ignored --nocapture acks_of_a_slow_line 2>&1 | Select-String 'fewer|panicked' | ForEach-Object { "$_" } }
-Acks
+& .\test-service.exe --ignored --nocapture a_template_for 2>&1 | Select-String 'panicked|left|right' | ForEach-Object { "$_" }
+Check "BBR and fewer ACKs by Windows' own template, for the service alone" ($LASTEXITCODE -eq 0)
+& .\test-service.exe --ignored --nocapture acks_of_a_slow_line 2>&1 | Select-String 'fewer|panicked' | ForEach-Object { "$_" }
+Check 'the TUN from end to end, and a slow download with fewer ACKs' ($LASTEXITCODE -eq 0)
 
 Write-Host '== the service'
 $home_ = 'C:\Program Files\Jiyu'
@@ -88,6 +89,10 @@ function Carried($Name, $Settings, $Expect) {
   Check "$Name has its adapter up" ($adapter.Status -eq 'Up') $adapter.Status
   Write-Host "${Name}: $(First)"
   Write-Host "again: $(First)"
+  $open = [Net.Sockets.TcpClient]::new('1.1.1.1', 443)
+  $by = (Get-NetTCPConnection -LocalPort $open.Client.LocalEndPoint.Port -RemotePort 443).AppliedSetting
+  $open.Close()
+  Check "$Name has the apps' TCP by that template" ($by -eq 'InternetCustom') $by
   $began = Get-Date
   $asked = Resolve-DnsName example.com -Type A -DnsOnly -ErrorAction SilentlyContinue
   Check "$Name answers the system's lookups" ($asked.IPAddress.Count -gt 0) "in $(((Get-Date) - $began).TotalMilliseconds) ms"

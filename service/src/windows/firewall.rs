@@ -153,7 +153,7 @@ impl Engine {
             let (kind, sublayer, context) = match then {
                 Then::Pass => (FWP_ACTION_PERMIT, GUID::from_u128(of), 0),
                 Then::Block => (FWP_ACTION_BLOCK, GUID::from_u128(of), 0),
-                Then::Template(which) => (FWP_ACTION_CALLOUT_TERMINATING, FWPM_SUBLAYER_TCP_TEMPLATES, which),
+                Then::Template(which) => (FWP_ACTION_CALLOUT_INSPECTION, FWPM_SUBLAYER_TCP_TEMPLATES, which),
             };
             let filter = FWPM_FILTER0 {
                 filterKey: GUID::from_u128(of + *number),
@@ -241,22 +241,18 @@ impl DnsAlone {
 /// the local network's are left alone: Windows' BBR stalls some of them.
 pub struct Template(#[allow(dead_code)] Engine);
 
-/// InternetCustom, as NetTCPIP's `SettingName` counts them
+/// InternetCustom, as `netsh int tcp add supplementalsubnet` has it in its own filters
 const CUSTOM: u64 = 4;
 
 impl Template {
     pub fn new(tunnel: Option<u64>) -> Result<Template, String> {
-        Template::of(tunnel, CUSTOM)
-    }
-
-    fn of(tunnel: Option<u64>, which: u64) -> Result<Template, String> {
         let engine = Engine::open(true)?;
         let service = std::env::current_exe().map_err(|e| e.to_string())?;
         // each has its own numbers, as both may be there
         let mut number = if tunnel.is_some() { 2 } else { 0 };
         engine.at_once(|| match tunnel {
-            Some(luid) => engine.filter(TEMPLATE, &mut number, Then::Template(which), &[When::Interface(luid)]),
-            None => engine.filter(TEMPLATE, &mut number, Then::Template(which), &[When::Program(&service), When::NotLoopback]),
+            Some(luid) => engine.filter(TEMPLATE, &mut number, Then::Template(CUSTOM), &[When::Interface(luid)]),
+            None => engine.filter(TEMPLATE, &mut number, Then::Template(CUSTOM), &[When::Program(&service), When::NotLoopback]),
         })?;
         Ok(Template(engine))
     }
@@ -266,54 +262,22 @@ impl Template {
 mod tests {
     use super::*;
 
-    /// What Windows' own filters of its TCP templates are, and which of ours has the effect, on what goes out and on this host's own.
+    /// This program's connections send by BBR while it lives, though they ask for nothing; those to this host itself never do.
     #[test]
-    #[ignore = "an administrator, a computer to throw away"]
-    fn templates() {
-        use jiyu_net::windows::get;
-        let guid = |g: GUID| format!("{:08x}-{:04x}-{:04x}-{:02x?}", g.data1, g.data2, g.data3, g.data4);
-        let netsh = |line: &str| {
-            let began = std::time::Instant::now();
-            let said = std::process::Command::new("netsh").args(["int", "tcp"]).args(line.split(' ')).output().unwrap().stdout;
-            println!("netsh {line}: {} in {:?}", String::from_utf8_lossy(&said).trim(), began.elapsed());
-        };
-        netsh("set supplemental template=internetcustom congestionprovider=bbr2 delayedackfrequency=8 delayedacktimeout=10");
-        for (i, name) in ["internet", "datacenter", "compat", "datacentercustom", "internetcustom", "automatic"].into_iter().enumerate() {
-            netsh(&format!("add supplementalsubnet template={name} family=ipv4 address=203.0.{i}.0/24"));
-        }
-        {
-            let engine = Engine::open(true).unwrap();
-            let (mut all, mut entries, mut many) = (std::ptr::null_mut(), std::ptr::null_mut(), 0);
-            // SAFETY: an open engine, and the list it makes, read while it is there
-            unsafe {
-                told(FwpmFilterCreateEnumHandle0(engine.0, std::ptr::null(), &mut all)).unwrap();
-                told(FwpmFilterEnum0(engine.0, all, 100_000, &mut entries, &mut many)).unwrap();
-                for filter in std::slice::from_raw_parts(entries, many as usize).iter().map(|f| &**f) {
-                    if guid(filter.subLayerKey) == guid(FWPM_SUBLAYER_TCP_TEMPLATES) {
-                        let to = (0..filter.numFilterConditions as usize).map(|i| &*filter.filterCondition.add(i)).map(|c| {
-                            let value = if c.conditionValue.r#type == FWP_V4_ADDR_MASK { format!("{:08x}", (*c.conditionValue.Anonymous.v4AddrMask).addr) } else { format!("type {}", c.conditionValue.r#type) };
-                            format!("{} {value}", guid(c.fieldKey))
-                        }).collect::<Vec<_>>();
-                        println!("a filter: layer {} action {:#x} callout {} context {:#x} flags {:#x} weight {} of {to:?}", guid(filter.layerKey), filter.action.r#type, guid(filter.action.Anonymous.calloutKey), filter.Anonymous.rawContext, filter.flags, filter.weight.r#type);
-                    }
-                }
-            }
-        }
-        for i in 0..6 {
-            netsh(&format!("delete supplementalsubnet family=ipv4 address=203.0.{i}.0/24"));
-        }
-        let by = |to: &str| TcpStream::connect(to).map(|tcp| get(jiyu_net::fd::AsRawFd::as_raw_fd(&tcp), 6, 12));
-        let here = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let here = here.local_addr().unwrap().to_string();
-        println!("with none: out by {:?}, here by {:?}", by("1.1.1.1:443"), by(&here));
-        for which in 0..12 {
-            match Template::of(None, which) {
-                Ok(_there) => println!("our filter {which}: out by {:?}, here by {:?}", by("1.1.1.1:443"), by(&here)),
-                Err(e) => println!("our filter {which}: {e}"),
-            }
-        }
-        println!("after them: out by {:?}", by("1.1.1.1:443"));
+    #[ignore = "an administrator, a network, a Windows that has BBR"]
+    fn a_template_for_the_service_alone() {
+        const CUBIC: i32 = 5;
+        const BBR: i32 = 6;
+        let by = |to: &str| jiyu_net::windows::get(jiyu_net::fd::AsRawFd::as_raw_fd(&TcpStream::connect(to).unwrap()), 6, 12).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let here = listener.local_addr().unwrap().to_string();
+        assert_eq!((by("1.1.1.1:443"), by(&here)), (CUBIC, CUBIC));
+        let there = crate::wg::net::sends().expect("no template");
+        assert_eq!((by("1.1.1.1:443"), by(&here)), (BBR, CUBIC));
+        drop(there);
+        assert_eq!(by("1.1.1.1:443"), CUBIC);
     }
+
     use std::net::{TcpStream, UdpSocket};
     use std::time::Duration;
 

@@ -68,12 +68,18 @@ picked by `cfg` (`#[cfg_attr(windows, path = …)]`). A change to one side's fil
 - WFP (`firewall.rs`): the kill switch's filters stay when the service dies, till the computer starts again; those that hold back lookups by other
   networks' DNS servers go with the service.
 - A socket's options are set before it connects, later they are refused: BBR is number 6 of `TCP_CONGESTION_ALGORITHM` (in no document; found by
-  asking a Windows of each by name, 2026-12-30; from Windows 11 22H2), timestamps are asked for. The number of ACKs cannot be made less: the ioctl for it takes 1 alone.
-  So a new place that dials uses `congestion::connect`, or `choose` on a socket not connected yet.
+  asking a Windows of each by name, 2026-12-30; from Windows 11 22H2), timestamps are asked for. So a new place that dials uses
+  `congestion::connect`, or `choose` on a socket not connected yet.
+- BBR for the apps' TCP and Fewer ACKs for the tunnels' own (`net::sends`): by Windows' TCP template InternetCustom, whose numbers `netsh` sets, and
+  filters of ours (`firewall::Template`) that give it to the service's connections and to all that goes into the TUN, and end with the service.
+  Never for everything, as guides on the internet do: Windows' BBR stalls programs that speak over 127.0.0.1. Reads at intervals
+  (`roam::Pace`) save no ACK there, and cost MASQUE over HTTP/2 three quarters of its speed.
 - Windows' store has only the roots it has needed so far, and gets each when it first wants it: `tls::system_roots` has Mozilla's beside them.
 - Its clock wakes a program each 16 ms, too seldom for a pace: `windows::Ticks` makes it 1 ms while an engine runs, and in a test that has a pace.
 - The spoof: a packet of ours goes by WinDivert, made from the probe that `SIO_KEEPALIVE_VALS` has the system send, which is caught by its TTL (213) and
-  never leaves. The driver is let go at each disconnect (`spoof::rest`). ttl needs none: the pages of a file that `TransmitFile` sent. The app itself has that one alone.
+  never leaves. Windows puts no timestamps on it: they are the connection's own, seen in its server's SYN-ACK. The driver is let go at each
+  disconnect (`spoof::rest`). ttl needs none: the pages of a file that `TransmitFile` sent, from where the file stands, and has till the server
+  has acknowledged them. The app itself has that one alone, for Proton's API and every download.
 
 ### The engine, `service/src/wg/`
 
@@ -365,6 +371,8 @@ A new gRPC call must also be allowed in the service (`ALLOWED` in `service/src/e
 There is no Windows here. A push to the branch `windows` builds the tests on GitHub's Linux (`packaging/windows/build-tests.sh`, which runs here
 too) and runs them on its Windows Server 2025 (`packaging/windows/test.ps1`: the tests of the code, the service, a connect by Fragment, WARP and
 MASQUE, the kill switch, the spoof, the CAPTCHA window, pictures of the app in the artifact `seen`). It costs the owner's minutes, Windows' twice.
+`[setup]` in the commit's message has the installer built as users get it and tried there too (`test-setup.ps1`), the artifact `setup`; `[quick]` asks
+only what stands in `test.ps1` under `$Quick`.
 
 ## Not in git
 
