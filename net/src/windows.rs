@@ -307,6 +307,47 @@ mod tests {
         }
     }
 
+    /// A download of 22 Mbit/s from this host itself, a packet at a time: how many ACKs it costs, read at once and by `roam::Pace`.
+    #[test]
+    #[ignore = "a quiet computer"]
+    fn acks_of_a_slow_line() {
+        use std::io::Write;
+        use tokio::io::AsyncReadExt;
+        const PORT: u16 = 4177;
+        let segments = || {
+            let mut all = MIB_TCPSTATS_LH::default();
+            // SAFETY: a table of its size to be filled
+            unsafe { GetTcpStatisticsEx(&mut all, AF_INET.into()) };
+            all.dwOutSegs
+        };
+        let _ticks = Ticks::fine();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", PORT)).unwrap();
+        let sender = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let mut to = listener.accept().unwrap().0;
+                to.set_nodelay(true).unwrap();
+                let began = std::time::Instant::now();
+                for i in 0..8000u32 {
+                    while began.elapsed() < Duration::from_micros(500) * i {
+                        std::thread::yield_now();
+                    }
+                    to.write_all(&[7; 1400]).unwrap();
+                }
+            }
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        for paced in [false, true] {
+            let before = segments();
+            runtime.block_on(async {
+                let tcp = tokio::net::TcpStream::connect(("127.0.0.1", PORT)).await.unwrap();
+                let (mut from, mut room) = (if paced { crate::roam::Roaming::out(tcp) } else { crate::roam::Roaming::still(tcp) }, vec![0; 1 << 16]);
+                while from.read(&mut room).await.unwrap() > 0 {}
+            });
+            println!("paced {paced}: {} ACKs for 8000 packets", (segments() - before).saturating_sub(8000));
+        }
+        sender.join().unwrap();
+    }
+
     /// This host's own network: it has a way out, a DNS server, and answers its own ping.
     #[tokio::test]
     #[ignore = "a network"]

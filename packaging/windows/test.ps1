@@ -25,7 +25,20 @@ Write-Host '== DNS and the network with no tunnel, to compare with'
 & .\test-net.exe --ignored --nocapture every_way_for_real 2>&1 | Select-String '://|panicked' | ForEach-Object { "$_" }
 $nics = Get-NetAdapter | Where-Object Status -eq 'Up'
 $nics | Format-Table Name, InterfaceDescription, ifIndex, LinkSpeed | Out-String -Width 160 | Write-Host
+Get-NetIPAddress -AddressFamily IPv4 | Format-Table InterfaceAlias, IPAddress, PrefixLength | Out-String -Width 160 | Write-Host
 function Sent { ($nics | Get-NetAdapterStatistics | Measure-Object SentUnicastPackets -Maximum).Maximum }
+
+Write-Host '== the ACKs of a slow download by TCP: read at once and at intervals, then with the system told to send fewer'
+function Acks { & .\test-net.exe --ignored --nocapture acks_of_a_slow_line 2>&1 | Select-String 'paced|panicked' | ForEach-Object { "$_" } }
+Acks
+foreach ($number in 8, 32) {
+  Set-NetTCPSetting -SettingName InternetCustom -DelayedAckFrequency $number -DelayedAckTimeout 10
+  $only = New-NetTransportFilter -SettingName InternetCustom -DestinationPrefix 127.0.0.1/32 -RemotePortStart 4177 -RemotePortEnd 4177
+  Write-Host "one ACK for $number packets:"
+  Get-NetTCPSetting -SettingName InternetCustom | Format-List DelayedAckFrequency, DelayedAckTimeout, CongestionProvider | Out-String | Write-Host
+  Acks
+  $only | Remove-NetTransportFilter -Confirm:$false
+}
 
 Write-Host '== the service'
 $home_ = 'C:\Program Files\Jiyu'
@@ -97,6 +110,14 @@ Carried 'WARP' @{ 'builtin-profile' = 'warp' } 'warp=on'
 Carried 'MASQUE' @{ 'builtin-profile' = 'warp_masque' } 'warp=on'
 Carried 'WARP by the rules' @{ 'builtin-profile' = 'warp'; 'route-rule' = @{ rules = @(@{ enabled = $true; name = 'one'; outbound = 'direct'; domain_suffix = @('example.org') }) } } 'warp=on'
 
+Write-Host "== beside another network with the DNS server's address, as Docker's or WSL's may be"
+New-NetIPAddress -InterfaceAlias ($nics | Where-Object Name -like 'vEthernet*' | Select-Object -First 1).Name -IPAddress 172.19.7.1 -PrefixLength 16 | Out-Null
+Settings @{ 'builtin-profile' = 'fragment' }
+& .\probe.exe start | Out-Null
+Check 'the lookups still go into the tunnel' ((Resolve-DnsName example.net -Type A -DnsOnly -ErrorAction SilentlyContinue).IPAddress.Count -gt 0)
+& .\probe.exe stop | Out-Null
+Remove-NetIPAddress -IPAddress 172.19.7.1 -Confirm:$false
+
 Write-Host '== what 50 MB take: speed, and the packets sent for them'
 function Weigh($Name) {
   $sent = Sent
@@ -129,8 +150,16 @@ $env:OWNER_PID = $PID
 
 Write-Host '== the spoof: a site that opens with a fake packet before it, by each way'
 & .\test-net.exe --ignored --nocapture --exact spoof::tests::live 2>&1 | Tee-Object spoof.log | Select-String 'opened|panicked|test result' | ForEach-Object { "$_" }
+& .\test-net.exe --ignored --nocapture this_windows 2>&1 | Select-String 'TTL|stamped|after|pages|panicked' | ForEach-Object { "$_" }
+$env:WAYS = 'timestamp-http,seq-http'
+foreach ($site in 'www.wikipedia.org', 'github.com', 'www.google.com') {
+  $env:SITE = $site
+  Write-Host "at ${site}:"
+  & .\test-net.exe --ignored --nocapture --exact spoof::tests::live 2>&1 | Select-String 'let through|panicked' | ForEach-Object { "$_" }
+}
+Remove-Item Env:WAYS, Env:SITE
 foreach ($mode in 'seq', 'ttl', 'timestamp', 'ack', 'no-ack') {
-  Check "the spoof by $mode ends no connection" ((Get-Content spoof.log | Out-String) -match "(?m)^$mode\s+a fake name let through\s+1[12] of 12")
+  Check "the spoof by $mode ends no connection" ((Get-Content spoof.log | Out-String) -match "(?m)^$mode\d*\s+a fake name let through\s+1[12] of 12")
 }
 
 Write-Host '== the same with the TUN up: do they leave by the real network, or go into the TUN?'
@@ -141,9 +170,9 @@ Settings @{ 'builtin-profile' = 'fragment' }
 & .\probe.exe start
 $parts = pktmon list
 $parts | Select-Object -First 25 | ForEach-Object { "$_" }
-$nic = $parts | Select-String '^\s*(\d+)\s+\S+.*(Hyper-V|Ethernet|Virtual Function|Mellanox)' | Where-Object { "$_" -notmatch 'Jiyu|Wintun|Loopback' } | Select-Object -First 1
-if ($nic) {
-  $id = $nic.Matches[0].Groups[1].Value
+$mac = (Get-NetAdapter -InterfaceIndex (Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Where-Object InterfaceAlias -ne 'Jiyu' | Select-Object -First 1).ifIndex).MacAddress
+$id = $parts | Select-String "^\s*(\d+)\s+$mac" | ForEach-Object { $_.Matches[0].Groups[1].Value }
+if ($id) {
   foreach ($mode in 'seq-http', 'ttl-http', 'timestamp-http', 'ack-http', 'no-ack-http') {
     pktmon start --capture --pkt-size 0 --comp $id --file-name wire.etl | Out-Null
     $env:WAYS = $mode

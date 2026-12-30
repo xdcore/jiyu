@@ -9,13 +9,14 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Seek, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
-use std::os::windows::io::{AsRawHandle, FromRawSocket};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, FromRawSocket};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Networking::WinSock::*;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::Threading::CreateEventW;
 
 /// The TTL a socket has while the system is asked for a packet of its connection: by it the driver knows ours, which never leave this
 /// host, and takes nobody else's.
@@ -354,7 +355,9 @@ impl Pages {
         const KERNEL_APC: u32 = 32;
         let before = info.0.BytesOut;
         {
-            let mut at = windows_sys::Win32::System::IO::OVERLAPPED::default();
+            // SAFETY: an event of this block's own, by which the end is waited for: with none that is refused at once
+            let done = unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(CreateEventW(std::ptr::null(), 1, 0, std::ptr::null())) };
+            let mut at = windows_sys::Win32::System::IO::OVERLAPPED { hEvent: done.as_raw_handle(), ..Default::default() };
             // SAFETY: an open file and a connected socket; it ends before the call does, or is waited for below, while `at` lives
             let sent = unsafe { TransmitFile(socket.as_raw_fd() as SOCKET, self.file.as_raw_handle() as HANDLE, self.size as u32, 0, &mut at, std::ptr::null(), WRITE_BEHIND | KERNEL_APC) };
             if sent == 0 {
@@ -380,5 +383,35 @@ impl Pages {
         // Windows sends it again after 300 ms or more: the real one is there by then
         tokio::time::sleep((rtt + varies).clamp(5 * MS, 250 * MS)).await;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What this Windows and its network do with a connection's TTL, its timestamps and a file's pages, to be read.
+    #[tokio::test]
+    #[ignore = "the internet, an administrator"]
+    async fn this_windows() {
+        let to: SocketAddr = std::env::var("TO").unwrap_or("1.1.1.1:443".into()).parse().unwrap();
+        for ttl in [3, 6, 9, 12, 20, 30, 64, 128] {
+            let (socket, began) = (tokio::net::TcpSocket::new_v4().unwrap(), Instant::now());
+            set(socket.as_raw_fd(), IPPROTO_IP, IP_TTL, ttl).unwrap();
+            let opened = tokio::time::timeout(3 * SECOND, socket.connect(to)).await.map(|r| r.map(drop));
+            println!("TTL {ttl}: {opened:?} in {:?}", began.elapsed());
+        }
+        let tcp = crate::congestion::connect(to).await.unwrap();
+        let socket = std::mem::ManuallyDrop::new(stream(tcp.as_raw_fd()));
+        let (SocketAddr::V4(from), SocketAddr::V4(to)) = (socket.local_addr().unwrap(), socket.peer_addr().unwrap()) else { panic!("IPv4 only") };
+        println!("stamped {}, RTT {:?}", Info::of(&socket).unwrap().stamped(), Info::of(&socket).unwrap().rtt().0);
+        let began = Instant::now();
+        for _ in 0..4 {
+            let sample = samples(&socket, from, to, 1).await.unwrap().remove(0);
+            println!("after {:?} the packet {:02x?}", began.elapsed(), sample);
+            tokio::time::sleep(100 * MS).await;
+        }
+        let pages = Pages::of(&[7; 600]).unwrap();
+        println!("pages sent: {:?}", pages.send(&socket, &Info::of(&socket).unwrap()).await);
     }
 }

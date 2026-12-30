@@ -1409,6 +1409,9 @@ mod tests {
             _ => w,
         }).collect();
         let [blocked, open_one] = TEST_NAMES;
+        // SITE: another server's, which may take the packets otherwise
+        let site = std::env::var("SITE");
+        let open_one = site.as_deref().unwrap_or(open_one);
         let to = SocketAddr::from((crate::dns::lookup(&reach.servers, open_one).await.unwrap().into_iter().find(IpAddr::is_ipv4).unwrap(), 443));
         let jobs = (0..EACH).flat_map(|_| ways.iter().flat_map(|way| [(way, FAKE), (way, blocked)])).map(|(way, shown)| {
             let (reach, spoof) = (&reach, Spoof { name: shown.into(), ..(*Spoof::from_settings(&settings(way)).unwrap().unwrap()).clone() });

@@ -463,10 +463,11 @@ pub(crate) fn set_random(ssl: &mut btls::ssl::Ssl, random: &[u8; 32]) {
 pub(crate) fn client_hello(server_name: &str, hello: &Hello) -> io::Result<Vec<u8>> {
     let (near, mut far) = tokio::io::duplex(1 << 14);
     let mut tls = TlsStream::new(unverified_ssl(server_name, hello)?, near).map_err(other)?;
-    // it waits for an answer once it has written the hello
-    let _ = Pin::new(&mut tls).connect().now_or_never();
+    // it waits for an answer once it has written the hello. Unconstrained: memory is always ready, but tokio says it is not to a task that
+    // has done much in this turn, as one that opens many connections
+    let _ = tokio::task::unconstrained(Pin::new(&mut tls).connect()).now_or_never();
     let mut record = vec![0; 1 << 14];
-    let n = tokio::io::AsyncReadExt::read(&mut far, &mut record).now_or_never().ok_or_else(|| other("no ClientHello"))??;
+    let n = tokio::task::unconstrained(tokio::io::AsyncReadExt::read(&mut far, &mut record)).now_or_never().ok_or_else(|| other("no ClientHello"))??;
     record.truncate(n);
     Ok(record)
 }
@@ -737,6 +738,14 @@ mod tests {
         let order = |record: Vec<u8>| shape(&record, false);
         let h = hello("chrome");
         assert_ne!(order(sent(h).await), order(sent(h).await));
+    }
+
+    /// More of them in one turn of a task than tokio lets it read and write.
+    #[tokio::test]
+    async fn many_hellos_at_once() {
+        for _ in 0..200 {
+            super::client_hello("a.test", hello("chrome")).unwrap();
+        }
     }
 
     #[test]
