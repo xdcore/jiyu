@@ -9,12 +9,14 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Seek, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
-use std::os::windows::io::{AsRawHandle, FromRawHandle, FromRawSocket};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, FromRawSocket, OwnedHandle};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
-use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, STATUS_PENDING};
 use windows_sys::Win32::Networking::WinSock::*;
+use windows_sys::Win32::System::IO::OVERLAPPED;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Threading::CreateEventW;
 
@@ -401,58 +403,84 @@ pub(super) fn has_stamps(sample: &[u8]) -> bool {
 
 /// The pages of a file that a segment is sent from: what is in them when it goes again is what goes.
 pub(super) struct Pages {
-    file: File,
+    /// there till it is dropped
+    flight: Option<Box<Flight>>,
     size: usize,
 }
 
-static COUNT: LazyLock<std::sync::atomic::AtomicU32> = LazyLock::new(Default::default);
+/// What the system has of it while it sends.
+struct Flight {
+    file: File,
+    at: OVERLAPPED,
+    _done: OwnedHandle,
+}
+
+// SAFETY: what it points to is a handle, which any thread may use
+unsafe impl Send for Flight {}
+
+impl Flight {
+    /// How it ended; None: it is on its way, till the server has acknowledged it or the socket is closed.
+    fn ended(&self) -> Option<i32> {
+        // SAFETY: the system writes there while it is on its way
+        let status = unsafe { std::ptr::read_volatile(&self.at.Internal) } as i32;
+        (status != STATUS_PENDING).then_some(status)
+    }
+}
+
+/// Those that are on their way with nobody to wait for them: the system has their memory till they end
+static FLIGHTS: Mutex<Vec<Box<Flight>>> = Mutex::new(Vec::new());
+static COUNT: AtomicU32 = AtomicU32::new(0);
 
 impl Pages {
     pub(super) fn of(data: &[u8]) -> io::Result<Pages> {
         use std::os::windows::fs::OpenOptionsExt;
         const TEMPORARY: u32 = 0x100;
         const DELETE_ON_CLOSE: u32 = 0x0400_0000;
-        let name = format!("jiyu-{}-{}", std::process::id(), COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let name = format!("jiyu-{}-{}", std::process::id(), COUNT.fetch_add(1, Relaxed));
         // in memory alone, and gone with its handle
         let file = File::options().read(true).write(true).create_new(true).attributes(TEMPORARY).custom_flags(DELETE_ON_CLOSE).open(std::env::temp_dir().join(name))?;
-        let mut pages = Pages { file, size: data.len() };
+        // SAFETY: an event of its own, which it closes
+        let done = unsafe { OwnedHandle::from_raw_handle(CreateEventW(std::ptr::null(), 1, 0, std::ptr::null())) };
+        let at = OVERLAPPED { hEvent: done.as_raw_handle(), ..Default::default() };
+        let mut pages = Pages { flight: Some(Box::new(Flight { file, at, _done: done })), size: data.len() };
         pages.fill(data)?;
         Ok(pages)
     }
 
+    fn flight(&mut self) -> &mut Flight {
+        self.flight.as_mut().expect("there till it is dropped")
+    }
+
     pub(super) fn fill(&mut self, data: &[u8]) -> io::Result<()> {
         assert_eq!(data.len(), self.size);
-        self.file.rewind()?;
-        self.file.write_all(data)
+        let file = &mut self.flight().file;
+        file.rewind()?;
+        file.write_all(data)?;
+        // it is sent from where the file stands
+        file.rewind()
     }
 
     /// Sends it, and waits until it has left this host. false: this system has no such way, and nothing went.
-    pub(super) async fn send(&self, socket: &TcpStream, info: &Info) -> io::Result<bool> {
+    pub(super) async fn send(&mut self, socket: &TcpStream, info: &Info) -> io::Result<bool> {
         const WRITE_BEHIND: u32 = 4;
         const KERNEL_APC: u32 = 32;
-        let before = info.0.BytesOut;
-        {
-            // SAFETY: an event of this block's own, by which the end is waited for: with none that is refused at once
-            let done = unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(CreateEventW(std::ptr::null(), 1, 0, std::ptr::null())) };
-            let mut at = windows_sys::Win32::System::IO::OVERLAPPED { hEvent: done.as_raw_handle(), ..Default::default() };
-            // SAFETY: an open file and a connected socket; it ends before the call does, or is waited for below, while `at` lives
-            let sent = unsafe { TransmitFile(socket.as_raw_fd() as SOCKET, self.file.as_raw_handle() as HANDLE, self.size as u32, 0, &mut at, std::ptr::null(), WRITE_BEHIND | KERNEL_APC) };
-            if sent == 0 {
-                let e = io::Error::last_os_error();
-                if e.raw_os_error() != Some(WSA_IO_PENDING) {
-                    return if Info::of(socket)?.established() { Ok(false) } else { Err(other(format!("the fake packet: {e}"))) };
-                }
-                let (mut size, mut flags) = (0, 0);
-                // SAFETY: the same socket and overlapped one, waited for to its end
-                if unsafe { WSAGetOverlappedResult(socket.as_raw_fd() as SOCKET, &at, &mut size, 1, &mut flags) } == 0 {
-                    let e = io::Error::last_os_error();
-                    let now = Info::of(socket)?;
-                    return if now.established() && now.0.BytesOut == before { Ok(false) } else { Err(other(format!("the fake packet: {e}"))) };
-                }
-            }
+        let (before, size) = (info.0.BytesOut, self.size);
+        let flight = self.flight();
+        // SAFETY: an open file, a connected socket, and an overlapped one that stays in its box till it has ended (drop)
+        let sent = unsafe { TransmitFile(socket.as_raw_fd() as SOCKET, flight.file.as_raw_handle() as HANDLE, size as u32, 0, &mut flight.at, std::ptr::null(), WRITE_BEHIND | KERNEL_APC) };
+        let e = io::Error::last_os_error();
+        if sent == 0 && e.raw_os_error() != Some(WSA_IO_PENDING) {
+            return if Info::of(socket)?.established() { Ok(false) } else { Err(other(format!("the fake packet: {e}"))) };
         }
         let until = Instant::now() + SECOND;
-        while Info::of(socket)?.0.BytesOut < before + self.size as u64 {
+        loop {
+            let went = Info::of(socket)?.0.BytesOut - before;
+            if went >= size as u64 {
+                break;
+            }
+            if went == 0 && flight.ended().is_some_and(|status| status < 0) {
+                return Ok(false);
+            }
             if Instant::now() > until {
                 return Err(other("the fake packet did not go out"));
             }
@@ -465,99 +493,17 @@ impl Pages {
     }
 }
 
+impl Drop for Pages {
+    fn drop(&mut self) {
+        let mut all = FLIGHTS.lock().unwrap();
+        all.retain(|flight| flight.ended().is_none());
+        all.extend(self.flight.take().filter(|flight| flight.ended().is_none()));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// What this Windows and its network do with a connection's TTL, its timestamps and a file's pages, to be read.
-    #[tokio::test]
-    #[ignore = "the internet, an administrator"]
-    async fn this_windows() {
-        let to: SocketAddr = std::env::var("TO").unwrap_or("1.1.1.1:443".into()).parse().unwrap();
-        for ttl in [3, 6, 9, 12, 20, 30, 64, 128] {
-            let (socket, began) = (tokio::net::TcpSocket::new_v4().unwrap(), Instant::now());
-            set(socket.as_raw_fd(), IPPROTO_IP, IP_TTL, ttl).unwrap();
-            let opened = tokio::time::timeout(3 * SECOND, socket.connect(to)).await.map(|r| r.map(drop));
-            println!("TTL {ttl}: {opened:?} in {:?}", began.elapsed());
-        }
-        let tcp = crate::congestion::connect(to).await.unwrap();
-        let socket = std::mem::ManuallyDrop::new(stream(tcp.as_raw_fd()));
-        let (SocketAddr::V4(from), SocketAddr::V4(to)) = (socket.local_addr().unwrap(), socket.peer_addr().unwrap()) else { panic!("IPv4 only") };
-        println!("stamped {}, RTT {:?}", Info::of(&socket).unwrap().stamped(), Info::of(&socket).unwrap().rtt().0);
-        let began = Instant::now();
-        for _ in 0..4 {
-            let sample = samples(&socket, from, to, 1).await.unwrap().remove(0);
-            println!("after {:?} the packet {:02x?}", began.elapsed(), sample);
-            tokio::time::sleep(100 * MS).await;
-        }
-        println!("by interface {:?}", get(socket.as_raw_fd(), IPPROTO_IP, IP_UNICAST_IF));
-        crate::windows::past(&*socket, "1.1.1.1".parse().unwrap()).unwrap();
-        println!("past a tunnel, by interface {:?}", get(socket.as_raw_fd(), IPPROTO_IP, IP_UNICAST_IF));
-        println!("sends by {:?}", get(socket.as_raw_fd(), IPPROTO_TCP, TCP_CONGESTION_ALGORITHM));
-        let plain = TcpStream::connect(to).unwrap();
-        println!("sends by {:?}, one that chose nothing", get(plain.as_raw_fd(), IPPROTO_TCP, TCP_CONGESTION_ALGORITHM));
-        for way in ["file 36 0 t", "file 4 0 t", "file 32 0 t", "memory"] {
-            for low in [false, true] {
-                println!("sent from {way}, dies {low}: {}", replaced(way, low).await.unwrap_or_else(|e| format!("failed: {e}")));
-            }
-        }
-    }
-
-    /// Sends bytes from memory that the system reads itself, puts a web request in their place, and says what came of it.
-    async fn replaced(way: &str, low: bool) -> io::Result<String> {
-        let web = b"GET / HTTP/1.1\r\nHost: 1.1.1.1\r\nConnection: close\r\nX-Pad: ";
-        let mut request = web.to_vec();
-        request.resize(596, b'a');
-        request.extend(b"\r\n\r\n");
-        let mut tcp = crate::congestion::connect("1.1.1.1:80".parse().unwrap()).await?;
-        let socket = std::mem::ManuallyDrop::new(stream(tcp.as_raw_fd()));
-        let (fd, own) = (socket.as_raw_fd() as SOCKET, socket.ttl()?);
-        if low {
-            socket.set_ttl(3)?;
-        }
-        let before = Info::of(&socket)?;
-        // SAFETY: an event of its own
-        let done = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
-        // for good: the system may read them for as long as the connection is there
-        let at = Box::leak(Box::new(windows_sys::Win32::System::IO::OVERLAPPED { hEvent: done, ..Default::default() }));
-        let memory = Box::leak(vec![7u8; 600].into_boxed_slice());
-        let words: Vec<&str> = way.split(' ').collect();
-        let mut file = None;
-        let r = if words[0] == "file" {
-            let name = std::env::temp_dir().join(format!("jiyu-try-{}", COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-            use std::os::windows::fs::OpenOptionsExt;
-            let mut made = File::options().read(true).write(true).create_new(true).attributes(if words[3] == "t" { 0x100 } else { 0x80 }).custom_flags(0x0400_0000).open(name)?;
-            made.write_all(memory)?;
-            // it is sent from where the file stands, whatever the overlapped one says
-            made.rewind()?;
-            // SAFETY: what it points to lives for good
-            let r = unsafe { TransmitFile(fd, made.as_raw_handle() as HANDLE, 600, if words[2] == "1" { 600 } else { 0 }, at, std::ptr::null(), words[1].parse().unwrap()) } != 0;
-            let e = io::Error::last_os_error();
-            file = Some(made);
-            if r { Ok(()) } else { Err(e) }
-        } else {
-            set(socket.as_raw_fd(), SOL_SOCKET, SO_SNDBUF, 0)?;
-            let (part, mut sent) = (WSABUF { len: 600, buf: memory.as_mut_ptr() }, 0);
-            // SAFETY: as above
-            let r = unsafe { WSASend(fd, &part, 1, &mut sent, 0, at, None) };
-            if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
-        };
-        tokio::time::sleep(25 * MS).await;
-        let after = Info::of(&socket)?;
-        let ended = at.Internal;
-        match &mut file {
-            Some(file) => {
-                file.rewind()?;
-                file.write_all(&request)?;
-            }
-            None => memory.copy_from_slice(&request),
-        }
-        socket.set_ttl(own)?;
-        let mut answer = vec![0; 64];
-        let read = tokio::time::timeout(4 * SECOND, tokio::io::AsyncReadExt::read(&mut tcp, &mut answer)).await;
-        let said = match read { Ok(Ok(n)) => String::from_utf8_lossy(&answer[..n]).lines().next().unwrap_or("closed").to_string(), other => format!("{other:?}") };
-        Ok(format!("{r:?}, state {} to {}, bytes out {} to {}, its status {ended:#x}, then {:#x}; the answer: {said}", before.0.State, after.0.State, before.0.BytesOut, after.0.BytesOut, at.Internal))
-    }
 
     #[test]
     fn timestamps_put_and_read() {

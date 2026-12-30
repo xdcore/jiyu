@@ -91,9 +91,12 @@ impl Roaming {
         Roaming { stream: None, home: None, pace: None, near: Some(stream) }
     }
 
-    /// The same over the network, whose reads are as the switch Fewer ACKs says.
+    /// The same over the network, whose reads are as the switch Fewer ACKs says. Not on Windows, which acknowledges by the packets that came,
+    /// whoever reads them, and gives a stream read late a small window: MASQUE over HTTP/2 went from 140 to 34 Mbit/s. The service has
+    /// another way there (`sends`, service/src/wg/windows/net.rs).
     pub fn out(stream: TcpStream) -> Roaming {
-        Roaming { pace: crate::congestion::fewer_acks().then(|| Box::new(Pace::new())), ..Roaming::still(stream) }
+        let paced = cfg!(not(windows)) && crate::congestion::fewer_acks();
+        Roaming { pace: paced.then(|| Box::new(Pace::new())), ..Roaming::still(stream) }
     }
 
     /// It is one task's from now on, and goes where that goes.
@@ -240,6 +243,7 @@ mod tests {
 
     /// Whole through a real socket, after a move to another runtime while its gate is shut too.
     #[test]
+    #[cfg(unix)]
     fn no_byte_is_lost_on_the_way_to_another_thread() {
         let _turned = crate::congestion::TURNED.blocking_lock();
         let runtime = || tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();

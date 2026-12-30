@@ -1,6 +1,7 @@
-//! Windows' own firewall (WFP), for two things: the kill switch's block, which stays in the system when the service dies and goes with a
-//! restart of the computer, as Linux's table does; and, while the TUN is up, no lookup by the DNS servers of the other networks, which
-//! goes with the service, whatever ends it. Only what this host's programs open is looked at, as on Linux.
+//! Windows' own firewall (WFP), for three things: the kill switch's block, which stays in the system when the service dies and goes with a
+//! restart of the computer, as Linux's table does; while the TUN is up, no lookup by the DNS servers of the other networks; and which TCP
+//! goes by the template of `Template`. These two go with the service, whatever ends it. Only what this host's programs open is looked at,
+//! as on Linux.
 
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -12,6 +13,7 @@ use windows_sys::core::GUID;
 /// The kill switch's: its sublayer, and each filter by its number after it.
 const KILL_SWITCH: u128 = 0x4a697975_6b69_6c6c_8000_000000000000;
 const DNS: u128 = 0x4a697975_646e_7300_8000_000000000000;
+const TEMPLATE: u128 = 0x4a697975_7463_7000_8000_000000000000;
 /// More filters than the kill switch ever had
 const MOST: u128 = 64;
 
@@ -24,12 +26,22 @@ const LOCAL: [(&str, u8); 9] = [
 /// What a filter is of; all of its conditions, any of those of one kind.
 enum When<'a> {
     Loopback,
+    NotLoopback,
     Program(&'a Path),
     /// by its LUID
     Interface(u64),
     Net(IpAddr, u8),
     Protocol(u8),
     Port(u16),
+}
+
+/// What is done with what a filter is of.
+#[derive(Clone, Copy, PartialEq)]
+enum Then {
+    Pass,
+    Block,
+    /// its TCP goes by this one of Windows' templates
+    Template(u64),
 }
 
 fn told(code: u32) -> Result<(), String> {
@@ -40,6 +52,8 @@ struct Engine(HANDLE);
 
 // SAFETY: the engine's handle may be used by any thread (fwpmu.h)
 unsafe impl Send for Engine {}
+// SAFETY: as above
+unsafe impl Sync for Engine {}
 
 impl Drop for Engine {
     fn drop(&mut self) {
@@ -93,7 +107,7 @@ impl Engine {
     }
 
     /// The next filter of the sublayer `of`, on the connections of both families, or of its address' own.
-    fn filter(&self, of: u128, number: &mut u128, pass: bool, when: &[When]) -> Result<(), String> {
+    fn filter(&self, of: u128, number: &mut u128, then: Then, when: &[When]) -> Result<(), String> {
         // what the conditions point to, in place till the filter is added
         let (mut blobs, mut numbers, mut v4s, mut v6s) = (vec![], vec![], vec![], vec![]);
         let mut conditions = vec![];
@@ -101,6 +115,7 @@ impl Engine {
         for one in when {
             let (field, how, kind, value) = match *one {
                 When::Loopback => (FWPM_CONDITION_FLAGS, FWP_MATCH_FLAGS_ALL_SET, FWP_UINT32, FWP_CONDITION_VALUE0_0 { uint32: FWP_CONDITION_FLAG_IS_LOOPBACK }),
+                When::NotLoopback => (FWPM_CONDITION_FLAGS, FWP_MATCH_FLAGS_NONE_SET, FWP_UINT32, FWP_CONDITION_VALUE0_0 { uint32: FWP_CONDITION_FLAG_IS_LOOPBACK }),
                 When::Program(path) => {
                     let mut blob = std::ptr::null_mut();
                     // SAFETY: a path that ends in a zero; what it makes is freed below
@@ -134,16 +149,23 @@ impl Engine {
                 continue;
             }
             *number += 1;
+            let callout = if of_family == 4 { FWPM_CALLOUT_TCP_TEMPLATES_CONNECT_LAYER_V4 } else { FWPM_CALLOUT_TCP_TEMPLATES_CONNECT_LAYER_V6 };
+            let (kind, sublayer, context) = match then {
+                Then::Pass => (FWP_ACTION_PERMIT, GUID::from_u128(of), 0),
+                Then::Block => (FWP_ACTION_BLOCK, GUID::from_u128(of), 0),
+                Then::Template(which) => (FWP_ACTION_CALLOUT_TERMINATING, FWPM_SUBLAYER_TCP_TEMPLATES, which),
+            };
             let filter = FWPM_FILTER0 {
                 filterKey: GUID::from_u128(of + *number),
                 displayData: FWPM_DISPLAY_DATA0 { name: name.as_mut_ptr(), description: std::ptr::null_mut() },
                 layerKey: layer,
-                subLayerKey: GUID::from_u128(of),
+                subLayerKey: sublayer,
                 // what passes is looked at before what blocks
-                weight: FWP_VALUE0 { r#type: FWP_UINT8, Anonymous: FWP_VALUE0_0 { uint8: if pass { 15 } else { 0 } } },
+                weight: FWP_VALUE0 { r#type: FWP_UINT8, Anonymous: FWP_VALUE0_0 { uint8: if then == Then::Block { 0 } else { 15 } } },
                 numFilterConditions: conditions.len() as u32,
                 filterCondition: conditions.as_mut_ptr(),
-                action: FWPM_ACTION0 { r#type: if pass { FWP_ACTION_PERMIT } else { FWP_ACTION_BLOCK }, ..Default::default() },
+                action: FWPM_ACTION0 { r#type: kind, Anonymous: FWPM_ACTION0_0 { calloutKey: if let Then::Template(_) = then { callout } else { GUID::from_u128(0) } } },
+                Anonymous: FWPM_FILTER0_0 { rawContext: context },
                 ..Default::default()
             };
             // SAFETY: the filter and all it points to live through it
@@ -173,7 +195,7 @@ pub fn block(app: &Path, tunnel: Option<u64>) -> Result<(), String> {
         engine.remove(KILL_SWITCH)?;
         engine.sublayer(KILL_SWITCH)?;
         let mut number = 0;
-        let mut pass = |when: &[When]| engine.filter(KILL_SWITCH, &mut number, true, when);
+        let mut pass = |when: &[When]| engine.filter(KILL_SWITCH, &mut number, Then::Pass, when);
         pass(&[When::Loopback])?;
         for program in own(Some(app))? {
             pass(&[When::Program(&program)])?;
@@ -184,7 +206,7 @@ pub fn block(app: &Path, tunnel: Option<u64>) -> Result<(), String> {
         for (net, prefix) in LOCAL {
             pass(&[When::Net(net.parse().expect("an address of ours"), prefix)])?;
         }
-        engine.filter(KILL_SWITCH, &mut number, false, &[])
+        engine.filter(KILL_SWITCH, &mut number, Then::Block, &[])
     })
 }
 
@@ -203,20 +225,95 @@ impl DnsAlone {
         engine.at_once(|| {
             engine.sublayer(DNS)?;
             let mut number = 0;
-            engine.filter(DNS, &mut number, true, &[When::Loopback])?;
-            engine.filter(DNS, &mut number, true, &[When::Interface(tunnel)])?;
+            engine.filter(DNS, &mut number, Then::Pass, &[When::Loopback])?;
+            engine.filter(DNS, &mut number, Then::Pass, &[When::Interface(tunnel)])?;
             for program in own(None)? {
-                engine.filter(DNS, &mut number, true, &[When::Program(&program)])?;
+                engine.filter(DNS, &mut number, Then::Pass, &[When::Program(&program)])?;
             }
-            engine.filter(DNS, &mut number, false, &[When::Port(53), When::Protocol(6), When::Protocol(17)])
+            engine.filter(DNS, &mut number, Then::Block, &[When::Port(53), When::Protocol(6), When::Protocol(17)])
         })?;
         Ok(DnsAlone(engine))
+    }
+}
+
+/// While it lives, TCP goes by a template that Windows has for whoever wants one, whose numbers are set for the switches BBR and Fewer ACKs
+/// (`wg::net`): the tunnels' own, which this service opens, or all that goes into the tunnel. This host's own programs among themselves and
+/// the local network's are left alone: Windows' BBR stalls some of them.
+pub struct Template(#[allow(dead_code)] Engine);
+
+/// InternetCustom, as NetTCPIP's `SettingName` counts them
+const CUSTOM: u64 = 4;
+
+impl Template {
+    pub fn new(tunnel: Option<u64>) -> Result<Template, String> {
+        Template::of(tunnel, CUSTOM)
+    }
+
+    fn of(tunnel: Option<u64>, which: u64) -> Result<Template, String> {
+        let engine = Engine::open(true)?;
+        let service = std::env::current_exe().map_err(|e| e.to_string())?;
+        // each has its own numbers, as both may be there
+        let mut number = if tunnel.is_some() { 2 } else { 0 };
+        engine.at_once(|| match tunnel {
+            Some(luid) => engine.filter(TEMPLATE, &mut number, Then::Template(which), &[When::Interface(luid)]),
+            None => engine.filter(TEMPLATE, &mut number, Then::Template(which), &[When::Program(&service), When::NotLoopback]),
+        })?;
+        Ok(Template(engine))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What Windows' own filters of its TCP templates are, and which of ours has the effect, on what goes out and on this host's own.
+    #[test]
+    #[ignore = "an administrator, a computer to throw away"]
+    fn templates() {
+        use jiyu_net::windows::get;
+        let guid = |g: GUID| format!("{:08x}-{:04x}-{:04x}-{:02x?}", g.data1, g.data2, g.data3, g.data4);
+        let netsh = |line: &str| {
+            let began = std::time::Instant::now();
+            let said = std::process::Command::new("netsh").args(["int", "tcp"]).args(line.split(' ')).output().unwrap().stdout;
+            println!("netsh {line}: {} in {:?}", String::from_utf8_lossy(&said).trim(), began.elapsed());
+        };
+        netsh("set supplemental template=internetcustom congestionprovider=bbr2 delayedackfrequency=8 delayedacktimeout=10");
+        for (i, name) in ["internet", "datacenter", "compat", "datacentercustom", "internetcustom", "automatic"].into_iter().enumerate() {
+            netsh(&format!("add supplementalsubnet template={name} family=ipv4 address=203.0.{i}.0/24"));
+        }
+        {
+            let engine = Engine::open(true).unwrap();
+            let (mut all, mut entries, mut many) = (std::ptr::null_mut(), std::ptr::null_mut(), 0);
+            // SAFETY: an open engine, and the list it makes, read while it is there
+            unsafe {
+                told(FwpmFilterCreateEnumHandle0(engine.0, std::ptr::null(), &mut all)).unwrap();
+                told(FwpmFilterEnum0(engine.0, all, 100_000, &mut entries, &mut many)).unwrap();
+                for filter in std::slice::from_raw_parts(entries, many as usize).iter().map(|f| &**f) {
+                    if guid(filter.subLayerKey) == guid(FWPM_SUBLAYER_TCP_TEMPLATES) {
+                        let to = (0..filter.numFilterConditions as usize).map(|i| &*filter.filterCondition.add(i)).map(|c| {
+                            let value = if c.conditionValue.r#type == FWP_V4_ADDR_MASK { format!("{:08x}", (*c.conditionValue.Anonymous.v4AddrMask).addr) } else { format!("type {}", c.conditionValue.r#type) };
+                            format!("{} {value}", guid(c.fieldKey))
+                        }).collect::<Vec<_>>();
+                        println!("a filter: layer {} action {:#x} callout {} context {:#x} flags {:#x} weight {} of {to:?}", guid(filter.layerKey), filter.action.r#type, guid(filter.action.Anonymous.calloutKey), filter.Anonymous.rawContext, filter.flags, filter.weight.r#type);
+                    }
+                }
+            }
+        }
+        for i in 0..6 {
+            netsh(&format!("delete supplementalsubnet family=ipv4 address=203.0.{i}.0/24"));
+        }
+        let by = |to: &str| TcpStream::connect(to).map(|tcp| get(jiyu_net::fd::AsRawFd::as_raw_fd(&tcp), 6, 12));
+        let here = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let here = here.local_addr().unwrap().to_string();
+        println!("with none: out by {:?}, here by {:?}", by("1.1.1.1:443"), by(&here));
+        for which in 0..12 {
+            match Template::of(None, which) {
+                Ok(_there) => println!("our filter {which}: out by {:?}, here by {:?}", by("1.1.1.1:443"), by(&here)),
+                Err(e) => println!("our filter {which}: {e}"),
+            }
+        }
+        println!("after them: out by {:?}", by("1.1.1.1:443"));
+    }
     use std::net::{TcpStream, UdpSocket};
     use std::time::Duration;
 
@@ -230,8 +327,8 @@ mod tests {
         let mut number = 0;
         engine.at_once(|| {
             engine.sublayer(KILL_SWITCH + 1000)?;
-            engine.filter(KILL_SWITCH + 1000, &mut number, true, &[When::Loopback])?;
-            engine.filter(KILL_SWITCH + 1000, &mut number, false, &[])
+            engine.filter(KILL_SWITCH + 1000, &mut number, Then::Pass, &[When::Loopback])?;
+            engine.filter(KILL_SWITCH + 1000, &mut number, Then::Block, &[])
         }).unwrap();
         assert!(opens().is_err(), "not held back");
         let here = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

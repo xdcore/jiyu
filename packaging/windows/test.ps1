@@ -12,26 +12,7 @@ New-Item -ItemType Directory -Force pictures | Out-Null
 
 if ($Quick) {
   # one question asked of a real Windows, and nothing else
-  function Look { & .\test-net.exe --ignored --nocapture this_windows 2>&1 | Select-String 'sends by|sent from|panicked' | ForEach-Object { "$_" } }
-  function Which {
-    $l = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 4188); $l.Start()
-    $open = foreach ($to in '127.0.0.1:4188', '1.1.1.1:443', '8.8.8.8:443') { $c = [Net.Sockets.TcpClient]::new(); $c.Connect($to.Split(':')[0], $to.Split(':')[1]); $c }
-    Get-NetTCPConnection -State Established | Where-Object RemotePort -in 4188, 443 | Format-Table RemoteAddress, RemotePort, AppliedSetting | Out-String | Write-Host
-    $open | ForEach-Object { $_.Close() }; $l.Stop()
-  }
-  Look; Which
-  $script = @('set supplemental template=internetcustom congestionprovider=bbr2 delayedackfrequency=8 delayedacktimeout=10',
-    'add supplementalsubnet template=internetcustom family=ipv4 address=0.0.0.0/1', 'add supplementalsubnet template=internetcustom family=ipv4 address=128.0.0.0/1',
-    'add supplementalsubnet template=automatic family=ipv4 address=127.0.0.0/8', 'add supplementalsubnet template=automatic family=ipv4 address=10.0.0.0/8',
-    'add supplementalsubnet template=internetcustom family=ipv6 address=2000::/3') | ForEach-Object { "int tcp $_" }
-  Set-Content way.txt $script
-  Measure-Command { netsh -f way.txt | Out-Host } | ForEach-Object { "netsh took $($_.TotalMilliseconds) ms" }
-  netsh int tcp show supplementalsubnets
-  netsh int tcp show supplemental template=internetcustom
-  Look; Which
-  Set-Content back.txt ((($script | Select-Object -Skip 1) -replace ' add ', ' delete ' -replace 'template=\S+ ', '') + 'int tcp set supplemental template=internetcustom congestionprovider=cubic delayedackfrequency=2 delayedacktimeout=40')
-  netsh -f back.txt
-  netsh int tcp show supplementalsubnets
+  & .\test-service.exe --ignored --nocapture templates 2>&1 | ForEach-Object { "$_" }
   exit 0
 }
 
@@ -53,20 +34,9 @@ $nics | Format-Table Name, InterfaceDescription, ifIndex, LinkSpeed | Out-String
 Get-NetIPAddress -AddressFamily IPv4 | Format-Table InterfaceAlias, IPAddress, PrefixLength | Out-String -Width 160 | Write-Host
 function Sent { ($nics | Get-NetAdapterStatistics | Measure-Object SentUnicastPackets -Maximum).Maximum }
 
-Write-Host '== the ACKs of a slow download by TCP: read at once and at intervals, then with the system told to send fewer'
+Write-Host '== the ACKs of a slow download by TCP'
 function Acks { & .\test-service.exe --ignored --nocapture acks_of_a_slow_line 2>&1 | Select-String 'fewer|panicked' | ForEach-Object { "$_" } }
 Acks
-foreach ($number in 8, 32) {
-  try {
-    Set-NetTCPSetting -SettingName InternetCustom -DelayedAckFrequency $number -DelayedAckTimeout 10
-    Get-NetTCPSetting -SettingName InternetCustom | Format-List DelayedAckFrequency, DelayedAckTimeout, CongestionProvider | Out-String | Write-Host
-    netsh int tcp add supplementalsubnet template=internetcustom family=ipv4 address=203.0.113.0/24
-    netsh int tcp show supplementalsubnets
-    Write-Host "one ACK for $number packets:"
-    Acks
-    netsh int tcp delete supplementalsubnet family=ipv4 address=203.0.113.0/24
-  } catch { Write-Host "not so: $_" }
-}
 
 Write-Host '== the service'
 $home_ = 'C:\Program Files\Jiyu'
@@ -184,12 +154,6 @@ $env:OWNER_PID = $PID
 
 Write-Host '== the spoof: a site that opens with a fake packet before it, by each way'
 & .\test-net.exe --ignored --nocapture --exact spoof::tests::live 2>&1 | Tee-Object spoof.log | Select-String 'opened|panicked|test result' | ForEach-Object { "$_" }
-pktmon start --capture --pkt-size 120 --file-name stamps.etl | Out-Null
-& .\test-net.exe --ignored --nocapture this_windows 2>&1 | Select-String 'TTL|stamped|after|interface|sent from|panicked' | ForEach-Object { "$_" }
-pktmon stop | Out-Null
-pktmon etl2txt stamps.etl --out stamps.log | Out-Null
-Get-Content stamps.log | Select-String 'TS val' | Select-String '> 1\.1\.1\.1\.(443|80):' | Select-Object -First 40 | ForEach-Object { "$_".Trim() }
-Remove-Item stamps.etl
 $env:WAYS = 'timestamp-http,seq-http'
 foreach ($site in 'www.wikipedia.org', 'github.com', 'www.google.com') {
   $env:SITE = $site

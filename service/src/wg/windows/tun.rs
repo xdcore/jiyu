@@ -268,6 +268,7 @@ mod tests {
         const PACKETS: u32 = 8000;
         const DATA: usize = 1348;
         let _ticks = jiyu_net::windows::Ticks::fine();
+        jiyu_net::congestion::set(&serde_json::json!({ "bbr": false, "fewer-acks": false }));
         let tun = Tun::open("Jiyu", 1).unwrap().remove(0);
         crate::wg::net::up(&[(Ipv4Addr::new(172, 19, 0, 1).into(), 30)], 1400, &[], &mut crate::wg::net::Netlink::open().unwrap(), false).unwrap();
         let (to_stack, from_tun) = mpsc::channel(jiyu_net::stack::PACKET_QUEUE);
@@ -306,7 +307,8 @@ mod tests {
             }
         });
         for fewer in [false, true] {
-            jiyu_net::congestion::set(&serde_json::json!({ "fewer-acks": fewer }));
+            jiyu_net::congestion::set(&serde_json::json!({ "bbr": false, "fewer-acks": fewer }));
+            let _there = crate::wg::net::sends();
             (acks.store(0, Relaxed), sent.store(0, Relaxed));
             let mut from = jiyu_net::roam::Roaming::out(jiyu_net::congestion::connect("203.0.113.9:4177".parse().unwrap()).await.unwrap());
             let (mut room, mut came) = (vec![0; 1 << 16], 0);
@@ -315,6 +317,7 @@ mod tests {
             }
             println!("fewer {fewer}: {} ACKs for {} packets", acks.load(Relaxed), sent.load(Relaxed));
             assert_eq!(came, PACKETS as usize * DATA, "whole");
+            assert!(!fewer || acks.load(Relaxed) < PACKETS / 6, "the switch does nothing");
         }
         crate::wg::net::down();
     }

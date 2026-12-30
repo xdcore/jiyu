@@ -419,7 +419,7 @@ pub struct Running {
     runtime: Mutex<Option<tokio::runtime::Runtime>>,
     lanes: Arc<Lanes>,
     #[cfg(windows)]
-    _ticks: jiyu_net::windows::Ticks,
+    _host: (jiyu_net::windows::Ticks, Option<crate::firewall::Template>),
 }
 
 impl Drop for Running {
@@ -1591,6 +1591,9 @@ impl Running {
         if plan.tun && !net::resolved_runs() {
             return Err("systemd-resolved is not running".into());
         }
+        // before the first connection, which is by them from its start
+        #[cfg(windows)]
+        let host = (jiyu_net::windows::Ticks::fine(), tokio::task::spawn_blocking(net::sends).await.map_err(|e| e.to_string())?);
         let peer = if plan.proton { proton_pick(&plan.peers).await } else { plan.peers[0].clone() };
         let address = resolve(&peer).await?;
         // the DNS servers; one given by name is looked up now, before the names are the tunnel's
@@ -1661,7 +1664,7 @@ impl Running {
                 tun: false, stop, tasks: Mutex::new(tasks), proxy, ended, ended_tx: Arc::new(ended_tx),
                 runtime: Mutex::new(None), lanes: Lanes::new(clock, 1),
                 #[cfg(windows)]
-                _ticks: jiyu_net::windows::Ticks::fine(),
+                _host: host,
             });
         }
         let keys = (StaticSecret::from(plan.private_key), PublicKey::from(peer.public_key), plan.preshared, plan.keepalive);
@@ -2015,7 +2018,7 @@ impl Running {
         if let Some(message) = first {
             shared.send_wg(message).await;
         }
-        Ok(Running { stats, log, early: Mutex::new(Some(early)), name: plan.name, system_proxy: plan.system_proxy, tun: true, stop, tasks: Mutex::new(tasks), proxy, ended, ended_tx, runtime: Mutex::new(None), lanes, #[cfg(windows)] _ticks: jiyu_net::windows::Ticks::fine() })
+        Ok(Running { stats, log, early: Mutex::new(Some(early)), name: plan.name, system_proxy: plan.system_proxy, tun: true, stop, tasks: Mutex::new(tasks), proxy, ended, ended_tx, runtime: Mutex::new(None), lanes, #[cfg(windows)] _host: host })
     }
 
     /// Stops the engine and undoes its routing.

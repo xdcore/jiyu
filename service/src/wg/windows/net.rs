@@ -166,6 +166,9 @@ pub fn up(addresses: &[(IpAddr, u8)], mtu: u16, _: &[Rule], _: &mut Netlink, rou
     crate::killswitch::tunnel_is(number);
     // Windows asks the servers of all its networks at once, and takes the first answer: a leak, and a filter's word
     *DNS_ALONE.lock().unwrap() = Some(firewall::DnsAlone::new(number).map_err(|e| format!("the DNS of the other networks: {e}"))?);
+    if jiyu_net::congestion::bbr() || jiyu_net::congestion::fewer_acks() {
+        *APPS.lock().unwrap() = firewall::Template::new(Some(number)).ok();
+    }
     // what was answered before the tunnel
     let _ = std::process::Command::new("ipconfig").arg("/flushdns").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).status();
     if router {
@@ -178,6 +181,7 @@ pub fn up(addresses: &[(IpAddr, u8)], mtu: u16, _: &[Rule], _: &mut Netlink, rou
 pub fn down() {
     super::tun::close();
     DNS_ALONE.lock().unwrap().take();
+    APPS.lock().unwrap().take();
     if let Ok(text) = std::fs::read_to_string(forwarded()) {
         for luid in text.lines().filter_map(|l| l.parse().ok()) {
             if let Err(e) = change(NET_LUID_LH { Value: luid }, AF_INET, |row| row.ForwardingEnabled = false) {
@@ -191,6 +195,34 @@ pub fn down() {
 /// What an engine that died left: the TUN went with it.
 pub fn cleanup_leftovers() {
     down();
+}
+
+/// What the template's numbers are, as this service set them last
+static NUMBERS: Mutex<String> = Mutex::new(String::new());
+/// The apps' TCP that goes into the TUN
+static APPS: Mutex<Option<firewall::Template>> = Mutex::new(None);
+
+/// Has TCP go as the switches BBR and Fewer ACKs say, from now till what it returns is dropped: the tunnel's own, and from `up` on the apps' in
+/// it. Linux has a route's `congctl` for the one, and for the other reads at intervals (`roam::Pace`), which do nothing here. None: both are off,
+/// or Windows would not.
+pub fn sends() -> Option<firewall::Template> {
+    let (bbr, fewer) = (jiyu_net::congestion::bbr() && jiyu_net::congestion::kernel_has_bbr(), jiyu_net::congestion::fewer_acks());
+    // one ACK for eight packets, or after 10 ms: a connection's first flight, of ten, still has its answer at once
+    let numbers = format!("congestionprovider={} {}", if bbr { "bbr2" } else { "cubic" }, if fewer { "delayedackfrequency=8 delayedacktimeout=10" } else { "delayedackfrequency=2 delayedacktimeout=40" });
+    let mut there = NUMBERS.lock().unwrap();
+    if *there != numbers {
+        // it takes a moment, and stays: Windows keeps them for a template that nobody else uses
+        let none = std::process::Stdio::null;
+        let set = std::process::Command::new("netsh").args(["int", "tcp", "set", "supplemental", "template=internetcustom"]).args(numbers.split(' ')).stdin(none()).stdout(none()).stderr(none()).status();
+        if !set.is_ok_and(|s| s.success()) {
+            return None;
+        }
+        *there = numbers;
+    }
+    if !bbr && !fewer {
+        return None;
+    }
+    firewall::Template::new(None).inspect_err(|e| eprintln!("{SERVICE}: BBR and Fewer ACKs: {e}")).ok()
 }
 
 /// Router: the interfaces that did not forward before.
