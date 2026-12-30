@@ -55,13 +55,18 @@ pub use desktop::{changed, follow, in_panel};
 mod desktop {
     use super::*;
     use crate::Tray;
+    #[cfg(unix)]
     use base64::Engine;
     use std::cell::RefCell;
+    #[cfg(unix)]
     use std::collections::HashMap;
+    #[cfg(unix)]
     use zbus::zvariant::OwnedValue;
 
+    #[cfg(unix)]
     const APPEARANCE: &str = "org.freedesktop.appearance";
     /// The logo, white, on a square twice its height
+    #[cfg(unix)]
     const MARK: &[u8] = include_bytes!("../assets/mark.png");
 
     thread_local! {
@@ -69,6 +74,7 @@ mod desktop {
     }
 
     /// Whether the system is dark, and its colour; a portal that has no word on the first is a light one.
+    #[cfg(unix)]
     fn told(all: &HashMap<String, HashMap<String, OwnedValue>>) -> Option<(bool, Color)> {
         let own = all.get(APPEARANCE)?;
         let dark = own.get("color-scheme")?.downcast_ref::<u32>().ok()? == 1;
@@ -79,6 +85,23 @@ mod desktop {
     }
 
     /// Tells `weak` of the system's look, now and at every change.
+    #[cfg(windows)]
+    pub async fn follow(weak: slint::Weak<AppWindow>) -> std::io::Result<()> {
+        let tell = move || {
+            let (dark, colour) = crate::windows::look();
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                ui.set_system_dark(dark);
+                ui.set_system_accent(colour.map_or_else(Color::default, |(r, g, b)| Color::from_rgb_u8(r, g, b)));
+                ui.invoke_look();
+            });
+        };
+        tell();
+        crate::windows::watch_look(tell);
+        Ok(())
+    }
+
+    /// Tells `weak` of the system's look, now and at every change.
+    #[cfg(unix)]
     pub async fn follow(weak: slint::Weak<AppWindow>) -> zbus::Result<()> {
         use futures_util::StreamExt;
         let bus = zbus::Connection::session().await?;
@@ -102,6 +125,8 @@ mod desktop {
     pub fn changed(ui: &AppWindow) {
         controls(ui);
         TRAY.with_borrow(|tray| if let Some(tray) = tray.as_ref().and_then(slint::Weak::upgrade) { paint(&tray, ui) });
+        // Windows has the program's own icon on its taskbar, as it was built
+        #[cfg(unix)]
         if let Some(folder) = dirs::data_dir()
             && let Err(e) = put_icon(&folder.join("icons/hicolor"), &icon(ui.get_dark(), ui.get_accent()))
         {
@@ -114,9 +139,15 @@ mod desktop {
         TRAY.set(Some(tray.as_weak()));
     }
 
-    /// The panel's icon in the window's colour; panels are dark, so black is white there.
+    /// The panel's icon in the window's colour; panels are dark, so black is white there. Windows' may be light.
     fn paint(tray: &Tray, ui: &AppWindow) {
-        let colour = Some(ui.get_accent()).filter(|c| (c.red(), c.green(), c.blue()) != (0, 0, 0)).unwrap_or(Color::from_rgb_u8(255, 255, 255));
+        #[cfg(windows)]
+        let light = crate::windows::taskbar_is_light();
+        #[cfg(unix)]
+        let light = false;
+        // the one that would not be seen there, and the other
+        let (unseen, seen) = if light { (255, 0) } else { (0, 255) };
+        let colour = Some(ui.get_accent()).filter(|c| (c.red(), c.green(), c.blue()) != (unseen, unseen, unseen)).unwrap_or(Color::from_rgb_u8(seen, seen, seen));
         let Some(mut pixels) = tray.get_mark().to_rgba8() else { return };
         for p in pixels.make_mut_slice() {
             (p.r, p.g, p.b) = (colour.red(), colour.green(), colour.blue());
@@ -125,6 +156,7 @@ mod desktop {
     }
 
     /// The app's icon in these colours.
+    #[cfg(unix)]
     fn icon(dark: bool, colour: Color) -> String {
         let back = if dark { "#000" } else { "#fff" };
         let mark = base64::engine::general_purpose::STANDARD.encode(MARK);
@@ -136,6 +168,7 @@ mod desktop {
     }
 
     /// Into the user's own icons, which go before the package's. A desktop looks there again once `theme` itself has changed.
+    #[cfg(unix)]
     fn put_icon(theme: &std::path::Path, icon: &str) -> std::io::Result<()> {
         let (folder, new) = (theme.join("scalable/apps"), theme.join(".jiyu.svg"));
         if std::fs::read_to_string(folder.join("jiyu.svg")).is_ok_and(|old| old == icon) {
@@ -146,7 +179,7 @@ mod desktop {
         std::fs::rename(new, folder.join("jiyu.svg"))
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     mod tests {
         use super::*;
         use zbus::zvariant::Value;

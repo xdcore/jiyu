@@ -4,9 +4,16 @@
 //! builds without it. GTK wants a main loop of its own, so the window runs in a process of its own,
 //! `jiyu --proton-captcha <url>`, which prints the token.
 
+#[cfg(unix)]
 use std::ffi::{CStr, CString, c_char, c_int, c_ulong, c_void};
 use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
+
+#[cfg(windows)]
+#[path = "captcha_windows.rs"]
+mod window;
+#[cfg(windows)]
+pub use window::run;
 
 pub const ARG: &str = "--proton-captcha";
 
@@ -33,6 +40,7 @@ pub async fn solve(url: &str) -> Result<Option<String>, String> {
 }
 
 // the page posts to its parent, itself when it is the top page; the message may come as a JSON string
+#[cfg(unix)]
 const LISTENER: &CStr = c"window.addEventListener('message', function (e) {
   var d = e.data;
   if (typeof d === 'string') { try { d = JSON.parse(d); } catch (_) { return; } }
@@ -41,8 +49,10 @@ const LISTENER: &CStr = c"window.addEventListener('message', function (e) {
   }
 });";
 
+#[cfg(unix)]
 type P = *mut c_void;
 
+#[cfg(unix)]
 struct Api {
     get_uri: unsafe extern "C" fn(P) -> *const c_char,
     js_value: unsafe extern "C" fn(P) -> P,
@@ -51,6 +61,7 @@ struct Api {
     main_quit: unsafe extern "C" fn(),
 }
 
+#[cfg(unix)]
 static API: OnceLock<Api> = OnceLock::new();
 static PAGE_HOST: OnceLock<String> = OnceLock::new();
 static TOKEN: Mutex<Option<String>> = Mutex::new(None);
@@ -59,6 +70,7 @@ fn host_of(uri: &str) -> Option<String> {
     url::Url::parse(uri).ok()?.host_str().map(str::to_string)
 }
 
+#[cfg(unix)]
 unsafe extern "C" fn on_message(_manager: P, result: P, view: P) {
     let api = API.get().unwrap();
     // only Proton's page may answer: a link it opens could be another site's
@@ -78,11 +90,13 @@ unsafe extern "C" fn on_message(_manager: P, result: P, view: P) {
     }
 }
 
+#[cfg(unix)]
 unsafe extern "C" fn on_destroy(_window: P, _data: P) {
     unsafe { (API.get().unwrap().main_quit)() };
 }
 
 /// The window's process: shows url, prints the token it posts; exit 0 also when the user closed it.
+#[cfg(unix)]
 pub fn run(url: &str) -> i32 {
     let (Some(host), Ok(c_url)) = (host_of(url), CString::new(url)) else {
         eprintln!("Not a CAPTCHA page: {url}");

@@ -864,8 +864,15 @@ pub fn save_profiles(p: &Profiles) -> std::io::Result<()> {
     save("profiles.json", p)
 }
 
+/// Start when the user logs in: by the user's own list of such programs.
+#[cfg(windows)]
+pub fn set_start_on_login(on: bool) -> std::io::Result<()> {
+    use crate::windows::{RUN, Value};
+    if on { RUN.set("Jiyu", &Value::Text(format!("\"{}\"", std::env::current_exe()?.display()))) } else { RUN.remove("Jiyu") }
+}
+
 /// Start when the user logs in: a desktop autostart entry (freedesktop, every Linux desktop).
-// shortcut: Linux only, Windows needs its Run registry key when Jiyu builds there
+#[cfg(unix)]
 pub fn set_start_on_login(on: bool) -> std::io::Result<()> {
     let dir = dirs::config_dir().unwrap_or_default().join("autostart");
     let file = dir.join("jiyu.desktop");

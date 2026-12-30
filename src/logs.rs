@@ -4,9 +4,8 @@
 use crate::LogRow;
 use crate::core::hcore::LogMessage;
 use std::collections::VecDeque;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -68,7 +67,7 @@ impl Logs {
             std::fs::rename(&path, path.with_extension("log.old"))?;
         }
         // the hosts visited are in it: the user's only
-        let mut f = OpenOptions::new().create(true).append(true).mode(0o600).open(&path)?;
+        let mut f = jiyu_net::own_file().create(true).append(true).open(&path)?;
         // the lines already here have their time only
         writeln!(f, "--- Write to disk on: earlier lines of today first ---")?;
         for row in &self.lines {
@@ -105,12 +104,28 @@ fn line(row: &LogRow) -> String {
 }
 
 /// Local time, 2026-12-17 14:03:22.
+#[cfg(unix)]
 fn clock(secs: i64) -> String {
     let t = secs as libc::time_t;
     // SAFETY: localtime_r only writes the tm it is given
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     unsafe { libc::localtime_r(&t, &mut tm) };
     format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec)
+}
+
+#[cfg(windows)]
+fn clock(seconds: i64) -> String {
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    // tenths of a microsecond since 1601
+    let since = (seconds.max(0) as u64 + 11_644_473_600) * 10_000_000;
+    let (at, mut utc, mut t) = (FILETIME { dwLowDateTime: since as u32, dwHighDateTime: (since >> 32) as u32 }, SYSTEMTIME::default(), SYSTEMTIME::default());
+    // SAFETY: times of ours to read and to write; without a zone, this computer's
+    unsafe {
+        FileTimeToSystemTime(&at, &mut utc);
+        SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut t);
+    }
+    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
 }
 
 #[cfg(test)]

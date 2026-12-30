@@ -214,6 +214,9 @@ async fn ping(target: &str, through: bool, ways: Ways, settings: &Value) -> Resu
     let ip = if through { dns::system(&host, 0).await.map_err(|e| format!("{host}: {e}"))?.into_iter().map(|a| a.ip()).min_by_key(IpAddr::is_ipv6) } else { addresses(&host, &ways, settings).await?.into_iter().next() };
     let ip = ip.ok_or_else(|| format!("{host}: no address"))?;
     let socket = crate::ping::socket(ip.is_ipv4()).map_err(|e| format!("This system lets no app ping: {e}"))?;
+    #[cfg(windows)]
+    let socket = if through { socket } else { socket.past() };
+    #[cfg(unix)]
     if !through && let Some(device) = crate::argo::default_interface() {
         let _ = socket.bind_device(Some(device.as_bytes()));
     }

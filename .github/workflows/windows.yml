@@ -1,23 +1,63 @@
 name: Windows
-# The Windows port, on a real Windows: for its branch alone, never a release
+# The Windows port: its tests built on Linux, as Jiyu for Windows is, and run on a real Windows. For its branch alone, never a release
 on:
   push:
     branches: [windows]
 permissions:
   contents: read
+concurrency:
+  group: windows
+  cancel-in-progress: true
 jobs:
-  probe:
-    runs-on: windows-latest
-    timeout-minutes: 10
+  build:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    env:
+      # small and soon built: no words for a debugger
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_DEV_STRIP: symbols
     steps:
       - uses: actions/checkout@v7
-      - shell: pwsh
+      - name: What git does not have
+        env:
+          PSIPHON_TACTICS: ${{ secrets.PSIPHON_TACTICS }}
+          TOR_BUILT_IN: ${{ secrets.TOR_BUILT_IN }}
         run: |
-          cmd /c ver
-          rustc -O packaging/windows/probe.rs -o probe.exe
-          ./probe.exe
-          # which number is which: the template's name set, the number read
-          foreach ($name in 'newreno', 'ctcp', 'dctcp', 'ledbat', 'cubic', 'bbr2') {
-            foreach ($template in 'internet', 'datacenter', 'internetcustom', 'datacentercustom', 'compat') { netsh int tcp set supplemental template=$template congestionprovider=$name | Out-Null }
-            "$name $(./probe.exe one)"
-          }
+          curl -fsSL --retry 3 -o net/src/psiphon/server_list https://s3.amazonaws.com//psiphon/web/mjr4-p23r-puwl/server_list_compressed
+          base64 -d <<<"$PSIPHON_TACTICS" > net/src/psiphon/tactics
+          printf '%s\n' "$TOR_BUILT_IN" > net/src/tor/built_in
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev g++-mingw-w64-x86-64-posix nasm
+          rustup target add x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: windows
+          cache-on-failure: true
+      - run: packaging/windows/build-tests.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tests
+          path: target/windows-tests
+          retention-days: 2
+  test:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: tests
+          path: tests
+      - run: packaging/windows/test.ps1 "$PWD\tests"
+        shell: pwsh
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: seen
+          path: |
+            tests/pictures
+            tests/*.log
+            tests/*.err
+          retention-days: 3

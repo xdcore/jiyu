@@ -5,8 +5,8 @@
 use crate::packet::TCP;
 use std::ops::Range;
 
-/// The packets in a joined one: a writev takes 1024 parts
-const PACKETS: usize = 1000;
+/// The packets in a joined one: a writev takes 1024 parts. Windows' TUN takes packets one by one
+const PACKETS: usize = if cfg!(windows) { 1 } else { 1000 };
 /// struct virtio_net_hdr
 pub const VIRTIO: usize = 10;
 const NEEDS_CSUM: u8 = 1;

@@ -18,9 +18,11 @@ use crate::store::Settings;
 use adminbgservice::AdminBgStartRequest;
 use adminbgservice::hiddify_admin_bg_client::HiddifyAdminBgClient;
 use hcore::core_client::CoreClient;
+#[cfg(unix)]
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
+#[cfg(unix)]
 use tokio::process::Command;
 use tonic::metadata::{Ascii, MetadataValue};
 use tonic::service::Interceptor;
@@ -29,6 +31,7 @@ use tonic::transport::Channel;
 
 // beside Hiddify's own
 const SERVICE_PORT: u16 = 18030;
+#[cfg(unix)]
 const SERVICE_SECRET: &str = "/var/lib/jiyu-admin-bgservice/control.secret";
 /// The VPN service wants its secret with every call.
 #[derive(Clone)]
@@ -53,7 +56,11 @@ pub struct Core {
 
 /// The VPN service's API and its secret.
 async fn service() -> Result<(Channel, Secret), String> {
-    let secret = std::fs::read_to_string(SERVICE_SECRET).map_err(|e| format!("VPN service secret: {e}"))?;
+    #[cfg(unix)]
+    let secret = std::fs::read_to_string(SERVICE_SECRET);
+    #[cfg(windows)]
+    let secret = std::fs::read_to_string(crate::windows::service_secret());
+    let secret = secret.map_err(|e| format!("VPN service secret: {e}"))?;
     let secret = secret.trim();
     if secret.len() < 32 {
         return Err("The VPN service secret is missing. Reinstall the VPN service.".into());
@@ -75,6 +82,7 @@ fn is_core_json(content: &str) -> bool {
 }
 
 /// Root's and nobody else's to change: pkexec runs it as root.
+#[cfg(unix)]
 fn root_owned(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     let only_root = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0);
@@ -83,6 +91,7 @@ fn root_owned(path: &Path) -> bool {
 
 /// Installs the VPN service, asking for the administrator's password: the package does it, and
 /// this is for a service that is gone (removed by hand, a system without systemd at install).
+#[cfg(unix)]
 async fn install_service() -> Result<(), String> {
     let installer = Path::new("/opt/jiyu/jiyu-service");
     if !root_owned(installer) {
@@ -96,6 +105,21 @@ async fn install_service() -> Result<(), String> {
         // pkexec: the dialog was dismissed, or the password refused
         Some(126 | 127) => Err("Permission denied.".into()),
         _ => Err(format!("Could not install the VPN service: {}", String::from_utf8_lossy(&output.stderr).trim())),
+    }
+}
+
+/// The same on Windows, where the installer does it: for a service that is gone, or was stopped by hand.
+#[cfg(windows)]
+async fn install_service() -> Result<(), String> {
+    let installer = crate::windows::service_program().map_err(|e| e.to_string())?;
+    if !installer.exists() {
+        return Err(format!("The VPN service is not installed, and {} is not there: install Jiyu again.", installer.display()));
+    }
+    let asked = tokio::task::spawn_blocking(move || crate::windows::as_administrator(&installer, "install")).await.map_err(|e| e.to_string())?;
+    match asked.map_err(|e| format!("Could not install the VPN service: {e}"))? {
+        Some(0) => Ok(()),
+        None => Err("Permission denied.".into()),
+        Some(code) => Err(format!("Could not install the VPN service ({code}): install Jiyu again.")),
     }
 }
 

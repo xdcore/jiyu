@@ -564,12 +564,17 @@ fn network_server() -> Option<IpAddr> {
     *NETWORK_DNS.lock().unwrap()
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(windows)]
+fn network_server() -> Option<IpAddr> {
+    crate::windows::name_server(&[IpAddr::from([172, 19, 0, 53])])
+}
+
+#[cfg(all(unix, not(target_os = "android")))]
 fn network_server() -> Option<IpAddr> {
     ["/run/systemd/resolve/resolv.conf", "/etc/resolv.conf"].iter().find_map(|file| name_server(&std::fs::read_to_string(file).ok()?))
 }
 
-#[cfg(any(test, not(target_os = "android")))]
+#[cfg(any(test, all(unix, not(target_os = "android"))))]
 fn name_server(resolv_conf: &str) -> Option<IpAddr> {
     // resolved's own stub, and a tunnel's, ask back here
     let ours = ["127.0.0.53", "127.0.0.54", "172.19.0.53"].map(|ip| ip.parse::<IpAddr>().unwrap());

@@ -118,6 +118,7 @@ impl Buffer {
 
 /// The system has back what the allocator holds for nothing, once that is more than `most` bytes: it keeps all that something large
 /// or a burst of connections took, for good.
+#[cfg_attr(windows, allow(unused_variables))]
 pub fn give_back(most: usize) {
     // SAFETY: these only look at the allocator, and give back what is free in it
     #[cfg(all(target_os = "linux", target_env = "gnu"))]

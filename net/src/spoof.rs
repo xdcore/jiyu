@@ -19,6 +19,7 @@
 //! It is on for every config, so it may end none: what a mode cannot do here the ttl one does, and what that cannot (IPv6, a
 //! server too near) goes without it.
 
+use crate::fd::{AsRawFd, RawFd};
 use crate::fragment::{Masked, Tricks};
 use crate::packet::Change;
 use crate::tls::Hello;
@@ -30,12 +31,24 @@ use std::collections::HashMap;
 use std::io::{self, Write};
 use std::mem::ManuallyDrop;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+#[cfg(unix)]
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+// what this file asks of the system is here for Linux and Android, and there for Windows
+#[cfg(windows)]
+#[path = "spoof_windows.rs"]
+mod system;
+#[cfg(windows)]
+pub use system::rest;
+#[cfg(windows)]
+pub(crate) use system::Low;
+#[cfg(windows)]
+use system::{Info, Pages, ends_at_once, is_root, out, raw, same_way, samples, stream};
 
 /// Asked for by the test, at any of Cloudflare's addresses: the first that does not open without the spoof
 const TEST_NAMES: [&str; 2] = ["discord.com", "www.cloudflare.com"];
@@ -163,6 +176,7 @@ pub async fn again<T, E: std::fmt::Display, F: Future<Output = Result<T, E>>>(op
 }
 
 /// Whether packets of our own may go out.
+#[cfg(unix)]
 fn is_root() -> bool {
     // SAFETY: only reads the process's own user
     static ROOT: LazyLock<bool> = LazyLock::new(|| unsafe { libc::geteuid() } == 0);
@@ -199,11 +213,17 @@ impl Tricks {
 
 /// `of`'s socket, for the calls std has; it stays `of`'s.
 fn socket(of: &impl AsRawFd) -> ManuallyDrop<TcpStream> {
-    // SAFETY: ManuallyDrop never closes it, and every caller holds `of` meanwhile
-    ManuallyDrop::new(unsafe { TcpStream::from_raw_fd(of.as_raw_fd()) })
+    ManuallyDrop::new(stream(of.as_raw_fd()))
+}
+
+#[cfg(unix)]
+fn stream(fd: RawFd) -> TcpStream {
+    // SAFETY: ManuallyDrop never closes it, and every caller holds what has it meanwhile
+    unsafe { TcpStream::from_raw_fd(fd) }
 }
 
 /// What a socket sends from now on dies at the first router, until it is dropped.
+#[cfg(unix)]
 #[derive(Debug)]
 pub(crate) struct Low {
     fd: RawFd,
@@ -211,6 +231,7 @@ pub(crate) struct Low {
     own: i32,
 }
 
+#[cfg(unix)]
 impl Low {
     /// None: no socket of the kernel's.
     pub(crate) fn new(fd: RawFd) -> Option<Low> {
@@ -230,18 +251,21 @@ impl Low {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Low {
     fn drop(&mut self) {
         let _ = set(self.fd, self.option.0, self.option.1, self.own);
     }
 }
 
+#[cfg(unix)]
 fn set(fd: RawFd, level: i32, name: i32, value: i32) -> io::Result<()> {
     // SAFETY: setsockopt with an int
     let r = unsafe { libc::setsockopt(fd, level, name, (&raw const value).cast(), 4) };
     if r < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
+#[cfg(unix)]
 fn get<const N: usize>(fd: RawFd, level: i32, name: i32) -> io::Result<[u8; N]> {
     let (mut value, mut size) = ([0; N], N as libc::socklen_t);
     // SAFETY: getsockopt into a buffer of that size
@@ -250,8 +274,10 @@ fn get<const N: usize>(fd: RawFd, level: i32, name: i32) -> io::Result<[u8; N]> 
 }
 
 /// What the kernel says of a connection (struct tcp_info, by its places: libc's ends before the newer ones).
+#[cfg(unix)]
 struct Info([u8; 240]);
 
+#[cfg(unix)]
 impl Info {
     fn of(socket: &TcpStream) -> io::Result<Info> {
         get(socket.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_INFO).map(Info)
@@ -320,7 +346,8 @@ async fn dropped(socket: &TcpStream, (from, to): (SocketAddrV4, SocketAddrV4), s
     if known.resets >= 2 && since < PAUSE {
         return Ok(Some(Stage::Over));
     }
-    let silent = spoof.mode == Mode::NoAck || known.silent && since < LIFETIME;
+    // Windows does not tell of a server's answer to them
+    let silent = cfg!(windows) || spoof.mode == Mode::NoAck || known.silent && since < LIFETIME;
     let learned = |raw: Raw| {
         RAW.lock().unwrap().insert(key.clone(), Raw { at: boottime(), ..raw });
     };
@@ -351,12 +378,11 @@ async fn dropped(socket: &TcpStream, (from, to): (SocketAddrV4, SocketAddrV4), s
         for (i, (part, sample)) in parts.iter().zip(samples).enumerate() {
             let change = Change { seq: change.seq.wrapping_add((i * info.mss()) as u32), push: i + 1 == parts.len(), ..change };
             let packet = crate::packet::forged(&sample, change, part).ok_or_else(|| other("not the kernel's packet"))?;
-            // SAFETY: a send from a buffer that lives through it
-            if unsafe { libc::send(raw.as_raw_fd(), packet.as_ptr().cast(), packet.len(), libc::MSG_NOSIGNAL) } < 0 {
+            if let Err(e) = out(&raw, packet) {
                 if !went {
                     return Ok(None);
                 }
-                return Err(other(format!("the fake packet: {}", io::Error::last_os_error())));
+                return Err(other(format!("the fake packet: {e}")));
             }
             went = true;
         }
@@ -393,6 +419,7 @@ async fn dropped(socket: &TcpStream, (from, to): (SocketAddrV4, SocketAddrV4), s
 /// `count` packets of the kernel's own on this connection, with no data, which ours are made from: whatever this system
 /// puts in its packets is in ours. They die at the first router, and each leaves its place among the connection's packets
 /// (IP's ID) to one of ours, so the filter sees none missing and none twice.
+#[cfg(unix)]
 async fn samples(socket: &TcpStream, from: SocketAddrV4, to: SocketAddrV4, count: usize) -> io::Result<Vec<Vec<u8>>> {
     const REPAIR: i32 = 19;
     let (fd, tap, own) = (socket.as_raw_fd(), tap(from, to)?, socket.ttl()?);
@@ -424,6 +451,7 @@ async fn samples(socket: &TcpStream, from: SocketAddrV4, to: SocketAddrV4, count
 }
 
 /// Sees what this host sends on the connection, from the IP header on.
+#[cfg(unix)]
 fn tap(from: SocketAddrV4, to: SocketAddrV4) -> io::Result<OwnedFd> {
     // SAFETY: a new socket, ours alone
     let tap = unsafe {
@@ -454,11 +482,13 @@ fn tap(from: SocketAddrV4, to: SocketAddrV4) -> io::Result<OwnedFd> {
     if failed { Err(other(io::Error::last_os_error())) } else { Ok(tap) }
 }
 
+#[cfg(unix)]
 fn root() -> io::Error {
     other(format!("this mode works only in the VPN service, as root: {}", io::Error::last_os_error()))
 }
 
 /// A raw socket for whole IP packets between the two, on `socket`'s way out.
+#[cfg(unix)]
 fn raw(socket: &TcpStream, from: SocketAddrV4, to: SocketAddrV4) -> io::Result<OwnedFd> {
     // SAFETY: a new socket, ours alone
     let raw = unsafe {
@@ -486,7 +516,16 @@ fn raw(socket: &TcpStream, from: SocketAddrV4, to: SocketAddrV4) -> io::Result<O
     Ok(raw)
 }
 
+/// Sends a whole packet by it; the kernel fills in its length and the IP checksum.
+#[cfg(unix)]
+fn out(raw: &OwnedFd, packet: Vec<u8>) -> io::Result<()> {
+    // SAFETY: a send from a buffer that lives through it
+    let sent = unsafe { libc::send(raw.as_raw_fd(), packet.as_ptr().cast(), packet.len(), libc::MSG_NOSIGNAL) };
+    if sent < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
 /// The mark and the interface `from` leaves by, on `to` too.
+#[cfg(unix)]
 fn same_way(from: &TcpStream, to: RawFd) -> io::Result<()> {
     // Android marks every socket itself as it connects, and lets no app do it
     if cfg!(target_os = "android") {
@@ -586,6 +625,14 @@ impl Way {
     }
 }
 
+/// A reset at a socket's end: nothing of it stays at the server.
+#[cfg(unix)]
+fn ends_at_once(socket: &impl AsRawFd) {
+    let linger = libc::linger { l_onoff: 1, l_linger: 0 };
+    // SAFETY: setsockopt with a linger
+    unsafe { libc::setsockopt(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_LINGER, (&raw const linger).cast(), size_of_val(&linger) as _) };
+}
+
 /// The lowest TTL a connection to `socket`'s server opens with: some at once, then every one below their answer.
 async fn measure(socket: &TcpStream) -> io::Result<Option<u8>> {
     const COARSE: [u8; 5] = [4, 6, 12, 20, 24];
@@ -596,10 +643,7 @@ async fn measure(socket: &TcpStream) -> io::Result<Option<u8>> {
         same_way(socket, probe.as_raw_fd())?;
         probe.bind(SocketAddr::from((*from.ip(), 0)))?;
         self::socket(&probe).set_ttl(ttl.into())?;
-        // a reset at its end: nothing of it stays at the server
-        let linger = libc::linger { l_onoff: 1, l_linger: 0 };
-        // SAFETY: setsockopt with a linger
-        unsafe { libc::setsockopt(probe.as_raw_fd(), libc::SOL_SOCKET, libc::SO_LINGER, (&raw const linger).cast(), size_of_val(&linger) as _) };
+        ends_at_once(&probe);
         probe.connect(to.into()).await.map(|_| ttl)
     };
     let round = |ttls: Vec<u8>| async move {
@@ -731,7 +775,7 @@ async fn decoy(socket: ManuallyDrop<TcpStream>, ends: (SocketAddrV4, SocketAddrV
             socket.set_ttl(ttl.into())?;
             let went = pages.send(&socket, &info).await;
             if went.is_ok() {
-                pages.fill(&bytes[..fake.len()]);
+                pages.fill(&bytes[..fake.len()])?;
             }
             socket.set_ttl(own)?;
             if went? {
@@ -775,16 +819,20 @@ async fn decoy(socket: ManuallyDrop<TcpStream>, ends: (SocketAddrV4, SocketAddrV
 
 /// Memory that a segment sent from it holds itself, no copy: what is in it when the segment goes again is what goes.
 /// Shared, so that no fork makes it two; the segment's hold on it outlives ours.
+#[cfg(unix)]
 struct Pages {
     at: *mut libc::c_void,
     size: usize,
 }
 
 // SAFETY: the memory is its own
+#[cfg(unix)]
 unsafe impl Send for Pages {}
 // SAFETY: written only through &mut
+#[cfg(unix)]
 unsafe impl Sync for Pages {}
 
+#[cfg(unix)]
 impl Pages {
     fn of(data: &[u8]) -> io::Result<Pages> {
         // SAFETY: new memory of this size
@@ -793,14 +841,15 @@ impl Pages {
             return Err(other(io::Error::last_os_error()));
         }
         let mut pages = Pages { at, size: data.len() };
-        pages.fill(data);
+        pages.fill(data)?;
         Ok(pages)
     }
 
-    fn fill(&mut self, data: &[u8]) {
+    fn fill(&mut self, data: &[u8]) -> io::Result<()> {
         assert_eq!(data.len(), self.size);
         // SAFETY: as long as the memory, which nothing else of this process has
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.at.cast(), self.size) };
+        Ok(())
     }
 
     /// Sends it, by a pipe as the kernel wants it (memfd_create would do without, but older Androids end an app for it),
@@ -844,6 +893,7 @@ impl Pages {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Pages {
     fn drop(&mut self) {
         // SAFETY: what mmap gave, once
@@ -1340,8 +1390,7 @@ mod tests {
 
     /// WAYS, or those this process may use.
     fn ways() -> Vec<String> {
-        // SAFETY: only reads the process's own user
-        let root = unsafe { libc::geteuid() } == 0;
+        let root = is_root();
         std::env::var("WAYS").map_or_else(|_| MODES.iter().flat_map(|m| [m.to_string(), format!("{m}-http")]).filter(|m| root || m.starts_with("ttl")).collect(), |w| w.split(',').map(str::to_string).collect())
     }
 

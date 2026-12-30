@@ -225,7 +225,10 @@ impl AsyncWrite for Alive {
 /// Arti dials nobody by itself, and nothing listens here.
 #[derive(Clone)]
 pub(super) struct Nowhere;
+#[cfg(unix)]
 type Local = std::os::unix::net::SocketAddr;
+#[cfg(windows)]
+type Local = tor_general_addr::unix::SocketAddr;
 
 macro_rules! nowhere {
     ($address:ty, $connect:ty, $listen:ty) => {

@@ -29,7 +29,8 @@ pub fn before_wait() {
     let (last, before) = LAST.get();
     let count = streak(last.map(|l| now - l), WOKE.get().map(|w| now - w), before);
     LAST.set((Some(now), count));
-    if count >= STREAK {
+    // Windows sleeps no less than half a millisecond, which is a wait
+    if count >= STREAK && cfg!(unix) {
         std::thread::sleep(NAP);
     }
 }

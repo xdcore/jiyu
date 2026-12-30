@@ -86,7 +86,7 @@ pub fn ends(packet: &[u8]) -> Option<(IpAddr, IpAddr)> {
     }
 }
 
-fn checksum(mut sum: u32, data: &[u8]) -> u32 {
+pub(crate) fn checksum(mut sum: u32, data: &[u8]) -> u32 {
     let mut chunks = data.chunks_exact(2);
     for c in &mut chunks {
         sum += u32::from(u16::from_be_bytes([c[0], c[1]]));
@@ -97,7 +97,7 @@ fn checksum(mut sum: u32, data: &[u8]) -> u32 {
     sum
 }
 
-fn fold(mut sum: u32) -> u16 {
+pub(crate) fn fold(mut sum: u32) -> u16 {
     while sum > 0xffff {
         sum = (sum & 0xffff) + (sum >> 16);
     }
@@ -286,8 +286,19 @@ pub fn in_one_piece(socket: &tokio::net::UdpSocket, on: bool) {
     // "too long", said by a router of an echo, is no error of the tunnel's
     let _ = socket.take_error();
 }
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-pub fn in_one_piece(_: &tokio::net::UdpSocket, _: bool) {}
+#[cfg(windows)]
+pub fn in_one_piece(socket: &tokio::net::UdpSocket, on: bool) {
+    use crate::fd::AsRawFd;
+    use windows_sys::Win32::Networking::WinSock::{IP_MTU_DISCOVER, IP_PMTUDISC_NOT_SET, IP_PMTUDISC_PROBE, IPPROTO_IP, IPPROTO_IPV6, IPV6_MTU_DISCOVER};
+    let (level, name) = if socket.local_addr().is_ok_and(|a| a.is_ipv4()) { (IPPROTO_IP, IP_MTU_DISCOVER) } else { (IPPROTO_IPV6, IPV6_MTU_DISCOVER) };
+    let _ = crate::windows::set(socket.as_raw_fd(), level, name, if on { IP_PMTUDISC_PROBE } else { IP_PMTUDISC_NOT_SET });
+}
+
+/// A send or a receive's error of a datagram that is too long for the way.
+#[cfg(unix)]
+pub const TOO_LONG: i32 = libc::EMSGSIZE;
+#[cfg(windows)]
+pub const TOO_LONG: i32 = windows_sys::Win32::Networking::WinSock::WSAEMSGSIZE;
 
 /// A UDP packet from src to dst with data, both of one family.
 pub fn udp(src: IpAddr, src_port: u16, dst: IpAddr, dst_port: u16, data: &[u8]) -> Option<Vec<u8>> {

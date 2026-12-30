@@ -99,12 +99,11 @@ pub fn load_account() -> Account {
 
 fn save_account(account: &Account) -> Result<(), String> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     let path = account_file();
     std::fs::create_dir_all(store::data_dir()).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("tmp");
     let _ = std::fs::remove_file(&tmp);
-    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).map_err(|e| format!("Proton account: {e}"))?;
+    let mut file = jiyu_net::own_file().create_new(true).open(&tmp).map_err(|e| format!("Proton account: {e}"))?;
     file.write_all(&serde_json::to_vec_pretty(account).unwrap()).map_err(|e| format!("Proton account: {e}"))?;
     std::fs::rename(&tmp, &path).map_err(|e| format!("Proton account: {e}"))
 }

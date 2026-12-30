@@ -29,9 +29,8 @@ pub fn runtime(threads: usize, nap: bool) -> std::io::Result<(Runtime, Clock)> {
     let first = clock.0.clone();
     let mut builder = Builder::new_multi_thread();
     builder.worker_threads(threads).thread_name("jiyu-wg").enable_all().on_thread_start(move || {
-        let mut id = 0;
-        // SAFETY: this thread's own clock; its worker starts before any thread for blocking calls
-        if unsafe { libc::pthread_getcpuclockid(libc::pthread_self(), &mut id) } == 0 {
+        // its worker starts before any thread for blocking calls
+        if let Some(id) = this_thread() {
             let _ = first.set(id);
         }
     });
@@ -43,15 +42,52 @@ pub fn runtime(threads: usize, nap: bool) -> std::io::Result<(Runtime, Clock)> {
 
 /// The CPU time a lane's thread has used.
 #[derive(Clone, Default)]
-pub struct Clock(Arc<OnceLock<libc::clockid_t>>);
+pub struct Clock(Arc<OnceLock<Thread>>);
+
+#[cfg(unix)]
+type Thread = libc::clockid_t;
+/// A handle, which stays open as long as the service runs
+#[cfg(windows)]
+type Thread = isize;
+
+#[cfg(unix)]
+fn this_thread() -> Option<Thread> {
+    let mut id = 0;
+    // SAFETY: this thread's own clock
+    (unsafe { libc::pthread_getcpuclockid(libc::pthread_self(), &mut id) } == 0).then_some(id)
+}
+
+#[cfg(windows)]
+fn this_thread() -> Option<Thread> {
+    use windows_sys::Win32::System::Threading::{GetCurrentThreadId, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
+    // SAFETY: a handle of this thread's, for others to ask by
+    let handle = unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, GetCurrentThreadId()) };
+    (!handle.is_null()).then_some(handle as isize)
+}
+
+#[cfg(windows)]
+fn used(thread: Thread) -> Duration {
+    use windows_sys::Win32::{Foundation::FILETIME, System::Threading::GetThreadTimes};
+    let mut times = [FILETIME::default(); 4];
+    let [made, ended, kernel, user] = &mut times;
+    // SAFETY: a handle that is open, and four times to write to
+    unsafe { GetThreadTimes(thread as _, made, ended, kernel, user) };
+    // in tenths of a microsecond
+    let of = |t: &FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+    Duration::from_nanos((of(&times[2]) + of(&times[3])) * 100)
+}
+
+#[cfg(unix)]
+fn used(thread: Thread) -> Duration {
+    // SAFETY: a timespec to write to; a thread that ended is an error, and the time stays 0
+    let mut t: libc::timespec = unsafe { std::mem::zeroed() };
+    unsafe { libc::clock_gettime(thread, &mut t) };
+    Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+}
 
 impl Clock {
     fn read(&self) -> Duration {
-        let Some(&id) = self.0.get() else { return Duration::ZERO };
-        // SAFETY: a timespec to write to; a thread that ended is an error, and the time stays 0
-        let mut t: libc::timespec = unsafe { std::mem::zeroed() };
-        unsafe { libc::clock_gettime(id, &mut t) };
-        Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+        self.0.get().map_or(Duration::ZERO, |&thread| used(thread))
     }
 }
 

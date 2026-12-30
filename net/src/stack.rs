@@ -6,6 +6,7 @@
 //! `timers`): quiet ones cost nothing, however many. A connection has memory only while bytes wait in it.
 
 use crate::packet;
+#[cfg(unix)]
 use crate::tun::{Udp, UdpFlow};
 use slab::Slab;
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
@@ -64,7 +65,18 @@ mod memory {
             return free.swap_remove(at);
         }
         drop(free);
+        // shortcut: Windows counts all of a block against its page file at once; MEM_RESERVE, and a commit of what is written, if hundreds of
+        // uploads beside each other run out of it
         // SAFETY: new private memory of this size, which nobody else has
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+            let at = VirtualAlloc(std::ptr::null(), size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            assert!(!at.is_null(), "no memory: {}", std::io::Error::last_os_error());
+            std::slice::from_raw_parts_mut(at.cast(), size)
+        }
+        // SAFETY: as above
+        #[cfg(unix)]
         unsafe {
             let at = libc::mmap(std::ptr::null_mut(), size, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE, -1, 0);
             assert!(at != libc::MAP_FAILED, "no memory: {}", std::io::Error::last_os_error());
@@ -77,13 +89,19 @@ mod memory {
         // SAFETY: the block is `lend`'s, whole, and nobody else's
         unsafe {
             if size > FILLED {
+                #[cfg(unix)]
                 libc::madvise(at.add(FILLED).cast(), size - FILLED, libc::MADV_DONTNEED);
+                #[cfg(windows)]
+                windows_sys::Win32::System::Memory::DiscardVirtualMemory(at.add(FILLED).cast(), size - FILLED);
             }
             let mut free = FREE.lock().unwrap();
             if free.iter().filter(|b| b.len() == size).count() < KEPT {
                 free.push(block);
             } else {
+                #[cfg(unix)]
                 libc::munmap(at.cast(), size);
+                #[cfg(windows)]
+                windows_sys::Win32::System::Memory::VirtualFree(at.cast(), 0, windows_sys::Win32::System::Memory::MEM_RELEASE);
             }
         }
     }

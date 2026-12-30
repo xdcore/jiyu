@@ -77,6 +77,11 @@ pub fn no_gso(e: &io::Error) -> bool {
     matches!(e.raw_os_error(), Some(libc::EIO | libc::EINVAL | libc::EOPNOTSUPP | libc::ENOPROTOOPT | libc::EMSGSIZE))
 }
 
+/// Whether an error is of one packet that is lost alone: the socket is well.
+pub fn lost_alone(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::EMSGSIZE | libc::ENOBUFS | libc::ENOMEM | libc::EAGAIN))
+}
+
 /// What a read of the socket found.
 pub struct Inbox {
     data: Vec<u8>,

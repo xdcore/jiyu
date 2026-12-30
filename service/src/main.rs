@@ -4,8 +4,15 @@
 //! (the allowed calls only), with the same secret and port as the Go service it replaced.
 
 mod engine;
+#[cfg(windows)]
+#[path = "windows/firewall.rs"]
+mod firewall;
+#[cfg_attr(windows, path = "windows/install.rs")]
 mod install;
 mod killswitch;
+#[cfg(windows)]
+#[path = "windows/scm.rs"]
+mod scm;
 mod wg;
 
 use std::path::PathBuf;
@@ -32,13 +39,19 @@ pub const PORT: u16 = 18030;
 pub const SECRET_HEADER: &str = "x-hiddify-secret";
 pub const MIN_SECRET: usize = 32;
 /// The nftables table of the kill switch (the core's serviceid.KillSwitchTable for Jiyu).
+#[cfg(unix)]
 pub const KILL_SWITCH_TABLE: &str = "jiyu_killswitch";
 /// How long the service stays up with nothing to do, when systemd starts it again on demand.
 const IDLE_AFTER: Duration = Duration::from_secs(60);
 
 /// The service's folder: its secret, the engine's work folder, the kill switch's owner.
 pub fn data_dir() -> PathBuf {
-    std::env::var_os("JIYU_SERVICE_DATA").map(PathBuf::from).unwrap_or_else(|| "/var/lib/jiyu-admin-bgservice".into())
+    std::env::var_os("JIYU_SERVICE_DATA").map(PathBuf::from).unwrap_or_else(|| {
+        #[cfg(unix)]
+        return "/var/lib/jiyu-admin-bgservice".into();
+        #[cfg(windows)]
+        return PathBuf::from(std::env::var_os("ProgramData").unwrap_or_else(|| "C:\\ProgramData".into())).join("Jiyu");
+    })
 }
 
 /// Where the engine module's socket is: root's only.
@@ -115,6 +128,12 @@ pub struct State {
 }
 
 /// The socket systemd handed the service when it started it for a connection: then it is on demand.
+#[cfg(windows)]
+fn systemd_listener() -> Option<std::net::TcpListener> {
+    None
+}
+
+#[cfg(unix)]
 fn systemd_listener() -> Option<std::net::TcpListener> {
     use std::os::fd::FromRawFd;
     let ours = std::env::var("LISTEN_PID").ok()? == std::process::id().to_string();
@@ -201,8 +220,13 @@ fn run() -> ExitCode {
             let state = state.clone();
             let stop_tx = stop_tx.clone();
             tokio::spawn(async move {
-                let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) else { return };
-                term.recv().await;
+                #[cfg(unix)]
+                {
+                    let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) else { return };
+                    term.recv().await;
+                }
+                #[cfg(windows)]
+                scm::stopped().await;
                 // a service stopped on purpose (an update, an uninstall) leaves no block nothing would lift;
                 // one that crashed keeps it, and takes it back when it starts again (restore)
                 state.engine.unload().await;
@@ -230,7 +254,10 @@ fn run() -> ExitCode {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        #[cfg(unix)]
         None | Some("run") => run(),
+        #[cfg(windows)]
+        None | Some("run") => scm::run(),
         Some("install") => install::install(args.get(1).map(String::as_str).unwrap_or("")),
         Some("uninstall") => install::uninstall(),
         Some(other) => {

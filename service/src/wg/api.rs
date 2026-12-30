@@ -21,6 +21,10 @@ fn stream<T: Send + 'static>(rx: tokio::sync::mpsc::Receiver<Result<T, Status>>)
     Response::new(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx)))
 }
 
+#[cfg(windows)]
+use super::programs::{programs, rss};
+
+#[cfg(unix)]
 fn rss() -> i64 {
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     status.lines().find_map(|l| l.strip_prefix("VmRSS:")).and_then(|v| v.split_whitespace().next()?.parse::<i64>().ok()).unwrap_or(0) * 1024
@@ -67,6 +71,7 @@ struct Direct {
 }
 
 /// The program behind each local port, from /proc: the sockets' inodes, then the processes holding them.
+#[cfg(unix)]
 fn programs(wanted: &[(u8, u16)], exact: Option<(std::net::SocketAddr, std::net::SocketAddr)>) -> HashMap<(u8, u16), (u32, std::path::PathBuf)> {
     let mut inodes: HashMap<u64, (u8, u16)> = HashMap::new();
     for (file, protocol) in [("tcp", 6u8), ("tcp6", 6), ("udp", 17), ("udp6", 17)] {
@@ -112,6 +117,7 @@ fn programs(wanted: &[(u8, u16)], exact: Option<(std::net::SocketAddr, std::net:
     found
 }
 
+#[cfg(unix)]
 fn proc_socket(text: &str) -> Option<std::net::SocketAddr> {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
     let (ip, port) = text.split_once(':')?;

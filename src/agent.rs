@@ -21,7 +21,6 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
 use tokio::sync::Notify;
 
 /// The tunnel's own process
@@ -85,8 +84,13 @@ fn request(args: &[String]) -> Result<Request, String> {
 /// The command, when `args` are one: its exit code.
 pub fn command(args: &[String], socket: &Path) -> Option<i32> {
     match args.first().map(String::as_str) {
+        #[cfg(windows)]
+        Some("open" | "list") => crate::windows::talk_to_console(),
+        #[cfg(unix)]
         Some("open" | "list") => {}
         Some("help" | "--help" | "-h") => {
+            #[cfg(windows)]
+            crate::windows::talk_to_console();
             println!("{USAGE}");
             return Some(0);
         }
@@ -96,7 +100,11 @@ pub fn command(args: &[String], socket: &Path) -> Option<i32> {
         // not an argument: every program sees those
         let asked = Request { password: std::env::var("JIYU_PASSWORD").unwrap_or_default(), ..request(args)? };
         let asked = serde_json::to_string(&asked).unwrap();
-        let mut app = std::os::unix::net::UnixStream::connect(socket).map_err(|_| "Jiyu does not run: open the app first")?;
+        #[cfg(unix)]
+        let app = std::os::unix::net::UnixStream::connect(socket);
+        #[cfg(windows)]
+        let app = crate::windows::knock(socket);
+        let mut app = app.map_err(|_| "Jiyu does not run: open the app first")?;
         writeln!(app, "{asked}").map_err(|e| e.to_string())?;
         let mut fine = true;
         for line in std::io::BufReader::new(app).lines() {
@@ -345,8 +353,8 @@ impl App {
     }
 
     /// One who came to the app's socket: a second start of the app, which says nothing, or a command.
-    pub async fn serve(self: Arc<Self>, stream: UnixStream) {
-        let (read, mut write) = stream.into_split();
+    pub async fn serve(self: Arc<Self>, stream: impl AsyncRead + AsyncWrite) {
+        let (read, mut write) = tokio::io::split(stream);
         let mut read = BufReader::new(read);
         let mut line = String::new();
         if (&mut read).take(4096).read_line(&mut line).await.is_err() || line.is_empty() {
@@ -388,9 +396,14 @@ impl App {
             plan = self.plan(r, until) => plan?,
             () = &mut ended => return Ok(()),
         };
-        // this very program, though a newer package may have taken its place since
-        let mut child = tokio::process::Command::new("/proc/self/exe")
-            .arg0("jiyu")
+        // this very program, though a newer package may have taken its place since: Windows lets none while it runs
+        #[cfg(unix)]
+        let mut program = tokio::process::Command::new("/proc/self/exe");
+        #[cfg(unix)]
+        program.arg0("jiyu");
+        #[cfg(windows)]
+        let mut program = tokio::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+        let mut child = program
             .arg(ARG)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -469,6 +482,7 @@ fn now() -> u64 {
 /// The tunnel's process.
 pub fn tunnel() -> i32 {
     // short of memory, the system ends this one before the app and the VPN
+    #[cfg(unix)]
     let _ = std::fs::write("/proc/self/oom_score_adj", "1000");
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio runtime");
     let ended = rt.block_on(async {
@@ -505,8 +519,12 @@ pub fn tunnel() -> i32 {
 }
 
 async fn open(plan: Plan) -> Result<(Arc<Chain>, Proxy, u64), String> {
+    #[cfg(windows)]
+    let device = jiyu_net::windows::interface(std::net::Ipv4Addr::new(1, 1, 1, 1).into()).ok_or("no network: no default route")?;
+    #[cfg(unix)]
     let device = jiyu_net::argo::default_interface().ok_or("no network: no default route")?;
     // each socket is bound to it, and one that cannot be would go through the VPN there is
+    #[cfg(unix)]
     tokio::net::UdpSocket::bind("0.0.0.0:0").await.and_then(|s| s.bind_device(Some(device.as_bytes()))).map_err(|e| format!("past the VPN by {device}: {e}"))?;
     let chain = url_test::plan(&plan.settings, &plan.config)?.ok_or("MHR is no tunnel")?;
     std::fs::create_dir_all(&plan.folder).map_err(|e| format!("{}: {e}", plan.folder.display()))?;

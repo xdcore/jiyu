@@ -38,7 +38,8 @@ fn tune(tcp: &Roaming) {
         set(fd, libc::IPPROTO_TCP, libc::TCP_WINDOW_CLAMP, ROOM);
     }
 }
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+// Windows keeps no more unsent than the line takes by itself (its ideal send backlog), and a size of ours would be of what is on its way too
+#[cfg(windows)]
 fn tune(_: &Roaming) {}
 
 /// A connected TCP stream's halves for the frames: bare, or in a browser's TLS to a server name (Stealth;

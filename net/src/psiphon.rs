@@ -89,7 +89,7 @@ const CONJURE: &str = "CONJURE-OSSH";
 
 /// What this system is to its servers.
 fn platform() -> &'static str {
-    if cfg!(target_os = "android") { "Android" } else { "Linux" }
+    if cfg!(target_os = "android") { "Android" } else if cfg!(windows) { "Windows" } else { "Linux" }
 }
 
 /// The servers of the list built in.

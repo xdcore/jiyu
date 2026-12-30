@@ -43,6 +43,11 @@ pub(super) fn nft(ruleset: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The MTU of the TUN that is up.
+pub fn set_mtu(mtu: u16) -> Result<(), String> {
+    run("ip", &["link", "set", "dev", TUN, "mtu", &mtu.to_string()])
+}
+
 /// Whether systemd-resolved answers: the engine's DNS takes the host's lookups through it.
 pub fn resolved_runs() -> bool {
     std::env::var_os("JIYU_ENGINE_NO_RESOLVED").is_some()

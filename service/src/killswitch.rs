@@ -5,13 +5,17 @@
 //! this service with its engine stay exempt. The rules are the Go service's (killswitch_linux.go).
 
 use crate::proto::adminbgservice::AdminBgStartRequest;
-use crate::{KILL_SWITCH_TABLE, SERVICE, data_dir};
+#[cfg(unix)]
+use crate::KILL_SWITCH_TABLE;
+use crate::{SERVICE, data_dir};
 use std::io::Write;
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// sing-tun's DefaultAutoRedirectInputMark: auto_redirect marks the UDP and ICMP it takes into the TUN.
+#[cfg(unix)]
 const AUTO_REDIRECT_INPUT_MARK: u32 = 0x2023;
 
 /// Whether the block is in the host: the Rust engine's direct addresses go into its sets only then.
@@ -57,10 +61,7 @@ impl KillSwitch {
             return Err("kill switch: the app's process is not known".into());
         }
         let mut inner = self.inner.lock().unwrap();
-        // again at every start: the app's cgroup is read anew
-        let app = cgroup_of(&owner.to_string()).map_err(|e| format!("kill switch: the app's cgroup: {e}"))?;
-        let service = cgroup_of("self").map_err(|e| format!("kill switch: the service's cgroup: {e}"))?;
-        nft(&rules(&app, &service)).map_err(|e| format!("kill switch: {e}"))?;
+        block(owner)?;
         ON.store(true, std::sync::atomic::Ordering::SeqCst);
         if inner.owner != owner {
             self.watch_locked(&mut inner, owner);
@@ -118,13 +119,51 @@ impl KillSwitch {
             self.watch_locked(&mut inner, owner);
             ON.store(true, std::sync::atomic::Ordering::SeqCst);
             // the engine that put addresses in it is gone with the last run
+            #[cfg(unix)]
             forget_direct();
+            #[cfg(windows)]
+            OWNER.store(owner, std::sync::atomic::Ordering::SeqCst);
             return;
         }
         let _ = std::fs::remove_file(owner_path());
         if let Err(e) = unblock() {
             eprintln!("{SERVICE}: kill switch: lifting a leftover block: {e}");
         }
+    }
+}
+
+/// Puts the block in the host. Again at every start: the app's cgroup is read anew.
+#[cfg(unix)]
+fn block(owner: i32) -> Result<(), String> {
+    let app = cgroup_of(&owner.to_string()).map_err(|e| format!("kill switch: the app's cgroup: {e}"))?;
+    let service = cgroup_of("self").map_err(|e| format!("kill switch: the service's cgroup: {e}"))?;
+    nft(&rules(&app, &service)).map_err(|e| format!("kill switch: {e}"))
+}
+
+/// The TUN's LUID while there is one, and the app the block is held for: Windows' block names both
+#[cfg(windows)]
+static TUNNEL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+static OWNER: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+#[cfg(windows)]
+fn block(owner: i32) -> Result<(), String> {
+    use std::sync::atomic::Ordering::SeqCst;
+    let app = crate::wg::program(owner as u32).ok_or("kill switch: the app's program is not known")?;
+    crate::firewall::block(&app, Some(TUNNEL.load(SeqCst)).filter(|luid| *luid != 0)).map_err(|e| format!("kill switch: {e}"))?;
+    OWNER.store(owner, SeqCst);
+    Ok(())
+}
+
+/// The TUN is a new one: what goes into it passes the block that is there.
+#[cfg(windows)]
+pub fn tunnel_is(luid: u64) {
+    use std::sync::atomic::Ordering::SeqCst;
+    TUNNEL.store(luid, SeqCst);
+    if ON.load(SeqCst)
+        && let Err(e) = block(OWNER.load(SeqCst))
+    {
+        eprintln!("{SERVICE}: the tunnel: {e}");
     }
 }
 
@@ -138,12 +177,28 @@ fn off_locked(inner: &mut Inner) -> Result<(), String> {
 }
 
 fn write_private(path: &std::path::Path, content: &[u8]) {
-    use std::os::unix::fs::OpenOptionsExt;
-    if let Ok(mut file) = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path) {
+    if let Ok(mut file) = jiyu_net::own_file().create(true).truncate(true).open(path) {
         let _ = file.write_all(content);
     }
 }
 
+#[cfg(windows)]
+pub fn alive(pid: i32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+    // SAFETY: a handle of its own, closed at once; a process that runs is one that waiting for would take time
+    unsafe {
+        let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid as u32);
+        if process.is_null() {
+            return false;
+        }
+        let runs = WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+        CloseHandle(process);
+        runs
+    }
+}
+
+#[cfg(unix)]
 pub fn alive(pid: i32) -> bool {
     // SAFETY: signal 0 only checks the process exists; EPERM means it does
     let result = unsafe { libc::kill(pid, 0) };
@@ -153,11 +208,16 @@ pub fn alive(pid: i32) -> bool {
 /// Removes the kill switch's table, if there is one.
 pub fn unblock() -> Result<(), String> {
     ON.store(false, std::sync::atomic::Ordering::SeqCst);
-    if !nft_installed() {
-        return Ok(()); // no nftables: no table of ours either
+    #[cfg(windows)]
+    return crate::firewall::unblock();
+    #[cfg(unix)]
+    {
+        if !nft_installed() {
+            return Ok(()); // no nftables: no table of ours either
+        }
+        // made, then deleted, in one transaction: no error when there was none
+        nft(&format!("table inet {KILL_SWITCH_TABLE}\ndelete table inet {KILL_SWITCH_TABLE}\n"))
     }
-    // made, then deleted, in one transaction: no error when there was none
-    nft(&format!("table inet {KILL_SWITCH_TABLE}\ndelete table inet {KILL_SWITCH_TABLE}\n"))
 }
 
 /// The table: what goes into a TUN (any tun*: traffic into a TUN does not leave from the real
@@ -168,6 +228,7 @@ pub fn unblock() -> Result<(), String> {
 /// TUN. A cgroup is matched by its path, whose depth nft needs (level). TCP is refused with a reset.
 // shortcut: DNS to a resolver on the local network still goes out while the VPN is down, forwarded
 // traffic (containers, VMs) is not blocked; add rules if that matters
+#[cfg(unix)]
 fn rules(app: &str, service: &str) -> String {
     let level = |cgroup: &str| cgroup.matches('/').count() + 1;
     format!(
@@ -202,6 +263,7 @@ table inet {table} {{
 }
 
 /// The cgroup v2 path of a process (a pid, or self), without its leading /.
+#[cfg(unix)]
 fn cgroup_of(process: &str) -> Result<String, String> {
     let content = std::fs::read_to_string(format!("/proc/{process}/cgroup")).map_err(|e| e.to_string())?;
     for line in content.lines() {
@@ -219,6 +281,7 @@ fn cgroup_of(process: &str) -> Result<String, String> {
     Err("no cgroup v2 (the kill switch needs it)".into())
 }
 
+#[cfg(unix)]
 fn nft_installed() -> bool {
     Command::new("nft").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok()
 }
@@ -226,6 +289,7 @@ fn nft_installed() -> bool {
 /// Lets the engine's direct addresses through the block while it runs: it routes them back to the host's table, from the
 /// app's own socket.
 // shortcut: one nft run a lookup that routes new direct addresses (a few ms); batch them if lookups slow down
+#[cfg(unix)]
 pub fn allow_direct(nets: &[(std::net::IpAddr, u8)]) {
     if nets.is_empty() || !ON.load(std::sync::atomic::Ordering::SeqCst) {
         return;
@@ -236,6 +300,7 @@ pub fn allow_direct(nets: &[(std::net::IpAddr, u8)]) {
 }
 
 /// Takes them out again: once the engine stops nothing leaves from the real address.
+#[cfg(unix)]
 pub fn forget_direct() {
     if ON.load(std::sync::atomic::Ordering::SeqCst) {
         let _ = nft(&format!("flush set inet {KILL_SWITCH_TABLE} direct4\nflush set inet {KILL_SWITCH_TABLE} direct6\n"));
@@ -243,6 +308,7 @@ pub fn forget_direct() {
 }
 
 /// The nft commands that add the networks to the sets, each address cut to its prefix.
+#[cfg(unix)]
 fn elements(nets: &[(std::net::IpAddr, u8)]) -> String {
     use std::net::IpAddr;
     let (mut v4, mut v6) = (Vec::new(), Vec::new());
@@ -267,6 +333,7 @@ fn elements(nets: &[(std::net::IpAddr, u8)]) -> String {
     out
 }
 
+#[cfg(unix)]
 fn nft(ruleset: &str) -> Result<(), String> {
     let mut child = Command::new("nft")
         .args(["-f", "-"])
@@ -288,6 +355,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(unix)]
     fn rules_exempt_both_cgroups_at_their_depth() {
         let r = rules("user.slice/user-1000.slice/app-jiyu.scope", "system.slice/JiyuAdminBG.service");
         assert!(r.contains(r#"socket cgroupv2 level 3 "user.slice/user-1000.slice/app-jiyu.scope" accept"#), "{r}");
@@ -299,6 +367,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn direct_networks_cut_to_their_prefix() {
         let nets = [("1.2.3.4".parse().unwrap(), 24), ("8.8.8.8".parse().unwrap(), 32), ("2001:db8::1".parse().unwrap(), 32)];
         assert_eq!(
@@ -309,6 +378,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn this_process_has_a_cgroup() {
         // cgroup v2 on the build machine; the quoting guard keeps the rules whole
         if let Ok(path) = cgroup_of("self") {

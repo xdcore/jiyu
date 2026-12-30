@@ -154,7 +154,9 @@ pub fn plan(start: &AdminBgStartRequest) -> Result<Plan, String> {
             }
         }
     }
-    let advanced = jiyu_net::flow_rules::Matcher::requires_flow(&route);
+    // Windows has no routes for the rules' addresses (its `net`): any rule is the engine's to judge
+    let any = route["rules"].as_array().into_iter().flatten().any(|rule| rule["enabled"] == true);
+    let advanced = jiyu_net::flow_rules::Matcher::requires_flow(&route) || cfg!(windows) && any;
     let mut route_settings = s.clone();
     route_settings["route-rule"] = route.clone();
     let (rules, flow_rules) = if advanced {

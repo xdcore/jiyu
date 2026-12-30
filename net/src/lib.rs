@@ -1,5 +1,22 @@
 //! The network code both Jiyu's UI and its VPN service run.
 
+/// A socket as the system numbers it
+#[cfg(unix)]
+pub use std::os::fd;
+#[cfg(windows)]
+pub use windows as fd;
+#[cfg(windows)]
+pub mod windows;
+
+/// A file that is the user's only, to be written; on Windows its folder, the user's own, says so.
+pub fn own_file() -> std::fs::OpenOptions {
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.write(true);
+    options
+}
+
 pub mod acks;
 mod anytls;
 pub mod argo;

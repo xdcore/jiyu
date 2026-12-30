@@ -4,7 +4,10 @@
 //! answered by the rules, and each connection's bytes for the Traffic page.
 
 use super::dns;
-use super::net::{self, DNS_IP, MARK, Netlink, RouteKind, TABLE, TUN};
+#[cfg(unix)]
+use super::net::MARK;
+use super::net::{self, DNS_IP, Netlink, RouteKind, TABLE, TUN};
+use jiyu_net::fd::AsRawFd;
 use jiyu_net::noise::Noise;
 use jiyu_net::flow_rules::{self, Action as FlowAction};
 use jiyu_net::offload::{self, Joiner, VIRTIO};
@@ -27,7 +30,6 @@ use std::collections::{HashMap, HashSet};
 use std::io::IoSlice;
 use std::net::{IpAddr, SocketAddr};
 use std::ops::Range;
-use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -433,10 +435,16 @@ fn new_tunn(keys: &(StaticSecret, PublicKey, Option<[u8; 32]>, Option<u16>)) -> 
     Tunn::new(keys.0.clone(), keys.1, keys.2, keys.3, u32::from_le_bytes(index) >> 8, None)
 }
 
-fn set_mark(fd: i32) -> std::io::Result<()> {
+/// Has a socket, on its way to `to`, bypass the TUN.
+#[cfg(windows)]
+use jiyu_net::windows::past as set_mark;
+
+/// Has a socket bypass the TUN, wherever it goes.
+#[cfg(unix)]
+fn set_mark(socket: &impl AsRawFd, _to: IpAddr) -> std::io::Result<()> {
     let mark = MARK;
     // SAFETY: SO_MARK takes a u32
-    let r = unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_MARK, (&mark as *const u32).cast(), 4) };
+    let r = unsafe { libc::setsockopt(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_MARK, (&mark as *const u32).cast(), 4) };
     if r < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
 }
 
@@ -444,16 +452,19 @@ fn set_mark(fd: i32) -> std::io::Result<()> {
 pub(crate) fn marked_udp(peer: SocketAddr) -> std::io::Result<tokio::net::UdpSocket> {
     let bind: SocketAddr = if peer.is_ipv4() { "0.0.0.0:0".parse().unwrap() } else { "[::]:0".parse().unwrap() };
     let socket = std::net::UdpSocket::bind(bind)?;
-    set_mark(socket.as_raw_fd())?;
+    set_mark(&socket, peer.ip())?;
     socket.connect(peer)?;
     socket.set_nonblocking(true)?;
     tokio::net::UdpSocket::from_std(socket)
 }
 
 /// A socket for pings that bypasses the TUN.
-pub(super) fn marked_ping() -> std::io::Result<tokio::net::UdpSocket> {
+pub(super) fn marked_ping() -> std::io::Result<ping::Socket> {
     let socket = ping::socket(true)?;
-    set_mark(socket.as_raw_fd())?;
+    #[cfg(unix)]
+    set_mark(&socket, std::net::Ipv4Addr::UNSPECIFIED.into())?;
+    #[cfg(windows)]
+    let socket = socket.past();
     Ok(socket)
 }
 
@@ -466,14 +477,14 @@ pub(super) fn past() -> jiyu_net::dns::Ways {
 pub(super) fn marked_std_udp(peer: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
     let bind: SocketAddr = if peer.is_ipv4() { "0.0.0.0:0".parse().unwrap() } else { "[::]:0".parse().unwrap() };
     let socket = std::net::UdpSocket::bind(bind)?;
-    set_mark(socket.as_raw_fd())?;
+    set_mark(&socket, peer.ip())?;
     socket.set_nonblocking(true)?;
     Ok(socket)
 }
 
 pub(super) async fn marked_tcp(peer: SocketAddr) -> std::io::Result<Roaming> {
     let socket = if peer.is_ipv4() { tokio::net::TcpSocket::new_v4()? } else { tokio::net::TcpSocket::new_v6()? };
-    set_mark(socket.as_raw_fd())?;
+    set_mark(&socket, peer.ip())?;
     socket.set_nodelay(true)?;
     jiyu_net::congestion::choose(&socket);
     let tcp = tokio::time::timeout(Duration::from_secs(5), socket.connect(peer)).await.map_err(|_| std::io::Error::other("TCP connect timed out"))??;
@@ -1015,7 +1026,7 @@ impl Shared {
 
     /// The link's socket failed; whether it did, as a packet that is too long is lost alone.
     fn failed(self: &Arc<Self>, e: &std::io::Error) -> bool {
-        if matches!(e.raw_os_error(), Some(libc::EMSGSIZE | libc::ENOBUFS | libc::ENOMEM | libc::EAGAIN)) {
+        if udp::lost_alone(e) {
             self.say(1, format!("WireGuard: send: {e}"));
             return false;
         }
@@ -1127,7 +1138,7 @@ impl Shared {
         self.gso.store(true, Ordering::Relaxed);
         *self.echoes.lock().unwrap() = None;
         let Some(most) = found.most else { return self.say(2, "MTU: no answer to the test; it stays".into()) };
-        let set = tokio::task::spawn_blocking(move || net::run("ip", &["link", "set", "dev", TUN, "mtu", &most.to_string()])).await;
+        let set = tokio::task::spawn_blocking(move || net::set_mtu(most)).await;
         match set {
             Ok(Err(e)) => self.say(3, format!("MTU {most}: {e}")),
             _ => self.say(2, format!("MTU: {most} is the longest that gets through here")),
@@ -1428,7 +1439,10 @@ impl Shared {
             }
             // before the answer: the app's first packet to a direct address must pass the kill switch
             let direct: Vec<(IpAddr, u8)> = routes.iter().filter(|r| r.2 == RouteKind::Throw).map(|r| (r.0, r.1)).collect();
+            #[cfg(unix)]
             crate::killswitch::allow_direct(&direct);
+            #[cfg(windows)]
+            let _ = direct;
         }
         Some(answer)
     }
@@ -2009,6 +2023,8 @@ impl Running {
         for task in &tasks { task.abort(); }
         for task in tasks { let _ = task.await; }
         if self.tun { net::down(); }
+        #[cfg(windows)]
+        jiyu_net::spoof::rest();
         let _ = self.ended_tx.send(true);
         if let Some(runtime) = self.runtime.lock().unwrap().take() {
             runtime.shutdown_background();

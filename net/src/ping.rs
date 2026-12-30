@@ -5,6 +5,7 @@
 use crate::{chain::Hop, packet};
 use std::net::Ipv4Addr;
 use std::time::Duration;
+#[cfg(unix)]
 use tokio::net::UdpSocket;
 use tokio::sync::Semaphore;
 
@@ -12,8 +13,19 @@ use tokio::sync::Semaphore;
 const PATIENCE: Duration = Duration::from_secs(10);
 static UNDER_WAY: Semaphore = Semaphore::const_new(256);
 
+#[cfg(unix)]
+pub type Socket = UdpSocket;
+#[cfg(windows)]
+pub type Socket = crate::windows::Pinger;
+
+#[cfg(windows)]
+pub fn socket(v4: bool) -> std::io::Result<Socket> {
+    if v4 { Ok(Socket::default()) } else { Err(std::io::ErrorKind::Unsupported.into()) }
+}
+
 /// The kernel's own socket for pings, which needs no root: it numbers them, and gives back the answers to them alone.
-pub fn socket(v4: bool) -> std::io::Result<UdpSocket> {
+#[cfg(unix)]
+pub fn socket(v4: bool) -> std::io::Result<Socket> {
     use std::os::fd::FromRawFd;
     let (family, protocol) = if v4 { (libc::AF_INET, libc::IPPROTO_ICMP) } else { (libc::AF_INET6, libc::IPPROTO_ICMPV6) };
     // SAFETY: a new socket, ours alone; what a UDP one does in std does here too
@@ -33,7 +45,7 @@ pub fn refused(packet: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// What comes back of one sent to `to` on `socket`, a new one for pings; where the system gives none, that is said.
-pub async fn past(packet: &[u8], to: Ipv4Addr, socket: std::io::Result<UdpSocket>) -> Option<Vec<u8>> {
+pub async fn past(packet: &[u8], to: Ipv4Addr, socket: std::io::Result<Socket>) -> Option<Vec<u8>> {
     let Ok(socket) = socket else { return refused(packet) };
     let (_, dst, body) = packet::ping(packet)?;
     answered(packet, async {
@@ -50,7 +62,7 @@ pub async fn past(packet: &[u8], to: Ipv4Addr, socket: std::io::Result<UdpSocket
 }
 
 /// What comes back of one sent to `to` by the exit `hop`; `own`: a socket, where the exit is this device itself.
-pub async fn through(packet: &[u8], to: Ipv4Addr, hop: &Hop, own: impl FnOnce() -> std::io::Result<UdpSocket>) -> Option<Vec<u8>> {
+pub async fn through(packet: &[u8], to: Ipv4Addr, hop: &Hop, own: impl FnOnce() -> std::io::Result<Socket>) -> Option<Vec<u8>> {
     if hop.here().is_some() {
         return past(packet, to, own()).await;
     }

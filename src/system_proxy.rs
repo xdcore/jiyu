@@ -1,4 +1,24 @@
 //! Desktop proxy settings belong to the desktop user, outside the VPN service.
+#[cfg(windows)]
+pub(crate) use on_windows::SystemProxy;
+
+#[cfg(windows)]
+mod on_windows {
+    /// Windows' own settings (src/windows.rs)
+    pub(crate) struct SystemProxy(#[allow(dead_code)] crate::windows::SystemProxy);
+
+    impl SystemProxy {
+        pub fn enable(address: &str, _socks: bool) -> Result<Self, String> {
+            crate::windows::SystemProxy::enable(address).map(Self)
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(crate) use on_linux::SystemProxy;
+
+#[cfg(unix)]
+mod on_linux {
 use std::{net::SocketAddr, process::Command};
 
 struct Setting {
@@ -90,4 +110,5 @@ impl Drop for SystemProxy {
 
 fn notify_kde() {
     let _ = command("dbus-send", &["--type=signal", "/KIO/Scheduler", "org.kde.KIO.Scheduler.reparseSlaveConfiguration", "string:"].map(str::to_owned));
+}
 }

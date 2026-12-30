@@ -280,7 +280,7 @@ pub fn boottime() -> Duration {
         Duration::new(at.tv_sec as u64, at.tv_nsec as u32)
     };
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let now = crate::windows::boottime();
     #[cfg(test)]
     let now = now + tests::ASLEEP.get();
     now
@@ -355,8 +355,13 @@ pub fn roomy(socket: &impl std::os::fd::AsRawFd) {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-pub fn roomy<S>(_: &S) {}
+#[cfg(windows)]
+pub fn roomy(socket: &impl crate::fd::AsRawFd) {
+    use windows_sys::Win32::Networking::WinSock::{SO_RCVBUF, SO_SNDBUF, SOL_SOCKET};
+    for name in [SO_RCVBUF, SO_SNDBUF] {
+        let _ = crate::windows::set(socket.as_raw_fd(), SOL_SOCKET, name, 7 << 20);
+    }
+}
 
 /// A UDP way to `to` through `hop`; `plain`: for WireGuard's own messages.
 async fn udp(hop: &Hop, to: SocketAddr, plain: bool) -> Result<Wire, String> {
@@ -859,6 +864,7 @@ fn reserve(reserved: Option<[u8; 3]>, message: &mut [u8]) {
 
 pub(crate) const BATCH: usize = 16;
 
+#[cfg_attr(windows, allow(unused_mut))]
 pub(crate) async fn send_batch(socket: &tokio::net::UdpSocket, mut packets: &[impl std::ops::Deref<Target = [u8]>]) -> std::io::Result<()> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     while packets.len() > 1 {
@@ -963,7 +969,7 @@ async fn measured(tunn: &mut Tunn, messages: &mut Messages, src: Ipv4Addr) -> Op
         let n = match n {
             Ok(n) => n,
             // a router's word on a long one
-            Err(e) if e.raw_os_error() == Some(libc::EMSGSIZE) => continue,
+            Err(e) if e.raw_os_error() == Some(crate::packet::TOO_LONG) => continue,
             Err(_) => break,
         };
         if let TunnResult::WriteToTunnelV4(p, _) = tunn.decapsulate(None, &buf[..n], &mut out)

@@ -6,7 +6,7 @@ use quinn::congestion::{Bbr, BbrConfig, Controller, ControllerFactory};
 use quinn_proto::RttEstimator;
 use std::any::Any;
 use std::sync::Arc;
-use std::os::fd::AsRawFd;
+use crate::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -35,9 +35,16 @@ pub fn bbr() -> bool {
 
 /// Has the kernel send on `tcp` by BBR where the switch says so; whether it does. A phone's kernel may have none.
 pub fn choose(tcp: &impl AsRawFd) -> bool {
+    // as Linux's connections all have, and the spoof's mode of that name needs: Windows asks for them only when it is told to
+    #[cfg(windows)]
+    let _ = crate::windows::stamped(tcp);
     bbr() && by_bbr(tcp)
 }
 
+#[cfg(windows)]
+use crate::windows::by_bbr;
+
+#[cfg(unix)]
 fn by_bbr(tcp: &impl AsRawFd) -> bool {
     // SAFETY: setsockopt with a name of that length
     unsafe { libc::setsockopt(tcp.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_CONGESTION, c"bbr".as_ptr().cast(), 3) == 0 }
@@ -45,6 +52,9 @@ fn by_bbr(tcp: &impl AsRawFd) -> bool {
 
 /// Whether this system's kernel has BBR: for an app now, or as a module that it loads once root, as the service is, asks for it.
 pub fn kernel_has_bbr() -> bool {
+    #[cfg(windows)]
+    static HAS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(crate::windows::has_bbr);
+    #[cfg(unix)]
     static HAS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
         std::net::TcpListener::bind("127.0.0.1:0").is_ok_and(|any| by_bbr(&any)) || cfg!(target_os = "linux") && std::fs::read_to_string("/proc/sys/kernel/osrelease")
             .and_then(|release| std::fs::read_to_string(format!("/lib/modules/{}/modules.dep", release.trim())))
@@ -159,12 +169,18 @@ mod tests {
         let _turned = TURNED.lock().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let tcp = crate::mhr::plain_dial()(listener.local_addr().unwrap()).await.unwrap();
-        let (mut name, mut size) = ([0u8; 16], 16);
-        // SAFETY: getsockopt into a buffer of that size
-        unsafe { libc::getsockopt(tcp.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_CONGESTION, name.as_mut_ptr().cast(), &mut size) };
-        let has = by_bbr(&std::net::TcpListener::bind("127.0.0.1:0").unwrap());
-        assert_eq!(name.starts_with(b"bbr\0"), has, "{:?}", String::from_utf8_lossy(&name));
-        assert!(!has || kernel_has_bbr());
+        // 6 is BBR's number on Windows
+        #[cfg(windows)]
+        assert_eq!(crate::windows::get(tcp.as_raw_fd(), 6, 12).unwrap() == 6, kernel_has_bbr());
+        #[cfg(unix)]
+        {
+            let (mut name, mut size) = ([0u8; 16], 16);
+            // SAFETY: getsockopt into a buffer of that size
+            unsafe { libc::getsockopt(tcp.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_CONGESTION, name.as_mut_ptr().cast(), &mut size) };
+            let has = by_bbr(&std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+            assert_eq!(name.starts_with(b"bbr\0"), has, "{:?}", String::from_utf8_lossy(&name));
+            assert!(!has || kernel_has_bbr());
+        }
     }
     use std::time::Duration;
 

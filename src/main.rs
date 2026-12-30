@@ -1,3 +1,6 @@
+// a program with windows: no console opens beside it
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod agent;
 mod agents;
 mod argo;
@@ -31,16 +34,21 @@ mod traffic_format;
 mod tunnels;
 mod url_test;
 mod utls;
+#[cfg(windows)]
+mod windows;
 
 use traffic_format::{size, speed};
 use crate::core::hcommon::Empty;
 use crate::core::hcore::{ConnectionInfo, CoreStates, LogRequest};
 use crate::core::{Core, ServiceClient};
+#[cfg(unix)]
 use futures_util::StreamExt;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(unix)]
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -95,7 +103,10 @@ fn main() -> Result<(), slint::PlatformError> {
     if args.get(1).map(String::as_str) == Some(agent::ARG) {
         std::process::exit(agent::tunnel());
     }
+    #[cfg(unix)]
     let socket = dirs::runtime_dir().unwrap_or_else(std::env::temp_dir).join("jiyu.sock");
+    #[cfg(windows)]
+    let socket = windows::pipe();
     if let Some(code) = agent::command(&args[1..], &socket) {
         std::process::exit(code);
     }
@@ -187,7 +198,9 @@ fn main() -> Result<(), slint::PlatformError> {
         let agent = agent.clone();
         move || agent.revoke()
     });
-    if let Ok(listener) = listener.and_then(|l| l.set_nonblocking(true).and_then(|()| tokio::net::UnixListener::from_std(l))) {
+    #[cfg(unix)]
+    let listener = listener.and_then(|l| l.set_nonblocking(true).and_then(|()| tokio::net::UnixListener::from_std(l)));
+    if let Ok(listener) = listener {
         let agent = agent.clone();
         tokio::spawn(async move {
             loop {
@@ -951,6 +964,7 @@ async fn connect_at_start(weak: Weak<AppWindow>) {
 }
 
 /// The socket by which the next Jiyu finds this one; None: there is one already, which shows its window now.
+#[cfg(unix)]
 fn alone(socket: &Path) -> Option<std::io::Result<UnixListener>> {
     // two may start at once: until this returns, the other waits
     let _turn = std::fs::File::create(socket.with_extension("lock")).and_then(|f| f.lock().map(|()| f));
@@ -961,7 +975,17 @@ fn alone(socket: &Path) -> Option<std::io::Result<UnixListener>> {
     Some(UnixListener::bind(socket))
 }
 
+#[cfg(windows)]
+use windows::alone;
+
+/// The taskbar, which is there before any program of the user's.
+#[cfg(windows)]
+async fn panel() -> std::io::Result<()> {
+    Ok(())
+}
+
 /// Once there is a panel that takes tray icons.
+#[cfg(unix)]
 async fn panel() -> zbus::Result<()> {
     const PANEL: &str = "org.kde.StatusNotifierWatcher";
     let bus = zbus::Connection::session().await?;
@@ -2090,6 +2114,14 @@ fn argo_test(weak: &Weak<AppWindow>, settings: &Arc<Mutex<store::Settings>>, sta
 
 /// The file the user picks in the desktop's own dialog, None inside when they pick none; None without a dialog.
 fn pick_file() -> Option<Option<String>> {
+    #[cfg(windows)]
+    return Some(windows::pick_file("Resolvers to scan"));
+    #[cfg(unix)]
+    pick_file_by_desktop()
+}
+
+#[cfg(unix)]
+fn pick_file_by_desktop() -> Option<Option<String>> {
     let dialogs: [(&str, &[&str]); 2] = [("zenity", &["--file-selection", "--title=Resolvers to scan"]), ("kdialog", &["--getopenfilename"])];
     let out = dialogs.iter().find_map(|(name, args)| std::process::Command::new(name).args(*args).output().ok())?;
     let file = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
@@ -2097,11 +2129,13 @@ fn pick_file() -> Option<Option<String>> {
 }
 
 /// Opens a page in the user's browser: the app's own links only.
-// shortcut: xdg-open, Linux only; Windows needs its start command when Jiyu builds there
 fn open_url(url: &str) {
     if !url.starts_with("https://") {
         return;
     }
+    #[cfg(windows)]
+    windows::open_url(url);
+    #[cfg(unix)]
     if let Ok(mut child) = std::process::Command::new("xdg-open").arg(url).spawn() {
         // waited for, so it does not linger as a zombie
         std::thread::spawn(move || child.wait());

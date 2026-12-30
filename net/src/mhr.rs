@@ -601,13 +601,15 @@ fn now_unix() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
-/// Writes `content` to `path` through a new file renamed over it, with `mode`.
-fn write_new(path: &Path, content: &[u8], mode: u32) -> io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
+/// Writes `content` to `path` through a new file renamed over it, with `mode`; on Windows as its folder lets others read it.
+fn write_new(path: &Path, content: &[u8], #[cfg_attr(windows, allow(unused_variables))] mode: u32) -> io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
     let temporary = dir.join(format!(".mhr-{}", std::process::id()));
-    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(mode).open(&temporary)?;
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, mode);
+    let mut f = options.write(true).create(true).truncate(true).open(&temporary)?;
     io::Write::write_all(&mut f, content)?;
     f.sync_all()?;
     std::fs::rename(&temporary, path)

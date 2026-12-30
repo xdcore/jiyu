@@ -120,8 +120,8 @@ impl Roaming {
     }
 }
 
-impl std::os::fd::AsRawFd for Roaming {
-    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+impl crate::fd::AsRawFd for Roaming {
+    fn as_raw_fd(&self) -> crate::fd::RawFd {
         self.stream.as_ref().map_or(-1, |s| s.as_raw_fd())
     }
 }

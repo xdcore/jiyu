@@ -104,10 +104,9 @@ fn save(folder: &Path, state: &Value) -> Result<(), String> {
     let part = file(folder).with_extension("part");
     let write = || -> std::io::Result<()> {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
         std::fs::create_dir_all(folder)?;
         // passwords are in it
-        std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&part)?.write_all(state.to_string().as_bytes())?;
+        jiyu_net::own_file().create(true).truncate(true).open(&part)?.write_all(state.to_string().as_bytes())?;
         std::fs::rename(&part, file(folder))
     };
     write().map_err(|e| format!("The tunnel's config was not saved: {e}"))

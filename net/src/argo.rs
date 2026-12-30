@@ -373,7 +373,9 @@ impl Reach {
 
 /// An app's own sockets, past a tunnel that runs: bound to the network's interface (as the core's tests).
 pub fn past_tunnel() -> crate::dns::Ways {
+    #[cfg(unix)]
     let interface = default_interface();
+    #[cfg(unix)]
     let to = interface.clone();
     crate::dns::Ways {
         udp: Arc::new(move |server| {
@@ -382,9 +384,12 @@ pub fn past_tunnel() -> crate::dns::Ways {
             if let Some(i) = &interface {
                 let _ = socket.bind_device(Some(i.as_bytes()));
             }
+            #[cfg(windows)]
+            crate::windows::past(&socket, server.ip())?;
             Ok(socket)
         }),
         tcp: Arc::new(move |address| {
+            #[cfg(unix)]
             let interface = to.clone();
             Box::pin(async move {
                 let socket = if address.is_ipv4() { tokio::net::TcpSocket::new_v4()? } else { tokio::net::TcpSocket::new_v6()? };
@@ -392,6 +397,8 @@ pub fn past_tunnel() -> crate::dns::Ways {
                 if let Some(i) = &interface {
                     let _ = socket.bind_device(Some(i.as_bytes()));
                 }
+                #[cfg(windows)]
+                crate::windows::past(&socket, address.ip())?;
                 let _ = socket.set_nodelay(true);
                 crate::congestion::choose(&socket);
                 let tcp = tokio::time::timeout(Duration::from_secs(5), socket.connect(address)).await.map_err(|_| std::io::Error::other("TCP connect timed out"))??;
@@ -402,6 +409,7 @@ pub fn past_tunnel() -> crate::dns::Ways {
 }
 
 /// The interface of the main table's default route: a tunnel's is in a table of its own.
+#[cfg(unix)]
 pub fn default_interface() -> Option<String> {
     let routes = std::fs::read_to_string("/proc/net/route").ok()?;
     let of = |l: &str| {
