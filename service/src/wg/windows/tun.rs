@@ -251,3 +251,71 @@ impl Reader {
         self.tun.take(buf).ok().flatten()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::mpsc;
+
+    /// The TUN from end to end: a download of 22 Mbit/s as over a slow line, whole, and what the system acknowledges of it, read at once and
+    /// as the switch Fewer ACKs has it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[ignore = "an administrator, on a computer to throw away"]
+    async fn acks_of_a_slow_line() {
+        const PACKETS: u32 = 8000;
+        const DATA: usize = 1348;
+        let _ticks = jiyu_net::windows::Ticks::fine();
+        let tun = Tun::open("Jiyu", 1).unwrap().remove(0);
+        crate::wg::net::up(&[(Ipv4Addr::new(172, 19, 0, 1).into(), 30)], 1400, &[], &mut crate::wg::net::Netlink::open().unwrap(), false).unwrap();
+        let (to_stack, from_tun) = mpsc::channel(jiyu_net::stack::PACKET_QUEUE);
+        let (to_tun, mut from_stack) = mpsc::channel(jiyu_net::stack::PACKET_QUEUE);
+        let (_stack, mut accepted) = jiyu_net::stack::Stack::inbound(1400, to_tun, from_tun);
+        let (acks, sent) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+        let (reader, seen) = (tun.reader(false).unwrap(), acks.clone());
+        tokio::spawn(async move {
+            let mut buf = vec![0; 1 << 16];
+            while let Ok(size) = reader.read(&mut buf).await {
+                let packet = &buf[VIRTIO..size];
+                // TCP to the port of the test
+                if packet[0] == 0x45 && packet[9] == 6 && packet[22..24] == 4177u16.to_be_bytes() {
+                    seen.fetch_add(1, Relaxed);
+                }
+                let _ = to_stack.try_send(packet.to_vec());
+            }
+        });
+        let (out, went) = (tun.clone(), sent.clone());
+        tokio::spawn(async move {
+            while let Some(packet) = from_stack.recv().await {
+                went.fetch_add(u32::from(packet.len() > 1000), Relaxed);
+                let _ = out.write(&packet);
+            }
+        });
+        tokio::spawn(async move {
+            while let Some((mut to, _, _)) = accepted.recv().await {
+                tokio::spawn(async move {
+                    let mut each = tokio::time::interval(Duration::from_millis(1));
+                    for _ in 0..PACKETS / 2 {
+                        each.tick().await;
+                        if to.write_all(&[7; 2 * DATA]).await.is_err() { return }
+                    }
+                    let _ = to.shutdown().await;
+                });
+            }
+        });
+        for fewer in [false, true] {
+            jiyu_net::congestion::set(&serde_json::json!({ "fewer-acks": fewer }));
+            (acks.store(0, Relaxed), sent.store(0, Relaxed));
+            let mut from = jiyu_net::roam::Roaming::out(jiyu_net::congestion::connect("203.0.113.9:4177".parse().unwrap()).await.unwrap());
+            let (mut room, mut came) = (vec![0; 1 << 16], 0);
+            while let n @ 1.. = tokio::time::timeout(Duration::from_secs(5), from.read(&mut room)).await.unwrap().unwrap() {
+                came += n;
+            }
+            println!("fewer {fewer}: {} ACKs for {} packets", acks.load(Relaxed), sent.load(Relaxed));
+            assert_eq!(came, PACKETS as usize * DATA, "whole");
+        }
+        crate::wg::net::down();
+    }
+}

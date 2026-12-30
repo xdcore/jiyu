@@ -40,6 +40,59 @@ jobs:
           name: tests
           path: target/windows-tests
           retention-days: 2
+  # the installer as users get it, for a commit whose message says so: what is tested is the very file that is given away
+  setup:
+    if: contains(github.event.head_commit.message, '[setup]')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: What git does not have
+        env:
+          PSIPHON_TACTICS: ${{ secrets.PSIPHON_TACTICS }}
+          TOR_BUILT_IN: ${{ secrets.TOR_BUILT_IN }}
+          SLIPNET_KEY: ${{ secrets.SLIPNET_KEY }}
+        run: |
+          curl -fsSL --retry 3 -o net/src/psiphon/server_list https://s3.amazonaws.com//psiphon/web/mjr4-p23r-puwl/server_list_compressed
+          base64 -d <<<"$PSIPHON_TACTICS" > net/src/psiphon/tactics
+          printf '%s\n' "$TOR_BUILT_IN" > net/src/tor/built_in
+          printf 'slip-enc-key="%s"\n' "$SLIPNET_KEY" > .env
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev g++-mingw-w64-x86-64-posix nasm nsis
+          rustup target add x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: windows-setup
+          cache-on-failure: true
+      - run: packaging/build-windows.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: setup
+          path: dist/*-setup.exe
+          retention-days: 7
+  test-setup:
+    needs: [build, setup]
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: tests
+          path: tests
+      - uses: actions/download-artifact@v8
+        with:
+          name: setup
+          path: setup
+      - run: packaging/windows/test-setup.ps1 (Get-Item setup\*-setup.exe).FullName "$PWD\tests\probe.exe"
+        shell: pwsh
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: seen-setup
+          path: seen
+          retention-days: 3
   test:
     needs: build
     runs-on: windows-latest

@@ -29,15 +29,18 @@ Get-NetIPAddress -AddressFamily IPv4 | Format-Table InterfaceAlias, IPAddress, P
 function Sent { ($nics | Get-NetAdapterStatistics | Measure-Object SentUnicastPackets -Maximum).Maximum }
 
 Write-Host '== the ACKs of a slow download by TCP: read at once and at intervals, then with the system told to send fewer'
-function Acks { & .\test-net.exe --ignored --nocapture acks_of_a_slow_line 2>&1 | Select-String 'paced|panicked' | ForEach-Object { "$_" } }
+function Acks { & .\test-service.exe --ignored --nocapture acks_of_a_slow_line 2>&1 | Select-String 'fewer|panicked' | ForEach-Object { "$_" } }
 Acks
 foreach ($number in 8, 32) {
-  Set-NetTCPSetting -SettingName InternetCustom -DelayedAckFrequency $number -DelayedAckTimeout 10
-  $only = New-NetTransportFilter -SettingName InternetCustom -DestinationPrefix 127.0.0.1/32 -RemotePortStart 4177 -RemotePortEnd 4177
-  Write-Host "one ACK for $number packets:"
-  Get-NetTCPSetting -SettingName InternetCustom | Format-List DelayedAckFrequency, DelayedAckTimeout, CongestionProvider | Out-String | Write-Host
-  Acks
-  $only | Remove-NetTransportFilter -Confirm:$false
+  try {
+    Set-NetTCPSetting -SettingName InternetCustom -DelayedAckFrequency $number -DelayedAckTimeout 10
+    Get-NetTCPSetting -SettingName InternetCustom | Format-List DelayedAckFrequency, DelayedAckTimeout, CongestionProvider | Out-String | Write-Host
+    netsh int tcp add supplementalsubnet template=internetcustom address=203.0.113.0/24
+    netsh int tcp show supplementalsubnets
+    Write-Host "one ACK for $number packets:"
+    Acks
+    netsh int tcp delete supplementalsubnet address=203.0.113.0/24
+  } catch { Write-Host "not so: $_" }
 }
 
 Write-Host '== the service'
@@ -59,6 +62,10 @@ function Settings($More) {
   foreach ($k in $More.Keys) { $all[$k] = $More[$k] }
   $env:SETTINGS = $all | ConvertTo-Json -Compress -Depth 8
 }
+# the first page of all: Windows asks who revoked its certificate, and looks for a proxy
+function First { certutil -urlcache '*' delete | Out-Null; Clear-DnsClientCache; curl.exe -s -m 30 -o NUL -w 'the first page: name %{time_namelookup} s, TCP %{time_connect}, TLS %{time_appconnect}' https://speed.cloudflare.com/ }
+Write-Host "no tunnel: $(First)"
+Write-Host "again: $(First)"
 $before = Trace
 Write-Host "before: $before"
 
@@ -84,6 +91,8 @@ function Carried($Name, $Settings, $Expect) {
   if ($said -notmatch 'start: OK') { return }
   $adapter = Get-NetAdapter -Name Jiyu -ErrorAction SilentlyContinue
   Check "$Name has its adapter up" ($adapter.Status -eq 'Up') $adapter.Status
+  Write-Host "${Name}: $(First)"
+  Write-Host "again: $(First)"
   $began = Get-Date
   $asked = Resolve-DnsName example.com -Type A -DnsOnly -ErrorAction SilentlyContinue
   Check "$Name answers the system's lookups" ($asked.IPAddress.Count -gt 0) "in $(((Get-Date) - $began).TotalMilliseconds) ms"

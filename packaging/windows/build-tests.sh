@@ -6,16 +6,17 @@ cd "$(dirname "$0")/../.."
 packaging/windows/parts.sh
 to=target/windows-tests
 rm -rf "$to" && mkdir -p "$to"
-cargo build --target "$target" -p jiyu -p jiyu-service --bins --example probe
+# all in one, or cargo makes BoringSSL and OpenVPN anew for each
+cargo build --target "$target" -p jiyu -p jiyu-service -p jiyu-net --lib --bins --tests --example probe --message-format=json-render-diagnostics >"$to/made"
 cp "target/$target/debug/"{jiyu,jiyu-service}.exe "target/$target/debug/examples/probe.exe" build/windows/parts/*.{dll,sys} "$to/"
-tests() { # name, what cargo is told: the one test program it makes
-  local made
-  made=$(cargo test --no-run --target "$target" "${@:2}" --message-format=json-render-diagnostics |
-    python3 -I -c 'import json, sys; print(*(m["executable"] for m in map(json.loads, sys.stdin) if m.get("executable") and m["profile"]["test"]))')
-  cp "$made" "$to/test-$1.exe"
-}
-tests net -p jiyu-net --lib
-tests service -p jiyu-service --bin jiyu-service
-tests app -p jiyu --bin jiyu
+python3 -I - "$to" <<'P'
+import json, shutil, sys
+names = {"jiyu_net": "net", "jiyu-service": "service", "jiyu": "app"}
+for made in map(json.loads, open(sys.argv[1] + "/made")):
+    if made.get("executable") and made["profile"]["test"]:
+        shutil.copy(made["executable"], f"{sys.argv[1]}/test-{names.pop(made['target']['name'])}.exe")
+assert not names, f"no tests of {names}"
+P
+rm "$to/made"
 alone "$to"/*.exe
 ls -la "$to"
