@@ -877,6 +877,8 @@ mod tests {
     /// and as fast as the line is, not as a sender that takes each loss for a full one; which it is with the switch BBR off.
     #[tokio::test]
     async fn a_line_that_loses_packets() {
+        #[cfg(windows)]
+        let _ticks = crate::windows::Ticks::fine();
         let _turned = crate::congestion::TURNED.lock().await;
         let fast = over_a_line_that_loses(3_000_000).await;
         assert!(fast < Duration::from_secs(8), "{fast:?}");

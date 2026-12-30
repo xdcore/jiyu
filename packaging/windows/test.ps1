@@ -11,6 +11,7 @@ Set-Location $Folder
 New-Item -ItemType Directory -Force pictures | Out-Null
 
 Write-Host '== the tests of the code'
+$env:HELLOS = "$PSScriptRoot\..\..\net\src\hellos"
 foreach ($name in 'net', 'service', 'app') {
   & ".\test-$name.exe" 2>&1 | Tee-Object "$name.log" | Select-String 'test result|FAILED|failed|panicked' | ForEach-Object { "$_" }
   Check "the tests of $name" ($LASTEXITCODE -eq 0)
@@ -19,6 +20,12 @@ foreach ($name in 'net', 'service', 'app') {
 Check 'this host: its way out, DNS and ping' ($LASTEXITCODE -eq 0)
 & .\test-service.exe --ignored --nocapture holds_back_and_lets_go 2>&1 | Select-String 'panicked|firewall|test result' | ForEach-Object { "$_" }
 Check "Windows' firewall: held back, and let go" ($LASTEXITCODE -eq 0)
+
+Write-Host '== DNS and the network with no tunnel, to compare with'
+& .\test-net.exe --ignored --nocapture every_way_for_real 2>&1 | Select-String '://|panicked' | ForEach-Object { "$_" }
+$nics = Get-NetAdapter | Where-Object Status -eq 'Up'
+$nics | Format-Table Name, InterfaceDescription, ifIndex, LinkSpeed | Out-String -Width 160 | Write-Host
+function Sent { ($nics | Get-NetAdapterStatistics | Measure-Object SentUnicastPackets -Maximum).Maximum }
 
 Write-Host '== the service'
 $home_ = 'C:\Program Files\Jiyu'
@@ -42,6 +49,19 @@ function Settings($More) {
 $before = Trace
 Write-Host "before: $before"
 
+# What a lookup that fails did: the host's side of the TUN, and each packet of one more
+function Look {
+  Get-NetIPAddress -AddressFamily IPv4 | Format-Table InterfaceAlias, IPAddress, PrefixLength, AddressState | Out-String -Width 160 | Write-Host
+  Get-NetRoute -AddressFamily IPv4 | Where-Object DestinationPrefix -NotMatch '^(127|224|255)' | Format-Table InterfaceAlias, DestinationPrefix, NextHop, RouteMetric, InterfaceMetric | Out-String -Width 160 | Write-Host
+  Get-DnsClientServerAddress | Format-Table InterfaceAlias, AddressFamily, ServerAddresses | Out-String -Width 160 | Write-Host
+  pktmon start --capture --pkt-size 200 --file-name look.etl --file-size 20 | Out-Null
+  nslookup -timeout=3 example.org 172.19.0.53 2>&1 | ForEach-Object { "nslookup: $_" }
+  pktmon stop | Out-Null
+  pktmon etl2txt look.etl --out look.log | Out-Null
+  Remove-Item look.etl
+  Get-Content look.log | Select-String '172\.19\.0\.|1\.1\.1\.1|[Dd]rop' | Select-Object -First 40 | ForEach-Object { "$_" }
+}
+
 function Carried($Name, $Settings, $Expect) {
   Write-Host "== $Name"
   Settings $Settings
@@ -51,13 +71,15 @@ function Carried($Name, $Settings, $Expect) {
   if ($said -notmatch 'start: OK') { return }
   $adapter = Get-NetAdapter -Name Jiyu -ErrorAction SilentlyContinue
   Check "$Name has its adapter up" ($adapter.Status -eq 'Up') $adapter.Status
+  $began = Get-Date
   $asked = Resolve-DnsName example.com -Type A -DnsOnly -ErrorAction SilentlyContinue
-  Check "$Name answers the system's lookups" ($asked.IPAddress.Count -gt 0)
+  Check "$Name answers the system's lookups" ($asked.IPAddress.Count -gt 0) "in $(((Get-Date) - $began).TotalMilliseconds) ms"
+  if (-not $asked) { Look }
   $now = Trace
   Write-Host "through it: $now"
   Check "$Name carries HTTPS" ($now -match $Expect) $now
   $file = Join-Path $Folder 'down.bin'
-  $speed = curl.exe -s -m 40 -o $file -w '%{speed_download} %{size_download}' 'https://speed.cloudflare.com/__down?bytes=50000000'
+  $speed = curl.exe -v --trace-time -s -m 40 -o $file -w '%{speed_download} %{size_download}' 'https://speed.cloudflare.com/__down?bytes=50000000' 2> "curl-$Name.log"
   Write-Host "50 MB: $speed (bytes/s, bytes)"
   Check "$Name carries 50 MB whole" ("$speed" -match ' 50000000$') $speed
   $up = curl.exe -s -m 40 -o NUL -w '%{speed_upload} %{http_code}' -H 'Expect:' --data-binary "@$file" 'https://speed.cloudflare.com/__up'
@@ -75,6 +97,22 @@ Carried 'WARP' @{ 'builtin-profile' = 'warp' } 'warp=on'
 Carried 'MASQUE' @{ 'builtin-profile' = 'warp_masque' } 'warp=on'
 Carried 'WARP by the rules' @{ 'builtin-profile' = 'warp'; 'route-rule' = @{ rules = @(@{ enabled = $true; name = 'one'; outbound = 'direct'; domain_suffix = @('example.org') }) } } 'warp=on'
 
+Write-Host '== what 50 MB take: speed, and the packets sent for them'
+function Weigh($Name) {
+  $sent = Sent
+  $speed = [double](curl.exe -s -m 30 -o NUL -w '%{speed_download}' 'https://speed.cloudflare.com/__down?bytes=50000000')
+  Write-Host ('{0,-28} {1,6:n0} Mbit/s, {2,7} packets sent' -f $Name, ($speed * 8 / 1e6), ((Sent) - $sent))
+}
+Weigh 'no tunnel'
+foreach ($few in $true, $false) {
+  foreach ($way in 'fragment', 'warp', 'warp_masque') {
+    Settings @{ 'builtin-profile' = $way; 'fewer-acks' = $few }
+    & .\probe.exe start | Out-Null
+    Weigh "$way, Fewer ACKs $few"
+    & .\probe.exe stop | Out-Null
+  }
+}
+
 Write-Host '== the kill switch'
 $app = Start-Process "$env:SystemRoot\System32\ping.exe" '-n 200 127.0.0.1' -PassThru -WindowStyle Hidden
 $env:OWNER_PID = $app.Id
@@ -90,12 +128,15 @@ Check 'open again once the app is gone' ((Trace) -match 'ip=')
 $env:OWNER_PID = $PID
 
 Write-Host '== the spoof: a site that opens with a fake packet before it, by each way'
-& .\test-net.exe --ignored --nocapture spoof::tests::live 2>&1 | Tee-Object spoof.log | Select-String 'opened|panicked|test result' | ForEach-Object { "$_" }
+& .\test-net.exe --ignored --nocapture --exact spoof::tests::live 2>&1 | Tee-Object spoof.log | Select-String 'opened|panicked|test result' | ForEach-Object { "$_" }
 foreach ($mode in 'seq', 'ttl', 'timestamp', 'ack', 'no-ack') {
   Check "the spoof by $mode ends no connection" ((Get-Content spoof.log | Out-String) -match "(?m)^$mode\s+a fake name let through\s+1[12] of 12")
 }
 
 Write-Host '== the same with the TUN up: do they leave by the real network, or go into the TUN?'
+# the test is there as the app, which may ask the network's own DNS server while the TUN is up
+Move-Item "$home_\jiyu.exe" app.exe
+Copy-Item test-net.exe "$home_\jiyu.exe"
 Settings @{ 'builtin-profile' = 'fragment' }
 & .\probe.exe start
 $parts = pktmon list
@@ -106,7 +147,7 @@ if ($nic) {
   foreach ($mode in 'seq-http', 'ttl-http', 'timestamp-http', 'ack-http', 'no-ack-http') {
     pktmon start --capture --pkt-size 0 --comp $id --file-name wire.etl | Out-Null
     $env:WAYS = $mode
-    & .\test-net.exe --ignored --nocapture spoof::tests::live 2>&1 | Select-String 'let through|panicked' | ForEach-Object { "$_" }
+    & "$home_\jiyu.exe" --ignored --nocapture --exact spoof::tests::live 2>&1 | Select-String 'let through|panicked' | ForEach-Object { "$_" }
     pktmon stop | Out-Null
     pktmon etl2pcap wire.etl --out wire.pcapng | Out-Null
     $seen = [regex]::Matches([Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes((Join-Path $Folder 'wire.pcapng'))), 'Host: www\.speedtest\.net').Count
@@ -116,21 +157,23 @@ if ($nic) {
   Remove-Item Env:WAYS, wire.*
 } else { Check 'a network card to look at' $false }
 & .\probe.exe stop
+Move-Item app.exe "$home_\jiyu.exe" -Force
 
 Write-Host "== Proton's CAPTCHA window"
-$page = Start-Job {
-  $l = [Net.HttpListener]::new(); $l.Prefixes.Add('http://localhost:8099/'); $l.Start()
-  while ($true) {
-    $c = $l.GetContext()
-    $b = [Text.Encoding]::UTF8.GetBytes("<h1>A test page</h1><script>setTimeout(() => window.postMessage({type: 'pm_captcha', token: 'a-token'}, '*'), 2500)</script>")
-    $c.Response.ContentType = 'text/html'; $c.Response.OutputStream.Write($b, 0, $b.Length); $c.Response.Close()
-  }
+Set-Content page.ps1 @'
+$l = [Net.HttpListener]::new(); $l.Prefixes.Add('http://localhost:8099/'); $l.Start()
+while ($true) {
+  $c = $l.GetContext()
+  $b = [Text.Encoding]::UTF8.GetBytes("<h1>A test page</h1><script>setTimeout(() => window.postMessage({type: 'pm_captcha', token: 'a-token'}, '*'), 2500)</script>")
+  $c.Response.ContentType = 'text/html'; $c.Response.OutputStream.Write($b, 0, $b.Length); $c.Response.Close()
 }
+'@
+$page = Start-Process pwsh '-NoProfile -File page.ps1' -PassThru -WindowStyle Hidden
 Start-Sleep 3
 $out = Start-Process "$home_\jiyu.exe" '--proton-captcha http://localhost:8099/' -PassThru -RedirectStandardOutput token.txt -RedirectStandardError token.err
 if (-not $out.WaitForExit(40000)) { $out.Kill() }
 Check 'it gives the token' ((Get-Content token.txt -Raw) -match 'a-token') (Get-Content token.err -Raw)
-Remove-Job $page -Force
+Stop-Process $page.Id
 
 Write-Host '== the app'
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing

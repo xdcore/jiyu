@@ -454,6 +454,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_best_way_is_found_kept_and_replaced() {
+        #[cfg(windows)]
+        let _ticks = crate::windows::Ticks::fine();
         let data = std::env::temp_dir().join(format!("jiyu-auto-{}", std::process::id()));
         std::fs::create_dir_all(&data).unwrap();
         let (one, two) = (site().await, site().await);

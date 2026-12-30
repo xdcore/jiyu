@@ -100,10 +100,9 @@ pub(crate) async fn dial_addresses(host: &str, mut addresses: Vec<std::net::Sock
     addresses.sort_by_key(std::net::SocketAddr::is_ipv6);
     let mut why = format!("{host}: no address");
     for address in addresses {
-        match tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(address)).await {
+        match tokio::time::timeout(Duration::from_secs(5), crate::congestion::connect(address)).await {
             Ok(Ok(tcp)) => {
                 let _ = tcp.set_nodelay(true);
-                crate::congestion::choose(&tcp);
                 return Ok(crate::roam::Roaming::out(tcp));
             }
             Ok(Err(e)) => why = format!("{host} ({address}): {e}"),

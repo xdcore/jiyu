@@ -7,9 +7,11 @@ use std::os::windows::io::AsRawSocket;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows_sys::Win32::NetworkManagement::IpHelper::*;
 use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows_sys::Win32::Networking::WinSock::*;
+use windows_sys::Win32::Security::Cryptography::{CertCloseStore, CertEnumCertificatesInStore, CertOpenSystemStoreW};
 use windows_sys::core::GUID;
 
 /// A socket, as a file descriptor is elsewhere; below 0: none.
@@ -55,6 +57,42 @@ pub fn stamped(tcp: &impl AsRawFd) -> io::Result<()> {
 /// Whether this Windows has BBR.
 pub fn has_bbr() -> bool {
     tokio::net::TcpSocket::new_v4().is_ok_and(|any| by_bbr(&any))
+}
+
+/// While it lives the clock that wakes this process ticks each millisecond, as Linux's: with Windows' own 16 a paced sender stands still
+/// between its bursts.
+pub struct Ticks(());
+
+impl Ticks {
+    pub fn fine() -> Ticks {
+        // SAFETY: a number; undone once, by drop
+        unsafe { timeBeginPeriod(1) };
+        Ticks(())
+    }
+}
+
+impl Drop for Ticks {
+    fn drop(&mut self) {
+        // SAFETY: what `fine` asked for
+        unsafe { timeEndPeriod(1) };
+    }
+}
+
+/// The certificates of Windows' store of roots.
+pub fn roots() -> Vec<Vec<u8>> {
+    let mut found = vec![];
+    // SAFETY: a store opened and closed here; each certificate is there until the call for the next, which frees it
+    unsafe {
+        let store = CertOpenSystemStoreW(0, windows_sys::w!("ROOT"));
+        let mut at = std::ptr::null_mut();
+        while !store.is_null() {
+            at = CertEnumCertificatesInStore(store, at);
+            let Some(one) = at.as_ref() else { break };
+            found.push(std::slice::from_raw_parts(one.pbCertEncoded, one.cbCertEncoded as usize).to_vec());
+        }
+        CertCloseStore(store, 0);
+    }
+    found
 }
 
 /// Of the system's address, whichever family.

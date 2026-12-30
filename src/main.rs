@@ -2660,11 +2660,16 @@ mod tests {
 
     #[test]
     fn of_many_started_at_once_one_stays() {
-        let socket = std::env::temp_dir().join(format!("jiyu-alone-{}.sock", std::process::id()));
-        // from the second round on, beside a socket whose Jiyu is gone
-        for _ in 0..100 {
+        let folder = if cfg!(windows) { r"\\.\pipe".into() } else { std::env::temp_dir() };
+        let mut socket = folder.join(format!("jiyu-alone-{}.sock", std::process::id()));
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        // from the second round on, beside a socket whose Jiyu is gone; a pipe goes with its program, and nobody answers these for a second
+        for round in 0..if cfg!(windows) { 3 } else { 100 } {
+            if cfg!(windows) {
+                socket.set_extension(round.to_string());
+            }
             let started: Vec<_> = std::thread::scope(|s| {
-                let all: Vec<_> = (0..8).map(|_| s.spawn(|| alone(&socket))).collect();
+                let all: Vec<_> = (0..8).map(|_| s.spawn(|| { let _in = runtime.enter(); alone(&socket) })).collect();
                 all.into_iter().map(|t| t.join().unwrap()).collect()
             });
             assert_eq!(started.iter().flatten().filter(|l| l.is_ok()).count(), 1);

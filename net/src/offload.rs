@@ -249,6 +249,7 @@ impl Joiner {
 }
 
 #[cfg(test)]
+#[cfg_attr(windows, allow(dead_code))]
 mod tests {
     use super::*;
 
@@ -295,7 +296,9 @@ mod tests {
         joiner.pieces(j).flat_map(|r| buffer[r].to_vec()).collect()
     }
 
+    // Wintun takes no packet that is many in one: nothing is joined there
     #[test]
+    #[cfg(unix)]
     fn joined_then_split_is_the_same() {
         let data: Vec<u8> = (0..4321u32).map(|i| (i * 7) as u8).collect();
         for v6 in [false, true] {
@@ -334,6 +337,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn only_what_follows_is_joined() {
         let d = [7u8; 100];
         let count = |packets: &[Vec<u8>]| join(packets).1.joined.iter().map(|j| j.length).collect::<Vec<_>>();

@@ -566,7 +566,8 @@ mod tests {
             assert_eq!(events.iter().filter(|(index, _)| *index == i).count(), 1);
             assert!(events.contains(&(i, Tested::default())));
         }
-        assert!(began.elapsed() < Duration::from_secs(4), "server keys side by side: {:?}", began.elapsed());
+        // Windows asks a port that refuses it for two seconds more
+        assert!(began.elapsed() < Duration::from_secs(if cfg!(windows) { 8 } else { 4 }), "server keys side by side: {:?}", began.elapsed());
         assert!(tested[0].latency_ms.is_some_and(|ms| ms < 1000), "{tested:?}");
         assert_eq!(tested[0].protocols, ["UDP", "TCP"]);
         assert_eq!(tested[1..], [Tested::default(), Tested::default()]);

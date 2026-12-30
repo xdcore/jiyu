@@ -1007,8 +1007,8 @@ mod tests {
         assert!(v["mhr"]["certificate-path"].is_null());
         s.mhr.deployment_ids = vec!["AKfy".into()];
         let v: serde_json::Value = serde_json::from_str(&s.core_json(true)).unwrap();
-        assert!(v["mhr"]["certificate-path"].as_str().unwrap().ends_with("jiyu/mhr/ca.crt"));
-        assert!(v["mhr"]["key-path"].as_str().unwrap().ends_with("jiyu/mhr/ca.key"));
+        let ends = |key: &str, with: &str| std::path::Path::new(v["mhr"][key].as_str().unwrap()).ends_with(with);
+        assert!(ends("certificate-path", "jiyu/mhr/ca.crt") && ends("key-path", "jiyu/mhr/ca.key"));
     }
 
     #[test]

@@ -312,7 +312,15 @@ fn store(roots: Vec<X509>) -> io::Result<X509Store> {
     Ok(store.build())
 }
 
+/// Windows has those the user added and the few it has needed so far, as it gets each when it first wants it: Mozilla's beside them.
+#[cfg(windows)]
+fn system_roots() -> io::Result<Vec<X509>> {
+    let mozillas = webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().map(|der| der.to_vec());
+    Ok(crate::windows::roots().into_iter().chain(mozillas).filter_map(|der| X509::from_der(&der).ok()).collect())
+}
+
 /// The bundle SSL_CERT_FILE names, or the distribution's; Android has a file for each.
+#[cfg(unix)]
 fn system_roots() -> io::Result<Vec<X509>> {
     #[cfg(target_os = "android")]
     for directory in ["/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts"] {
@@ -632,7 +640,9 @@ mod tests {
     }
 
     fn reference(name: &str) -> Vec<u8> {
-        let path = format!("{}/src/hellos/{}.hex", env!("CARGO_MANIFEST_DIR"), name.trim_start_matches("hello"));
+        // HELLOS: their folder, where the tests run on another computer than the one that built them
+        let folder = std::env::var("HELLOS").unwrap_or(concat!(env!("CARGO_MANIFEST_DIR"), "/src/hellos").into());
+        let path = format!("{folder}/{}.hex", name.trim_start_matches("hello"));
         let hex = std::fs::read_to_string(path).unwrap();
         (0..hex.trim().len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect()
     }
@@ -735,9 +745,10 @@ mod tests {
         assert_eq!(hello("HelloChrome_120").name, "hellochrome_120");
         assert_eq!(hello("chrome_pq").name, "hellochrome_155");
         assert_eq!(hello("firefox").name, "hellofirefox_148");
-        assert_eq!(hello("").name, "hellofirefox_148", "Auto on Linux is Firefox, as the core's");
+        let auto = if cfg!(windows) { "hellochrome_155" } else { "hellofirefox_148" };
+        assert_eq!(hello("").name, auto, "Auto on Linux is Firefox, as the core's");
         for gone in ["hellochrome_112_psk_shuf", "safari", "random", "hellogolang"] {
-            assert_eq!(hello(gone).name, "hellofirefox_148", "{gone}: no longer the core's, so Auto");
+            assert_eq!(hello(gone).name, auto, "{gone}: no longer the core's, so Auto");
         }
     }
 }

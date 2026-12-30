@@ -418,6 +418,8 @@ pub struct Running {
     // the tunnel's own threads, only while it runs: the service's one stays free
     runtime: Mutex<Option<tokio::runtime::Runtime>>,
     lanes: Arc<Lanes>,
+    #[cfg(windows)]
+    _ticks: jiyu_net::windows::Ticks,
 }
 
 impl Drop for Running {
@@ -1658,6 +1660,8 @@ impl Running {
                 stats: Arc::default(), log, early: Mutex::new(Some(early)), name: plan.name, system_proxy: plan.system_proxy,
                 tun: false, stop, tasks: Mutex::new(tasks), proxy, ended, ended_tx: Arc::new(ended_tx),
                 runtime: Mutex::new(None), lanes: Lanes::new(clock, 1),
+                #[cfg(windows)]
+                _ticks: jiyu_net::windows::Ticks::fine(),
             });
         }
         let keys = (StaticSecret::from(plan.private_key), PublicKey::from(peer.public_key), plan.preshared, plan.keepalive);
@@ -2011,7 +2015,7 @@ impl Running {
         if let Some(message) = first {
             shared.send_wg(message).await;
         }
-        Ok(Running { stats, log, early: Mutex::new(Some(early)), name: plan.name, system_proxy: plan.system_proxy, tun: true, stop, tasks: Mutex::new(tasks), proxy, ended, ended_tx, runtime: Mutex::new(None), lanes })
+        Ok(Running { stats, log, early: Mutex::new(Some(early)), name: plan.name, system_proxy: plan.system_proxy, tun: true, stop, tasks: Mutex::new(tasks), proxy, ended, ended_tx, runtime: Mutex::new(None), lanes, #[cfg(windows)] _ticks: jiyu_net::windows::Ticks::fine() })
     }
 
     /// Stops the engine and undoes its routing.

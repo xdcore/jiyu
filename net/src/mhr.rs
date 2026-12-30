@@ -77,9 +77,8 @@ pub type Dial = Arc<dyn Fn(SocketAddr) -> Pin<Box<dyn Future<Output = io::Result
 pub fn plain_dial() -> Dial {
     Arc::new(|to| {
         Box::pin(async move {
-            let tcp = tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(to)).await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no answer"))??;
+            let tcp = tokio::time::timeout(Duration::from_secs(5), crate::congestion::connect(to)).await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no answer"))??;
             let _ = tcp.set_nodelay(true);
-            crate::congestion::choose(&tcp);
             Ok(Roaming::out(tcp))
         })
     })

@@ -41,6 +41,13 @@ pub fn choose(tcp: &impl AsRawFd) -> bool {
     bbr() && by_bbr(tcp)
 }
 
+/// A connection to `to` that sends as `choose` has it, which Windows takes before it connects alone.
+pub async fn connect(to: std::net::SocketAddr) -> std::io::Result<tokio::net::TcpStream> {
+    let socket = if to.is_ipv4() { tokio::net::TcpSocket::new_v4()? } else { tokio::net::TcpSocket::new_v6()? };
+    choose(&socket);
+    socket.connect(to).await
+}
+
 #[cfg(windows)]
 use crate::windows::by_bbr;
 

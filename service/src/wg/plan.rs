@@ -380,6 +380,8 @@ mod tests {
     use jiyu_net::dns::Kind;
     use serde_json::json;
 
+    const AUTO: &str = if cfg!(windows) { "hellochrome_155" } else { "hellofirefox_148" };
+
     const KEY: &str = WARP_KEY;
 
     fn start(settings: Value, config: Value) -> AdminBgStartRequest {
@@ -554,7 +556,7 @@ mod tests {
         s["route-rule"] = json!({"rules":[{"enabled":true,"name":"builtin:bypassIran","domain_suffix":[".ir"],"outbound":"direct","rule_set":["https://example.test/iran.srs"]}]});
         let p = plan(&start(s.clone(), json!({}))).unwrap();
         assert!(matches!(p.proxy, Some(Proxy::Fragment(_))));
-        assert_eq!(p.rules.len(), 1);
+        assert_eq!(p.rules.len(), usize::from(cfg!(unix)), "on Windows a rule of the flows'");
         s["builtin-profile"] = json!("argo");
         s["chain-status"] = json!("unblocker");
         s["unblocker"] = json!({"mode":"fragment"});
@@ -701,7 +703,7 @@ mod tests {
         s["tls-tricks"] = json!({"enable-fragment": true, "fragment-method": "sni"});
         let p = plan(&start(s.clone(), json!({}))).unwrap();
         let m = p.masque.unwrap();
-        assert_eq!((m.options.mode, m.options.server_name.as_str(), &m.options.ech, m.hello.name), (jiyu_net::masque::Mode::H3, "a.example", &jiyu_net::masque::Ech::Lookup("a.example".into()), "hellofirefox_148"));
+        assert_eq!((m.options.mode, m.options.server_name.as_str(), &m.options.ech, m.hello.name), (jiyu_net::masque::Mode::H3, "a.example", &jiyu_net::masque::Ech::Lookup("a.example".into()), AUTO));
         assert!(matches!(p.tricks.hello, jiyu_net::fragment::Hello::SniCut { .. }), "the TLS tricks on MASQUE's TLS");
         s["unblocker"]["warp"]["masque"] = json!({"vhttp": "h2"});
         assert!(plan(&start(s.clone(), json!({}))).unwrap().noise.is_none(), "HTTP/2 only, over TCP: no noise");
@@ -740,10 +742,10 @@ mod tests {
         assert_eq!(udp, vec![51820, 88, 1224, 500, 4500]);
         let last: Vec<Transport> = p.peers.iter().rev().take(2).map(|x| x.transport).collect();
         assert_eq!(last, [Transport::Tls, Transport::Tcp]);
-        assert_eq!(p.peers.last().unwrap().hello.unwrap().name, "hellofirefox_148", "Auto's Stealth is Firefox's on Linux");
+        assert_eq!(p.peers.last().unwrap().hello.unwrap().name, AUTO, "Auto's Stealth is this system's browser's");
         s["proton"]["protocol"] = json!("wireguard-tls");
         s["tls-fingerprint"] = json!("safari");
-        assert_eq!(plan(&start(s.clone(), json!({}))).unwrap().peers[0].hello.unwrap().name, "hellofirefox_148", "a fingerprint the core no longer has: Auto");
+        assert_eq!(plan(&start(s.clone(), json!({}))).unwrap().peers[0].hello.unwrap().name, AUTO, "a fingerprint the core no longer has: Auto");
         s["tls-fingerprint"] = json!("chrome");
         let p = plan(&start(s.clone(), json!({}))).unwrap();
         assert_eq!((p.peers.len(), p.peers[0].transport, p.peers[0].port), (1, Transport::Tls, 443));

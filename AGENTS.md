@@ -69,6 +69,9 @@ picked by `cfg` (`#[cfg_attr(windows, path = …)]`). A change to one side's fil
   networks' DNS servers go with the service.
 - A socket's options are set before it connects, later they are refused: BBR is number 6 of `TCP_CONGESTION_ALGORITHM` (in no document; found by
   asking a Windows of each by name, 2026-12-30; from Windows 11 22H2), timestamps are asked for. The number of ACKs cannot be made less: the ioctl for it takes 1 alone.
+  So a new place that dials uses `congestion::connect`, or `choose` on a socket not connected yet.
+- Windows' store has only the roots it has needed so far, and gets each when it first wants it: `tls::system_roots` has Mozilla's beside them.
+- Its clock wakes a program each 16 ms, too seldom for a pace: `windows::Ticks` makes it 1 ms while an engine runs, and in a test that has a pace.
 - The spoof: a packet of ours goes by WinDivert, made from the probe that `SIO_KEEPALIVE_VALS` has the system send, which is caught by its TTL (213) and
   never leaves. The driver is let go at each disconnect (`spoof::rest`). ttl needs none: the pages of a file that `TransmitFile` sent. The app itself has that one alone.
 

@@ -142,14 +142,15 @@ pub fn up(addresses: &[(IpAddr, u8)], mtu: u16, _: &[Rule], _: &mut Netlink, rou
         }
     }
     v6.host = v6.tunnel && interface(Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888).into()).is_some();
-    for any in [IpAddr::V4(Ipv4Addr::UNSPECIFIED), IpAddr::V6(Ipv6Addr::UNSPECIFIED)] {
-        if any.is_ipv6() && !v6.tunnel {
+    // the DNS server's own, as another network of this host's (Docker's, WSL's) may have its address
+    for (to, prefix) in [(DNS_IP, 32), (Ipv4Addr::UNSPECIFIED.into(), 0), (Ipv6Addr::UNSPECIFIED.into(), 0)] {
+        if to.is_ipv6() && !v6.tunnel {
             continue;
         }
         let mut row = MIB_IPFORWARD_ROW2::default();
         // SAFETY: a row to be filled
         unsafe { InitializeIpForwardEntry(&mut row) };
-        (row.InterfaceLuid, row.DestinationPrefix, row.NextHop, row.Metric) = (luid, IP_ADDRESS_PREFIX { Prefix: sockaddr(any), PrefixLength: 0 }, sockaddr(any), 0);
+        (row.InterfaceLuid, row.DestinationPrefix, row.NextHop, row.Metric) = (luid, IP_ADDRESS_PREFIX { Prefix: sockaddr(to), PrefixLength: prefix }, sockaddr(if to.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() }), 0);
         // SAFETY: the row filled above
         match unsafe { CreateIpForwardEntry2(&row) } {
             ERROR_OBJECT_ALREADY_EXISTS => {}
