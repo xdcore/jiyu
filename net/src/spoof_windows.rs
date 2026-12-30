@@ -416,7 +416,7 @@ struct Flight {
 }
 
 // SAFETY: what it points to is a handle, which any thread may use
-unsafe impl Send for Flight {}
+unsafe impl std::marker::Send for Flight {}
 
 impl Flight {
     /// How it ended; None: it is on its way, till the server has acknowledged it or the socket is closed.
