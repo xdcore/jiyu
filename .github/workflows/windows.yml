@@ -16,5 +16,8 @@ jobs:
           cmd /c ver
           rustc -O packaging/windows/probe.rs -o probe.exe
           ./probe.exe
-          netsh int tcp show supplemental
-          netsh int tcp show global
+          # which number is which: the template's name set, the number read
+          foreach ($name in 'newreno', 'ctcp', 'dctcp', 'ledbat', 'cubic', 'bbr2') {
+            foreach ($template in 'internet', 'datacenter', 'internetcustom', 'datacentercustom', 'compat') { netsh int tcp set supplemental template=$template congestionprovider=$name | Out-Null }
+            "$name $(./probe.exe one)"
+          }

@@ -45,6 +45,9 @@ fn info(tcp: &TcpStream) -> Result<[u8; 88], i32> {
 }
 
 fn main() {
+    if std::env::args().nth(1).is_some() {
+        return println!("a new connection's congestion algorithm: {:?}", get(open(|_| {}).as_raw_socket() as _, 6, 12));
+    }
     let first = open(|_| {});
     // before std made its own socket nothing had started Winsock: `to_socket_addrs` did
     println!("congestion algorithm of a new connection: {:?}", get(first.as_raw_socket() as _, 6, 12));
@@ -57,10 +60,18 @@ fn main() {
         let tcp = open(|s| print!("timestamps {on}: {:?}; ", set(s, 6, 10, on)));
         println!("reads {:?}, enabled on the wire: {:?}", get(tcp.as_raw_socket() as _, 6, 10), info(&tcp).map(|i| i[16]));
     }
-    for (bytes, value) in [(1u32, 8u32), (4, 8), (1, 255), (4, 255)] {
+    // before and after the connect, as a byte and as an int
+    let ack = |s: usize, bytes: u32, value: u32| {
         let mut n = 0;
-        let r = unsafe { WSAIoctl(first.as_raw_socket() as _, 2550136855, (&raw const value).cast(), bytes, std::ptr::null_mut(), 0, &mut n, std::ptr::null_mut(), std::ptr::null_mut()) };
-        println!("an ACK for each {value} ({bytes} bytes): {}", if r == 0 { "taken".into() } else { format!("error {}", unsafe { WSAGetLastError() }) });
+        match unsafe { WSAIoctl(s, 2550136855, (&raw const value).cast(), bytes, std::ptr::null_mut(), 0, &mut n, std::ptr::null_mut(), std::ptr::null_mut()) } {
+            0 => Ok(()),
+            _ => Err(unsafe { WSAGetLastError() }),
+        }
+    };
+    for value in [1, 2, 3, 4, 8, 16, 64, 255] {
+        let tcp = open(|s| print!("an ACK for each {value}: before connect {:?} {:?}; ", ack(s, 1, value), ack(s, 4, value)));
+        let s = tcp.as_raw_socket() as usize;
+        println!("after {:?} {:?}", ack(s, 1, value), ack(s, 4, value));
     }
     let udp = UdpSocket::bind("0.0.0.0:0").unwrap();
     let s = udp.as_raw_socket() as usize;
