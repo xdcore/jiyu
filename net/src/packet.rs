@@ -184,14 +184,24 @@ pub struct Change {
     pub reset: bool,
     /// it has no window
     pub shut: bool,
+    /// it has an MD5 signature (RFC 2385) of nothing, 20 bytes more of header
+    pub signed: bool,
+    /// its checksum is wrong
+    pub wrong_sum: bool,
 }
 
 /// `sample`, a packet of the kernel's own with no data (IPv4, TCP), with these changes and `data`: all else in it is as in
 /// the connection's other packets. The kernel writes the IP length and checksum itself (IP_HDRINCL). None: no such packet.
 pub fn forged(sample: &[u8], change: Change, data: &[u8]) -> Option<Vec<u8>> {
     let at = usize::from(sample.first()? & 15) * 4;
-    let size = usize::from(sample.get(at + 12)? >> 4) * 4;
-    let mut packet = sample.get(..at + size).filter(|_| at >= 20 && size >= 20)?.to_vec();
+    let mut size = usize::from(sample.get(at + 12)? >> 4) * 4;
+    let mut packet = sample.get(..at + size).filter(|_| at >= 20 && size >= 20 && !(change.signed && size > 40))?.to_vec();
+    if change.signed {
+        // before the others, as Linux puts it
+        packet.splice(at + 20..at + 20, [1, 1, 19, 18].into_iter().chain(crate::noise::random_bytes(16)));
+        packet[at + 12] += 5 << 4;
+        size += 20;
+    }
     packet[8] = change.ttl;
     let (ip, tcp) = packet.split_at_mut(at);
     let word = |tcp: &[u8], at: usize| u32::from_be_bytes([tcp[at], tcp[at + 1], tcp[at + 2], tcp[at + 3]]);
@@ -221,7 +231,7 @@ pub fn forged(sample: &[u8], change: Change, data: &[u8]) -> Option<Vec<u8>> {
     }
     tcp[16..18].fill(0);
     let pseudo = checksum(u32::from(TCP) + (size + data.len()) as u32, &ip[12..20]);
-    let sum = fold(checksum(checksum(pseudo, tcp), data));
+    let sum = fold(checksum(checksum(pseudo, tcp), data)) ^ if change.wrong_sum { 0x5a5a } else { 0 };
     tcp[16..18].copy_from_slice(&sum.to_be_bytes());
     packet.extend_from_slice(data);
     Some(packet)
@@ -402,7 +412,7 @@ mod tests {
         for word in [0x9c40_01bbu32, 1000, 5000, 0x8010_003f, 0, 0x0101_080a, 7000, 9000] {
             sample.extend(word.to_be_bytes());
         }
-        let same = Change { ttl: 64, seq: 1, ack: Some(0), stamp: 0, push: true, reset: false, shut: false };
+        let same = Change { ttl: 64, seq: 1, ack: Some(0), stamp: 0, push: true, reset: false, shut: false, signed: false, wrong_sum: false };
         let of = |change, data: &[u8]| {
             let made = forged(&sample, change, data).unwrap();
             // the checksum is right, and the change is all there is
@@ -420,6 +430,11 @@ mod tests {
         assert_eq!(old[28..32], 5000u32.wrapping_sub(66_000).to_be_bytes());
         let (_, none) = of(Change { ack: None, ..same }, b"even");
         assert_eq!((&none[28..32], none[33], &none[44..52]), (&[0; 4][..], 8, &[0, 0, 0x1b, 0x58, 0, 0, 0, 0][..]), "no ACK, no echo, but its own time");
+        let sum = |made: &[u8]| fold(checksum(checksum(u32::from(TCP) + (made.len() - 20) as u32, &made[12..20]), &made[20..]));
+        let signed = forged(&sample, Change { signed: true, ..same }, b"odd").unwrap();
+        assert_eq!((signed.len(), signed[32], &signed[40..44], &signed[60..72], sum(&signed)), (75, 0xd0, &[1, 1, 19, 18][..], &sample[40..], 0), "the signature, then the options there were");
+        let wrong = forged(&sample, Change { wrong_sum: true, ..same }, b"odd").unwrap();
+        assert!(sum(&wrong) != 0 && wrong[..36] == of(same, b"odd").1[..36], "the checksum alone");
         // no timestamps: nothing of them is made up
         let mut plain = sample[..40].to_vec();
         plain[32] = 5 << 4;

@@ -1,5 +1,5 @@
 #!/bin/sh
-# The SNI spoof's six ways and the disorder (net/src/spoof.rs, fragment.rs) through a filter that resets every TLS connection whose
+# The SNI spoof's eight ways and the disorder (net/src/spoof.rs, fragment.rs) through a filter that resets every TLS connection whose
 # first name is not let-through.example.com, three routers before the server: namespaces of its own, no password. DELAY=20: ms on each
 # of two links; LOSS=2: percent lost on each of them. TEST=: some of its tests, past_a_filter:chrome (every packet of that browser's is looked at), ends_no_connection (servers that no spoof gets on
 # with, and many at once), before_every_tls (MASQUE, Stealth, WARP's
@@ -96,7 +96,7 @@ with open(sys.argv[2], "w", 1) as to:
 P
   cat >"$work/judge.py" <<'P'
 import re, struct, sys
-IS = {"seq": {"old number"}, "ttl": {"dies on the way"}, "timestamp": {"old timestamp"}, "ack": {"old ACK"}, "no-ack": {"no ACK flag"}, "ghost": {"old number", "RST", "no window"}}
+IS = {"seq": {"old number"}, "ttl": {"dies on the way"}, "timestamp": {"old timestamp"}, "ack": {"old ACK"}, "no-ack": {"no ACK flag"}, "ghost": {"old number", "RST", "no window"}, "md5sig": {"MD5 signature"}, "badsum": {"wrong checksum"}}
 def read(path):
     for line in open(path):
         p = bytes.fromhex(line)
@@ -104,16 +104,23 @@ def read(path):
         t = p[20:struct.unpack_from("!H", p, 2)[0]]; size = (t[12] >> 4) * 4
         port, _, seq, ack = struct.unpack_from("!HHII", t)
         at = t.find(b"\x08\x0a", 20, size)
-        yield port, seq, ack, t[13], struct.unpack_from("!H", t, 14)[0], struct.unpack_from("!I", t, at + 2)[0], t[size:]
+        def fold(b):
+            n = sum(struct.unpack(f"!{len(b) // 2}H", b))
+            while n >> 16: n = (n & 0xffff) + (n >> 16)
+            return n
+        pseudo = p[12:20] + struct.pack("!HH", 6, len(t))
+        # of the kernel's own the card would make it: till then it is the pseudo header's
+        right = fold(pseudo + t + bytes(len(t) % 2)) == 0xffff or fold(pseudo) == struct.unpack_from("!H", t, 16)[0]
+        yield {"MD5 signature": b"\x13\x12" in t[20:24], "wrong checksum": not right}, port, seq, ack, t[13], struct.unpack_from("!H", t, 14)[0], struct.unpack_from("!I", t, at + 2)[0], t[size:]
 def older(a, b): return (b - a) % 2**32 if 0 < (b - a) % 2**32 < 2**31 else 0
 def words(so): return {word for word, yes in so.items() if yes}
-there = {(p[0], p[1], p[3], p[6]) for p in read(sys.argv[2])}
+there = {(p[1], p[2], p[4], p[7]) for p in read(sys.argv[2])}
 first, last, found, over = {}, {}, {}, {}
-for port, seq, ack, flags, window, stamp, data in read(sys.argv[1]):
+for more, port, seq, ack, flags, window, stamp, data in read(sys.argv[1]):
     if flags & 2: first[port] = (seq + 1) % 2**32
     if port not in first: continue
-    name = re.search(rb"([a-z-]+)-(hello|http)\.let-through", data)
-    common = {"old number": older(seq, first[port]), "RST": flags & 4, "no window": not window, "dies on the way": (port, seq, flags, data) not in there}
+    name = re.search(rb"([a-z0-9-]+)-(hello|http)\.let-through", data)
+    common = more | {"old number": older(seq, first[port]), "RST": flags & 4, "no window": not window, "dies on the way": (port, seq, flags, data) not in there}
     if name:
         way, content = over[port] = name[1].decode(), name[2].decode()
         found.setdefault((way, content), []).append(words(common | {
@@ -189,8 +196,8 @@ table ip seen {
 }
 N
 # servers of another kind, on the same machine: one says nothing to a fake packet, one resets for it (the filter lets that one's own
-# name by, so that it works with no spoof), one has no timestamps, to one the filter lets every name by but the fake one's; and one next to us, on IPv6 too
-for net in 5 6 7 8 9; do
+# name by, so that it works with no spoof), one has no timestamps, to one the filter lets every name by but the fake one's, one knows nothing of signatures (every name by there too); and one next to us, on IPv6 too
+for net in 5 6 7 8 9 10; do
   at s ip addr add "10.77.$net.2/24" dev lo
   at r3 ip route add "10.77.$net.0/24" via 10.77.4.2
 done
@@ -203,13 +210,15 @@ at r3 iptables -A FORWARD -d 10.77.6.2 -p tcp -m string --string let-through.exa
 at r3 iptables -t mangle -A FORWARD -d 10.77.7.2 -p tcp --syn -j TCPOPTSTRIP --strip-options timestamp
 at m iptables -A FORWARD -d 10.77.8.2 -p tcp -m string --string let-through.example.com --algo bm -j REJECT --reject-with tcp-reset
 at m iptables -A FORWARD -d 10.77.8.2 -j ACCEPT
+at m iptables -A FORWARD -d 10.77.10.2 -j ACCEPT
+at r3 iptables -t mangle -A FORWARD -d 10.77.10.2 -p tcp -j TCPOPTSTRIP --strip-options 19
 at m iptables -A FORWARD -d 10.77.6.2 -j ACCEPT
 at m iptables -A FORWARD -p tcp --dport 443 -m mark ! --mark 2 -m string --string example --algo bm -j REJECT --reject-with tcp-reset
 if [ "${DELAY:-0}" != 0 ] || [ "${LOSS:-0}" != 0 ]; then
   at m tc qdisc add dev x2 root netem delay "${DELAY:-0}ms" loss "${LOSS:-0}%"
   at r2 tc qdisc add dev y2 root netem delay "${DELAY:-0}ms" loss "${LOSS:-0}%"
 fi
-(exec nsenter -t "$s" -n python3 -I "$work/server.py" "$work" 10.77.4.2 10.77.5.2 10.77.6.2 10.77.7.2 10.77.8.2 10.77.9.2) >/dev/null 2>"$work/server.log" &
+(exec nsenter -t "$s" -n python3 -I "$work/server.py" "$work" 10.77.4.2 10.77.5.2 10.77.6.2 10.77.7.2 10.77.8.2 10.77.9.2 10.77.10.2) >/dev/null 2>"$work/server.log" &
 bg="$bg $!"
 (exec nsenter -t "$m" -n python3 -I "$work/server.py" "$work" 10.77.1.1 fd77::1) >/dev/null 2>&1 &
 bg="$bg $!"
@@ -229,7 +238,7 @@ if [ "$TEST" != past_a_filter ]; then
   ${NO_ROOT:+unshare -U --map-user=1000} "$test" --ignored --nocapture --exact "spoof::tests::$TEST" || { tail -5 "$work/server.log"; exit 1; }
   exit
 fi
-nsenter -t "$m" -n python3 -I "$work/watch.py" x2 $([ "$HELLO" = hellochrome_120 ] && echo 11 || echo 23) &
+nsenter -t "$m" -n python3 -I "$work/watch.py" x2 $([ "$HELLO" = hellochrome_120 ] && echo 15 || echo 35) &
 watcher=$!
 bg="$bg $watcher"
 sleep 0.5

@@ -140,8 +140,9 @@ picked by `cfg` (`#[cfg_attr(windows, path = …)]`). A change to one side's fil
   real one but the tricks the user has on (the owner's rule). `MODES`, by why the server drops the packet: seq (before its window),
   timestamp (from before the connection's first packet), ack (66,000 bytes old: past a server's window, within what a home router's NAT takes), no-ack (no ACK
   flag; no server answers it), ghost (seq's in one packet with RST and no window, then a `close_notify` after a ClientHello; after SNiBypass, never tried
-  live; by the owner's word it takes no other mode by itself). A home router with Linux's connection tracking lets neither that RST nor a packet of
-  no-ack's by: they do nothing there. Each but ttl is forged (`packet::forged`) from a real
+  live; by the owner's word it takes no other mode by itself), md5sig (an MD5 signature nobody agreed on, 20 bytes of the data's place) and badsum (a wrong checksum).
+  These two are dropped in silence, so there an answer means that the server took it: two, and it goes without the spoof for 10 minutes; Windows hears none.
+  A home router with Linux's connection tracking lets neither ghost's RST nor no-ack's packet nor a wrong checksum by: they do nothing there. Each but ttl is forged (`packet::forged`) from a real
   packet of the kernel's own on the connection (one is made to go by toggling TCP_REPAIR, kept from the server by the socket's
   TTL of 1, and caught on an `AF_PACKET` tap), so every field (IP ID, DF, TOS, window, the timestamp it echoes) is the kernel's
   but for the one the mode changes; it goes whole over an `IPPROTO_RAW` socket. Root's (the service's on Windows, by WinDivert), and the app's own tests of them are the service's (rpc `Test`). ttl: sent from pages that
@@ -150,7 +151,7 @@ picked by `cfg` (`#[cfg_attr(windows, path = …)]`). A change to one side's fil
   for it never reads the ClientHello after. On the owner's network (2026-12-28, TTL 10) a blocked site opened 12 times of 12 by it,
   4 of 12 by the fake ClientHello. In all but seq it has the numbers of the real hello's
   bytes, so it is as long as that one's first packet (a cookie); by ttl that one were cut otherwise, and with tricks on it is as long as the
-  first of their pieces that has room for it, so that their cuts stay. SEQ, timestamp, ack, no-ack and ghost with it: `spoof.sh` alone yet.
+  first of their pieces that has room for it, so that their cuts stay. All others with it: `spoof.sh` alone yet.
   Judge a mode on a network with the reverse test (`live`): a site that opens anyway must open past a fake name that is let through
   (the server dropped the packet) and must not past a blocked one (the filter read it). A blocked site opening proves nothing where
   the filter reads every ClientHello (a blacklist, as the owner's network on 2026-12-22): only the tricks open it there.
@@ -383,7 +384,7 @@ Android's side of each is the file of the same name in `android/src/`.
 | Tor: the kind of bridge, bridges of the user's, new ones from its service, the exit's country | `net/src/tor.rs`, `src/tor.rs` (the page, both apps) |
 | Proton VPN: SRP login, CAPTCHA, 2FA, server list (cached) with loads and scores (`apply_status`, after ProtonVPN/proton-vpn-binary-status), Test, Smart location, WireGuard UDP/TCP/TLS, secrets sealed (Android Keystore); on Android a new login speaks as Proton's Android app with the phone's real details and can make a guest account, desktops stay its Windows app | `src/proton.rs` (account in its own owner-only `proton.json`), `src/proton_api.rs`, `src/captcha.rs` (WebKitGTK's window in a process of its own), `net/src/proton.rs` |
 | TLS tricks: ClientHello fragment (tiny records, SNI cut or disorder) and TCP segment fragment, apart, each with a max split; presets; ECH for Argo | `net/src/fragment.rs`, `src/tricks.rs`, `net/src/ech.rs` |
-| SNI spoof: a fake name before the real one, in a ClientHello or a web request, six modes on the desktops, ttl on Android, its domain, the test that finds the TTL | `net/src/spoof.rs`; `src/store.rs` `Spoof` |
+| SNI spoof: a fake name before the real one, in a ClientHello or a web request, eight modes on the desktops, ttl on Android, its domain, the test that finds the TTL | `net/src/spoof.rs`; `src/store.rs` `Spoof` |
 | Auto, the profile that finds the best way by itself | `net/src/auto.rs`; `auto_configs` in `src/main.rs`, `request` in `activity.rs` |
 | Connect when Jiyu starts, or the phone | `connect_at_start` in `src/main.rs`, `android/java/JiyuBoot.java` |
 | Routing rule-set files (date, Download, each day anew through the VPN: `keep_new`), region rule by its TLD, built-in QUIC block rule | `src/rules.rs`, `net/src/rules.rs`, `net/src/flow_rules.rs` |

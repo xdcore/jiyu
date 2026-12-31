@@ -19,8 +19,11 @@ table ip spoofed {
 	set ok { type ipv4_addr . inet_service . inet_service; flags dynamic, timeout; timeout 1h; }
 	counter after { }
 	counter without { }
+	counter samples { }
 	chain input {
 		type filter hook input priority -5; policy accept;
+		# as the first router on a real way does: the spoof's samples of the kernel's packets end there
+		iifname "v1" ip ttl 1 counter name "samples" drop
 		iifname "v1" meta l4proto tcp @ih,0,40 0x474554202f add @ok { ip saddr . tcp sport . tcp dport } accept
 		iifname "v1" meta l4proto tcp @ih,0,24 0x160301 ip saddr . tcp sport . tcp dport @ok counter name "after" accept
 		iifname "v1" meta l4proto tcp @ih,0,24 0x160301 counter name "without" reject with tcp reset
