@@ -4208,7 +4208,7 @@ dependencies = [
 
 [[package]]
 name = "jiyu"
-version = "1.1.2"
+version = "1.2.0"
 dependencies = [
  "base64 0.22.1",
  "btls-sys",
@@ -4239,7 +4239,7 @@ dependencies = [
 
 [[package]]
 name = "jiyu-android"
-version = "1.1.2"
+version = "1.2.0"
 dependencies = [
  "base64 0.22.1",
  "btls-sys",
@@ -4258,7 +4258,7 @@ dependencies = [
 
 [[package]]
 name = "jiyu-net"
-version = "1.1.2"
+version = "1.2.0"
 dependencies = [
  "aes 0.8.4",
  "async-trait",
@@ -4282,6 +4282,7 @@ dependencies = [
  "h2",
  "http",
  "http-body-util",
+ "httpdate",
  "hyper",
  "hyper-util",
  "libc",
@@ -4327,8 +4328,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "jiyu-serverside"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "boringtun",
+ "getrandom 0.3.4",
+ "jiyu-net",
+ "libc",
+ "percent-encoding",
+ "quinn-udp",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "jiyu-service"
-version = "1.1.2"
+version = "1.2.0"
 dependencies = [
  "base64 0.22.1",
  "boringtun",

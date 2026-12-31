@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "service", "net", "android"]
+members = [".", "service", "net", "android", "jiyu_serverside"]
 exclude = ["vendor"]
 
 # btls's BoringSSL with Jiyu's patch (vendor/btls-sys/patches/jiyu.patch): the hellos uTLS sends
@@ -16,7 +16,7 @@ tor-geoip = { path = "vendor/tor-geoip" }
 
 [package]
 name = "jiyu"
-version = "1.1.2"
+version = "1.2.0"
 authors = ["XD", "Claude"]
 edition = "2024"
 

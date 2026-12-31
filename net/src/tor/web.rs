@@ -6,7 +6,7 @@ use crate::front::{Http, Net, Site};
 use crate::mhr::Rewind;
 use crate::noise::random_bytes;
 use crate::sealed::between;
-use crate::v2ray::{Batched, Stream, USER_AGENT};
+use crate::v2ray::{Batched, Stream};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
@@ -72,7 +72,7 @@ async fn upgrade(mut io: Stream, host: &str, path: &str) -> io::Result<Stream> {
     if path.contains(['\r', '\n', ' ']) || host.contains(['\r', '\n', ' ']) {
         return Err(other("WebTunnel: a bad url"));
     }
-    io.write_all(format!("GET /{path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {USER_AGENT}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n").as_bytes()).await?;
+    io.write_all(format!("GET /{path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n", crate::tls::user_agent()).as_bytes()).await?;
     io.flush().await?;
     let mut came = Vec::with_capacity(1024);
     let end = loop {

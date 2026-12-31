@@ -7,7 +7,7 @@ use crate::noise::{Range, random_bytes};
 use crate::pool::{self, Buffer};
 use crate::quic_way::{Session, Shared, Way};
 use crate::relay::{Opening, Protocol, Target};
-use crate::v2ray::{Io, Outbound, USER_AGENT};
+use crate::v2ray::{Io, Outbound};
 use crate::xhttp::{H2Down, H2Up, H3Down, H3Up};
 use bytes::Bytes;
 use std::io;
@@ -43,7 +43,7 @@ fn padding() -> String {
 
 impl Client {
     fn fields(&self) -> Vec<(String, String)> {
-        let own = [("user-agent", USER_AGENT.to_string()), ("padding", padding()), ("padding-type-request", "1, 0".into())];
+        let own = [("user-agent", crate::tls::user_agent().to_string()), ("padding", padding()), ("padding-type-request", "1, 0".into())];
         own.into_iter().map(|(k, v)| (k.to_string(), v)).chain(self.headers.iter().cloned()).collect()
     }
 

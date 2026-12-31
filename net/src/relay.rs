@@ -18,8 +18,8 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 const FIRST: Duration = Duration::from_millis(100);
 /// How long nothing may come for an app that has sent its all. A WebSocket (or XHTTP's POSTs) has no way to tell the
 /// server so, nor does the app tell us whether it still listens: most that end theirs do not
-const HALF_CLOSED: Duration = Duration::from_secs(60);
-const NOT_HALF_CLOSED: Duration = Duration::from_secs(5);
+pub(crate) const HALF_CLOSED: Duration = Duration::from_secs(60);
+pub(crate) const NOT_HALF_CLOSED: Duration = Duration::from_secs(5);
 
 /// Where a connection goes: an address, or a name the server looks up.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -137,7 +137,7 @@ impl Client {
 }
 
 /// Until nothing came or went for `idle` since `last`.
-async fn quiet(last: &Mutex<Instant>, idle: Duration) {
+pub(crate) async fn quiet(last: &Mutex<Instant>, idle: Duration) {
     loop {
         let since = last.lock().unwrap().elapsed();
         if since >= idle {
@@ -203,13 +203,7 @@ where
                 return local_write.shutdown().await;
             }
             *last.lock().unwrap() = Instant::now();
-            let mut left = &mut chunks[..];
-            while !left.is_empty() {
-                match local_write.write_vectored(left).await? {
-                    0 => return Err(io::ErrorKind::WriteZero.into()),
-                    n => IoSlice::advance_slices(&mut left, n),
-                }
-            }
+            write_chunks(&mut local_write, &mut chunks).await?;
         }
     };
     tokio::pin!(up, down);
@@ -227,7 +221,17 @@ where
     }
 }
 
-async fn either(work: impl Future<Output = io::Result<()>>, end: impl Future<Output = ()>) -> io::Result<()> {
+pub(crate) async fn write_chunks(to: &mut (impl AsyncWrite + Unpin), mut chunks: &mut [IoSlice<'_>]) -> io::Result<()> {
+    while !chunks.is_empty() {
+        match to.write_vectored(chunks).await? {
+            0 => return Err(io::ErrorKind::WriteZero.into()),
+            n => IoSlice::advance_slices(&mut chunks, n),
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn either(work: impl Future<Output = io::Result<()>>, end: impl Future<Output = ()>) -> io::Result<()> {
     tokio::select! { r = work => r, _ = end => Ok(()) }
 }
 
@@ -350,7 +354,7 @@ pub(crate) mod tests {
         (text(identity.cert.to_pem().unwrap()), text(identity.key.private_key_to_pem_pkcs8().unwrap()))
     }
 
-    fn to(port: u16, tls: Option<Option<Vec<u8>>>, transport: Transport) -> Arc<Outbound> {
+    pub(crate) fn to(port: u16, tls: Option<Option<Vec<u8>>>, transport: Transport) -> Arc<Outbound> {
         let tls = tls.map(|ech| Tls { server_name: "front.test".into(), insecure: true, hello: crate::tls::hello("chrome"), tricks: Default::default(), ech: ech.map(crate::ech::Key::new), reality: None, pins: vec![] });
         Arc::new(Outbound::new(vec![SocketAddr::from(([127, 0, 0, 1], port))], tls, transport, crate::mhr::plain_dial()))
     }
@@ -366,7 +370,7 @@ pub(crate) mod tests {
     }
 
     /// 3 MB each way at once on two connections side by side, one the site speaks first on, and datagrams.
-    async fn carries(client: &Client, way: &Arc<Outbound>, (tcp, udp): (SocketAddr, SocketAddr), what: &str) {
+    pub(crate) async fn carries(client: &Client, way: &Arc<Outbound>, (tcp, udp): (SocketAddr, SocketAddr), what: &str) {
         let big: Vec<u8> = (0..3_000_000u32).map(|i| (i * 7 >> 3) as u8).collect();
         let carry = || async {
             let (app, relayed) = start(client, way, Target::Name("localhost".into(), tcp.port()));

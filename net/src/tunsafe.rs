@@ -148,9 +148,19 @@ impl Waiting {
 pub struct Send {
     prefix: Option<[u8; 8]>,
     next: u64,
+    pads: bool,
 }
 
+/// What an `empty` frame has: with a handshake's message beside it, in one TLS record, as long as a browser's first request or its answer
+const EMPTY: crate::noise::Range = crate::noise::Range { from: 100, to: 800 };
+
 impl Send {
+    /// For our own server and its clients (Jiyu Stealth): TLS hides what a message says but not how long it is, and a handshake's and a
+    /// keepalive have one length each. So after each goes a frame that is no message, which both sides, older ones too, leave out.
+    pub fn padded() -> Send {
+        Send { pads: true, ..Send::default() }
+    }
+
     pub fn frame(&mut self, packet: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(2 + packet.len());
         self.frame_into(packet, &mut out);
@@ -174,6 +184,15 @@ impl Send {
             out.extend_from_slice(packet);
         }
         self.next = self.next.wrapping_add(1);
+        // a keepalive is its header and its tag
+        if self.pads && (!data || packet.len() == 32) {
+            let size = EMPTY.rand() as usize;
+            out.extend((size as u16).to_be_bytes());
+            // zeros: of no type of WireGuard's, and TLS enciphers them
+            out.resize(out.len() + size, 0);
+            // the other side counts it too
+            self.next = self.next.wrapping_add(1);
+        }
     }
 }
 
@@ -298,5 +317,23 @@ pub(crate) mod tests {
             assert_eq!(&r.packet(&mut read).await.unwrap(), p);
         }
         assert!(r.packet(&mut read).await.is_err(), "the stream's end");
+    }
+
+    /// Every message comes as it was, and what is between them WireGuard takes for none.
+    #[tokio::test]
+    async fn handshakes_and_keepalives_have_no_length_of_their_own() {
+        let (mut f, mut r) = (Send::padded(), Receive::default());
+        let keepalive = |counter| [&data(7, counter)[..16], &[0xbb; 16]].concat();
+        let packets = [vec![1u8; 148], data(7, 0), data(7, 1), keepalive(2), data(7, 3), data(7, 4), vec![2u8; 92], data(9, 0), data(9, 1)];
+        let frames: Vec<Vec<u8>> = packets.iter().map(|p| f.frame(p)).collect();
+        assert_eq!([1, 2, 4, 5, 7, 8].map(|n| frames[n].len()), [23, 7, 23, 7, 23, 7], "data is as short as it was");
+        let stream = frames.concat();
+        let (mut read, mut came, mut empty) = (&stream[..], vec![], 0);
+        while let Ok(p) = r.packet(&mut read).await {
+            if boringtun::noise::Tunn::parse_incoming_packet(&p).is_err() && p[0] == 0 { empty += 1 } else { came.push(p) }
+        }
+        assert_eq!((came, empty), (packets.to_vec(), 3));
+        let lengths: std::collections::HashSet<usize> = (0..50).map(|_| Send::padded().frame(&[1; 148]).len()).collect();
+        assert!(lengths.len() > 20 && lengths.iter().all(|n| (252..=952).contains(n)), "{lengths:?}");
     }
 }

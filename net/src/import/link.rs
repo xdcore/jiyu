@@ -222,6 +222,7 @@ fn one(raw: &str) -> Result<Option<Value>, String> {
     let default = match scheme.as_str() {
         "http" | "phttp" => 80,
         "ssh" => 22,
+        "jiyu" => 3074,
         "socks" | "socks5" | "socks4" | "socks4a" => 1080,
         _ => 443,
     };
@@ -247,7 +248,7 @@ fn standard(link: Link) -> Result<Value, String> {
     let get = |keys: &[&str]| link.get(keys);
     match kind {
         "vmess" | "vless" | "trojan" => return Ok(v2ray::from_link(kind, &link)),
-        "wireguard" | "wg" | "awg" => return wireguard::link(&link),
+        "wireguard" | "wg" | "awg" | "jiyu" => return wireguard::link(&link),
         "warp" | "masque" => return wireguard::warp(&link),
         "direct" => out = json!({"type": kind, "tag": link.tag(kind)}),
         "http" | "socks" | "ssh" | "naive" => {

@@ -4,8 +4,9 @@
 use crate::chain::{Chain, Hop, Plan, active, quiet};
 use crate::{dns, https, mhr};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -54,11 +55,24 @@ pub fn plan(settings: &Value, config: &str) -> Result<Option<Plan>, String> {
     })
 }
 
+/// The key of the device that a config's WireGuard is. Its server knows it at one place at a time: of two tunnels at once, as by Jiyu
+/// Stealth's udp and tcp links, each takes the other's answers.
+pub(crate) fn device(config: &str) -> Option<String> {
+    let config: Value = serde_json::from_str(config).ok()?;
+    config["endpoints"].as_array()?.iter().find_map(|e| e["private_key"].as_str().map(String::from))
+}
+
 /// The delay of the profile the settings name, with their chain. `data` is the app's own folder.
 pub async fn delay(settings: &Value, config: &str, data: &Path) -> Result<Duration, String> {
     let url = address(settings)?;
     let profile = settings["builtin-profile"].as_str().unwrap_or("");
     let Some(plan) = plan(settings, config)? else { return relayed(settings, mhr::plain_dial(), &url).await };
+    static DEVICES: Mutex<Option<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = Mutex::new(None);
+    let one = device(config).map(|key| DEVICES.lock().unwrap().get_or_insert_default().entry(key).or_default().clone());
+    let _alone = match &one {
+        Some(one) => Some(one.lock().await),
+        None => None,
+    };
     let opening = Chain::open(&plan, dns::Ways::plain(), data, quiet());
     let within = plan.within();
     let chain = tokio::time::timeout(within, opening).await.map_err(|_| format!("no tunnel in {} s", within.as_secs()))??;
@@ -192,6 +206,26 @@ pub(crate) mod tests {
             }
         });
         (url, port)
+    }
+
+    /// The links of one device, tested at once as the config list does: LINKS, of a jiyu-stealth that runs, and SITE.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "a server"]
+    async fn links_of_one_device() {
+        let settings = json!({"connection-test-url": std::env::var("SITE").unwrap()});
+        let read = crate::import::parse(&std::env::var("LINKS").unwrap()).unwrap();
+        let entries = read["endpoints"].as_array().unwrap();
+        assert!(entries.len() > 1);
+        for _ in 0..5 {
+            let tests = entries.iter().map(|e| {
+                let (settings, config) = (settings.clone(), crate::config::single(&read, "endpoints", e).to_string());
+                async move { (e["tag"].clone(), delay(&settings, &config, Path::new("")).await) }
+            });
+            for (tag, tested) in futures_util::future::join_all(tests).await {
+                eprintln!("{tag}: {tested:?}");
+                tested.unwrap();
+            }
+        }
     }
 
     #[tokio::test]

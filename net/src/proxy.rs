@@ -72,7 +72,8 @@ pub fn removed(kind: &str) -> bool {
 
 /// Whether an entry of a profile reaches its server over UDP alone.
 pub fn needs_udp(o: &Value) -> bool {
-    matches!(str_of(o, "type"), "wireguard" | "hysteria" | "hysteria2" | "tuic" | "masterdnsvpn" | "soardns") || o["quic"] == true || matches!(o["transport"]["type"].as_str(), Some("kcp" | "dnstt"))
+    let stream = matches!(o["stealth"]["way"].as_str(), Some("tcp" | "worker"));
+    matches!(str_of(o, "type"), "hysteria" | "hysteria2" | "tuic" | "masterdnsvpn" | "soardns") || o["type"] == "wireguard" && !stream || o["quic"] == true || matches!(o["transport"]["type"].as_str(), Some("kcp" | "dnstt"))
 }
 
 /// Why a saved config cannot run at all: a protocol removed since, or Xray's finalmask.

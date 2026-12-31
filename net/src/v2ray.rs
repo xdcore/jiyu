@@ -22,8 +22,6 @@ use std::task::{Context, Poll, Waker, ready};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-/// sing-box's DefaultBrowserAgent, where the options have no User-Agent
-pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36";
 /// How long TLS and the transport's own handshake may take
 const HANDSHAKE: Duration = Duration::from_secs(15);
 /// HTTP/2's pings on a gRPC connection, and how long one's answer may take: a connection that a
@@ -36,7 +34,7 @@ const MESSAGE: usize = 16 << 10;
 const GUN_MESSAGE: usize = MESSAGE - 16;
 /// A WebSocket's messages made at once at most, their headers fit the buffer with them
 const BATCH: usize = 64 << 10;
-const WINDOW: u32 = 4 << 20;
+pub(crate) const WINDOW: u32 = 4 << 20;
 
 pub trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
@@ -331,18 +329,19 @@ impl Outbound {
         let scheme = if self.tls.is_some() { "https" } else { "http" };
         let request = http::Request::post(format!("{scheme}://{host}{}", grpc_path(service)))
             .header("content-type", "application/grpc")
-            .header("user-agent", "grpc-go/1.48.0")
+            // a browser's, as Xray's: Go's own is what a CDN takes for a program
+            .header("user-agent", &*crate::tls::user_agent())
             .header("te", "trailers")
             .body(())
             .map_err(other)?;
         let (answer, send) = sender.send_request(request, false).map_err(other)?;
-        Ok(Box::new(Gun { answer: Some(answer), receive: None, send, data: Bytes::new(), left: 0, _open: open }))
+        Ok(Box::new(Gun { answer: Some(answer), receive: None, send, data: Bytes::new(), left: 0, server: false, _open: open }))
     }
 }
 
 /// sing-box's grpcname.Path: "/service/Tun", its name escaped; a name that starts with "/" is Xray's
 /// whole path, its last part the stream's name.
-fn grpc_path(service: &str) -> String {
+pub(crate) fn grpc_path(service: &str) -> String {
     let escape = |s: &str| -> String {
         s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~$&+=:@".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
     };
@@ -449,14 +448,23 @@ impl Grpc {
 }
 
 /// gRPC's "gun": each message a length-prefixed protobuf with the data in its field 1.
-struct Gun {
+pub(crate) struct Gun {
     answer: Option<h2::client::ResponseFuture>,
     receive: Option<h2::RecvStream>,
     send: h2::SendStream<Bytes>,
     data: Bytes,
     /// what is left of the message being read
     left: usize,
+    /// ours is the server's side, whose end has a word on how it went
+    server: bool,
     _open: Arc<()>,
+}
+
+impl Gun {
+    /// The server's side of a call it took.
+    pub(crate) fn answered(receive: h2::RecvStream, send: h2::SendStream<Bytes>) -> Gun {
+        Gun { answer: None, receive: Some(receive), send, data: Bytes::new(), left: 0, server: true, _open: Arc::default() }
+    }
 }
 
 /// A message's header in `data`, taken off it: its data's length. None: not all there yet.
@@ -562,7 +570,11 @@ impl AsyncWrite for Gun {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(self.get_mut().send.send_data(Bytes::new(), true).map_err(other))
+        let s = self.get_mut();
+        if s.server {
+            return Poll::Ready(s.send.send_trailers([(http::HeaderName::from_static("grpc-status"), http::HeaderValue::from_static("0"))].into_iter().collect()).map_err(other));
+        }
+        Poll::Ready(s.send.send_data(Bytes::new(), true).map_err(other))
     }
 }
 
@@ -630,12 +642,15 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Batched<S> {
     }
 }
 
-/// A WebSocket's client side: binary messages, masked, pings answered.
+/// A WebSocket: binary messages, a client's masked, pings answered.
 pub struct WebSocket<S> {
     io: S,
     read: BytesMut,
     /// what is left of the message being read
     left: u64,
+    /// ours is the server's side: what comes is masked, the next byte by the first of these
+    server: bool,
+    mask: [u8; 4],
     out: Buffer,
     /// random bytes not used yet, the next frames' masks
     masks: BytesMut,
@@ -672,7 +687,7 @@ fn request(path: &str, host: &str, more: &[(&str, &str)], headers: &[(String, St
         request += &format!("{name}: {value}\r\n");
     }
     if !headers.iter().any(|h| h.0.eq_ignore_ascii_case("user-agent")) {
-        request += &format!("User-Agent: {USER_AGENT}\r\n");
+        request += &format!("User-Agent: {}\r\n", crate::tls::user_agent());
     }
     for (name, value) in headers.iter().filter(|h| !h.0.eq_ignore_ascii_case("host")) {
         request += &format!("{name}: {value}\r\n");
@@ -693,17 +708,33 @@ pub(crate) fn head(read: &mut BytesMut) -> io::Result<Option<String>> {
     Ok(Some(String::from_utf8_lossy(&read.split_to(end + 4)).into_owned()))
 }
 
+/// What a server says to a client's `key`.
+pub(crate) fn accepted(key: &str) -> io::Result<String> {
+    use base64::Engine as _;
+    let mut sha1 = btls::hash::Hasher::new(btls::hash::MessageDigest::sha1()).map_err(other)?;
+    sha1.update(format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes()).map_err(other)?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(sha1.finish().map_err(other)?))
+}
+
+/// `data` under a mask, or out of it.
+fn masked(data: &mut [u8], mask: [u8; 4]) {
+    let (words, rest) = data.as_chunks_mut::<4>();
+    for word in words {
+        *word = (u32::from_ne_bytes(*word) ^ u32::from_ne_bytes(mask)).to_ne_bytes();
+    }
+    for (b, m) in rest.iter_mut().zip(mask) {
+        *b ^= m;
+    }
+}
+
 /// Whether the answer to the upgrade with `key` is all there, taken off `read`; an error when it is no yes.
 fn upgraded(read: &mut BytesMut, key: &str) -> io::Result<bool> {
-    use base64::Engine as _;
     let Some(head) = head(read)? else { return Ok(false) };
     let status = head.lines().next().unwrap_or("");
     if status.split(' ').nth(1) != Some("101") {
         return Err(other(format!("WebSocket: the server answered {status}")));
     }
-    let mut sha1 = btls::hash::Hasher::new(btls::hash::MessageDigest::sha1()).map_err(other)?;
-    sha1.update(format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes()).map_err(other)?;
-    let wanted = base64::engine::general_purpose::STANDARD.encode(sha1.finish().map_err(other)?);
+    let wanted = accepted(key)?;
     if !head.lines().filter_map(|l| l.split_once(':')).any(|(n, v)| n.eq_ignore_ascii_case("sec-websocket-accept") && v.trim() == wanted) {
         return Err(other("WebSocket: the server's answer is not to this request"));
     }
@@ -841,11 +872,33 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
     /// The upgrade, then a WebSocket on `io`.
     pub async fn connect(mut io: S, path: &str, host: &str, headers: &[(String, String)]) -> io::Result<WebSocket<S>> {
         let read = upgrade(&mut io, path, host, headers).await?;
-        Ok(WebSocket { io, read, left: 0, out: Buffer::default(), masks: BytesMut::new(), closed: false })
+        Ok(WebSocket::on(io, read, false))
+    }
+
+    /// The server's side, on `io` once it was `accepted`, with what came after the request.
+    // shortcut: a client's early data (ed= in its path) is not read, so our links have none
+    pub(crate) fn answered(io: S, read: BytesMut) -> WebSocket<S> {
+        WebSocket::on(io, read, true)
+    }
+
+    fn on(io: S, read: BytesMut, server: bool) -> WebSocket<S> {
+        WebSocket { io, read, left: 0, server, mask: [0; 4], out: Buffer::default(), masks: BytesMut::new(), closed: false }
     }
 
     /// A message of one frame, put where it goes out next.
     fn frame(&mut self, opcode: u8, data: &[u8]) {
+        let hidden = if self.server { 0 } else { 0x80 };
+        self.out.put(&[0x80 | opcode]);
+        match data.len() {
+            n @ 0..=125 => self.out.put(&[hidden | n as u8]),
+            n => {
+                self.out.put(&[hidden | 126]);
+                self.out.put(&(n as u16).to_be_bytes());
+            }
+        }
+        if self.server {
+            return self.out.put(data);
+        }
         // random bytes for many frames at a time: a draw each was a seventh of an upload's CPU time
         if self.masks.is_empty() {
             let mut random = [0u8; 256];
@@ -853,24 +906,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
             self.masks.extend_from_slice(&random);
         }
         let mask: [u8; 4] = self.masks.split_to(4)[..].try_into().unwrap();
-        self.out.put(&[0x80 | opcode]);
-        match data.len() {
-            n @ 0..=125 => self.out.put(&[0x80 | n as u8]),
-            n => {
-                self.out.put(&[0x80 | 126]);
-                self.out.put(&(n as u16).to_be_bytes());
-            }
-        }
         self.out.put(&mask);
         let start = self.out.len();
         self.out.put(data);
-        let (words, rest) = self.out.bytes_mut()[start..].as_chunks_mut::<4>();
-        for word in words {
-            *word = (u32::from_ne_bytes(*word) ^ u32::from_ne_bytes(mask)).to_ne_bytes();
-        }
-        for (b, m) in rest.iter_mut().zip(mask) {
-            *b ^= m;
-        }
+        masked(&mut self.out.bytes_mut()[start..], mask);
     }
 
     fn drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -903,6 +942,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WebSocket<S> {
                     n
                 };
                 s.left -= n as u64;
+                if s.server {
+                    let filled = buf.filled_mut();
+                    let at = filled.len() - n;
+                    masked(&mut filled[at..], s.mask);
+                    s.mask.rotate_left(n % 4);
+                }
                 return Poll::Ready(Ok(()));
             }
             if s.closed {
@@ -912,14 +957,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WebSocket<S> {
             let mut wanted = 2;
             if s.read.len() >= 2 {
                 let (opcode, short) = (s.read[0] & 0x0f, s.read[1] & 0x7f);
-                if s.read[1] & 0x80 != 0 {
-                    return Poll::Ready(Err(other("WebSocket: a masked frame from the server")));
+                if (s.read[1] & 0x80 != 0) != s.server {
+                    return Poll::Ready(Err(other("WebSocket: a masked frame from the server, or a bare one from a client")));
                 }
                 let header = match short {
                     126 => 4,
                     127 => 10,
                     _ => 2,
-                };
+                } + if s.server { 4 } else { 0 };
                 wanted = header;
                 if s.read.len() >= header {
                     let length = match short {
@@ -927,6 +972,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WebSocket<S> {
                         127 => u64::from_be_bytes(s.read[2..10].try_into().unwrap()),
                         n => u64::from(n),
                     };
+                    if s.server {
+                        s.mask = s.read[header - 4..header].try_into().unwrap();
+                    }
                     if opcode < 8 {
                         s.read.advance(header);
                         s.left = length;
@@ -938,7 +986,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WebSocket<S> {
                     let whole = header + length as usize;
                     wanted = whole;
                     if s.read.len() >= whole {
-                        let frame = s.read.split_to(whole);
+                        let mut frame = s.read.split_to(whole);
+                        if s.server {
+                            masked(&mut frame[header..], s.mask);
+                        }
                         match opcode {
                             8 => s.closed = true,
                             9 => {
@@ -955,7 +1006,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WebSocket<S> {
                 }
             }
             // no more than the header: what follows it goes straight to the caller
-            let mut space = [0u8; 10 + 125];
+            let mut space = [0u8; 14 + 125];
             let mut header = ReadBuf::new(&mut space[..wanted - s.read.len()]);
             ready!(Pin::new(&mut s.io).poll_read(cx, &mut header))?;
             s.closed = header.filled().is_empty();
@@ -993,6 +1044,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WebSocket<S> {
 mod tests {
     use super::*;
 
+    /// What a CDN sees of gRPC: a browser's name, as of every other transport.
+    #[tokio::test]
+    async fn grpc_says_it_is_a_browser() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut h2 = h2::server::handshake(listener.accept().await.unwrap().0).await.unwrap();
+            let (request, _answer) = h2.accept().await.unwrap().unwrap();
+            request.headers()["user-agent"].to_str().unwrap().to_string()
+        });
+        let _stream = Outbound::new(vec![at], None, Transport::Grpc { service: "s".into() }, crate::mhr::plain_dial()).open().await.unwrap();
+        let said = server.await.unwrap();
+        assert!(said == *crate::tls::user_agent() && said.starts_with("Mozilla/5.0 ("), "{said}");
+    }
+
     #[test]
     fn grpc_paths_are_sing_boxs() {
         assert_eq!(grpc_path("GunService"), "/GunService/Tun");
@@ -1013,7 +1079,7 @@ mod tests {
     #[tokio::test]
     async fn a_websocket_reads_fragments_and_answers_pings() {
         let (client, mut server) = tokio::io::duplex(1 << 16);
-        let mut ws = WebSocket { io: client, read: BytesMut::new(), left: 0, out: Buffer::default(), masks: BytesMut::new(), closed: false };
+        let mut ws = WebSocket::on(client, BytesMut::new(), false);
         // "he" + a ping "p" + "llo", then a close
         server.write_all(&[0x02, 2, b'h', b'e', 0x89, 1, b'p', 0x80, 3, b'l', b'l', b'o', 0x88, 0]).await.unwrap();
         let mut got = Vec::new();

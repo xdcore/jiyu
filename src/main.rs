@@ -485,6 +485,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let ui = weak.unwrap();
             let mut s = settings.lock().unwrap();
             s.tls_fingerprint = value.to_string();
+            here(&s);
             if let Err(e) = store::save_settings(&s) {
                 ui.set_message(format!("Could not save settings: {e}").into());
             }
@@ -1100,10 +1101,12 @@ fn set_state(ui: &AppWindow, state: &str, text: &str) {
     }
 }
 
-/// What this process's own sockets and lookups go by.
+/// What this process's own sockets, lookups and requests go by.
 fn here(s: &store::Settings) {
-    jiyu_net::dns::set(&serde_json::json!({ "hosts": s.hosts, "remote-dns-only": s.remote_dns_only }));
-    jiyu_net::congestion::set(&serde_json::json!({ "bbr": s.inbound.bbr, "fewer-acks": s.inbound.fewer_acks }));
+    let settings = serde_json::from_str(&s.core_json(false)).unwrap_or_default();
+    jiyu_net::dns::set(&settings);
+    jiyu_net::congestion::set(&settings);
+    jiyu_net::tls::set(&settings);
 }
 
 /// A shortcut is Slint's by its letter, which a Persian layout has none of: with Ctrl, a key is what it is on a Latin one.
@@ -1529,10 +1532,11 @@ fn show_settings(ui: &AppWindow, s: &store::Settings) {
     ui.set_trick_segment_sleep(t.segment_sleep.as_str().into());
     ui.set_trick_segment_max_split(t.segment_max_split.as_str().into());
 
-    utls::show_page(ui, &s.tls_fingerprint);
+    utls::show_page(ui, &s.tls_fingerprint, &s.user_agent);
 }
 
 fn read_settings(ui: &AppWindow, s: &mut store::Settings) {
+    s.user_agent = utls::agent(ui);
     s.log_level = logs::LEVELS.get(ui.get_log_level_index() as usize).map_or("warn", |l| l.0).into();
     s.log_to_disk = ui.get_log_to_disk();
     read_warp_psiphon(ui, s);

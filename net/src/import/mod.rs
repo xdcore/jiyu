@@ -347,6 +347,8 @@ mod tests {
             "socks4a://u@h.test:1".into(), "socks5://u:p@h.test:1".into(), "https://u:p@h.test:1?sni=a.test".into(), "http://h.test:1".into(),
             "vmess://b831381d-6324-4d53-ad4f-8cda48b30811@h.test:1?type=kcp&headerType=srtp&seed=s&aid=64".into(),
             format!("awg://{pin}%3D@h.test:1?publickey={pin}%3D&address=10.0.0.2/32&jc=4&jmin=40&jmax=70&s1=15&s2=90&h1=5&h2=6&h3=7&h4=8"),
+            format!("jiyu://{pin}%3D@h.test?publickey={pin}%3D&address=10.0.0.2/32"),
+            format!("jiyu://{pin}%3D@192.0.2.1:443?publickey={pin}%3D&address=10.0.0.2/32&way=worker&host=a.workers.dev&keepalive=25#n"),
         ];
         let clash = r#"proxies:
   - {name: a, type: ss, server: h.test, port: 1, cipher: aes-128-gcm, password: p, plugin: shadow-tls, plugin-opts: {host: a.test, password: q, version: 3}}

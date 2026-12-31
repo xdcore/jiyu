@@ -120,7 +120,7 @@ fn mac(key: &[u8], parts: &[&[u8]]) -> [u8; 16] {
     mac.finalize_fixed().into()
 }
 
-fn label(label: &[u8; 8], public: &[u8; 32]) -> [u8; 32] {
+pub(crate) fn label(label: &[u8; 8], public: &[u8; 32]) -> [u8; 32] {
     blake2::Blake2s256::new().chain_update(label).chain_update(public).finalize().into()
 }
 

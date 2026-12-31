@@ -50,6 +50,13 @@ pub fn summary(config: &Value) -> String {
     if kind == "wireguard" && config["awg"].is_object() {
         kind = "amneziawg".into();
     }
+    if config["stealth"].is_object() {
+        kind = match config["stealth"]["way"].as_str() {
+            Some("tcp") => "jiyu tcp",
+            Some("worker") => "jiyu tcp (Worker)",
+            _ => "jiyu udp",
+        }.into();
+    }
     let transport = &config["transport"];
     if transport["type"] == "xhttp" {
         kind.push_str(" · XHTTP");
@@ -142,6 +149,26 @@ pub struct Section {
 
 type Row = &'static [(&'static str, &'static str, Kind)];
 
+/// ALPN's three, after what goes where none is picked.
+const fn alpns(first: &'static str) -> [(&'static str, &'static str); 4] {
+    [("", first), ("h3", "h3"), ("h2", "h2"), ("http/1.1", "http/1.1")]
+}
+
+/// ALPN, for what has a choice of HTTP's version; the others say the one they go by.
+fn alpn(config: &Value) -> Row {
+    match (config["type"].as_str().unwrap_or(""), config["transport"]["type"].as_str().unwrap_or("")) {
+        ("hysteria", _) => const { &[("tls.alpn", "ALPN", Choice(&alpns("Default (hysteria)")))] },
+        ("hysteria2" | "tuic", _) => const { &[("tls.alpn", "ALPN", Choice(&alpns("Default (h3)")))] },
+        (_, "xhttp") => const { &[("tls.alpn", "ALPN", Choice(&alpns("Default (h2)")))] },
+        ("naive", _) if config["quic"] == true => &[("tls.alpn", "ALPN", Choice(&[("", "h3, as Naive over QUIC is")]))],
+        (_, "ws") => &[("tls.alpn", "ALPN", Choice(&[("", "http/1.1, as WebSocket is")]))],
+        (_, "httpupgrade") => &[("tls.alpn", "ALPN", Choice(&[("", "http/1.1, as HTTPUpgrade is")]))],
+        (_, "grpc") => &[("tls.alpn", "ALPN", Choice(&[("", "h2, as gRPC is")]))],
+        ("http", _) => &[("tls.alpn", "ALPN", Choice(&[("", "http/1.1, as an HTTP proxy is")]))],
+        _ => &[("tls.alpn", "ALPN", Choice(&[("", "h2 and http/1.1, the browser's")]))],
+    }
+}
+
 const METHODS: Kind = Choice(&[
     ("aes-128-gcm", "aes-128-gcm"), ("aes-192-gcm", "aes-192-gcm"), ("aes-256-gcm", "aes-256-gcm"),
     ("chacha20-ietf-poly1305", "chacha20-ietf-poly1305"), ("xchacha20-ietf-poly1305", "xchacha20-ietf-poly1305"),
@@ -179,9 +206,10 @@ fn own(kind: &str) -> Vec<(&'static str, &'static [Row])> {
         "anytls" => vec![("ANYTLS", &[PASSWORD])],
         "ssh" => vec![("SSH", &[&[("user", "User", Text), ("password", "Password", Text)], &[("private_key", "Private key", Long)], &[("private_key_passphrase", "Its passphrase", Text)], &[("host_key", "Host keys", List)]])],
         "wireguard" => vec![
-            ("INTERFACE", &[&[("private_key", "Private key", Long)], &[("address", "Addresses", List)], &[("mtu", "MTU", Number)], &[("awg", "Kind", Choice(&[("", "WireGuard"), ("awg", "AmneziaWG")]))]]),
+            ("INTERFACE", &[&[("private_key", "Private key", Long)], &[("address", "Addresses", List)], &[("mtu", "MTU", Number)], &[("awg", "Kind", Choice(&[("", "WireGuard"), ("awg", "AmneziaWG"), ("stealth", "Jiyu")]))]]),
             ("PEER", &[&[("peers.0.address", "Address", Text), ("peers.0.port", "Port", Number)], &[("peers.0.public_key", "Public key", Long)], &[("peers.0.pre_shared_key", "Preshared key", Long)],
                 &[("peers.0.allowed_ips", "Allowed IPs", List)], &[("peers.0.persistent_keepalive_interval", "Keepalive, s", Number), ("peers.0.reserved", "Reserved", Numbers)]]),
+            ("JIYU", &[&[("stealth.way", "Protocol", Choice(&[("udp", "Jiyu UDP"), ("tcp", "Jiyu TCP"), ("worker", "Jiyu TCP by a Worker")]))], &[("stealth.host", "Host (the Worker's name, or an SNI)", Text)]]),
             ("AMNEZIAWG", &[&[("awg.jc", "Jc", Number), ("awg.jmin", "Jmin", Number), ("awg.jmax", "Jmax", Number)],
                 &[("awg.s1", "S1", Number), ("awg.s2", "S2", Number), ("awg.s3", "S3", Number), ("awg.s4", "S4", Number)],
                 &[("awg.h1", "H1", Text), ("awg.h2", "H2", Text)], &[("awg.h3", "H3", Text), ("awg.h4", "H4", Text)],
@@ -235,7 +263,11 @@ fn known(config: &Value) -> (Vec<(&'static str, Vec<Row>)>, Vec<&'static str>) {
     if config["server"].is_string() || !matches!(kind, "wireguard" | "warp" | "masque" | "psiphon" | "tor") && config["servers"].is_null() {
         sections[0].1.push(SERVER);
     }
-    sections.extend(own(kind).into_iter().filter(|(title, _)| *title != "AMNEZIAWG" || config["awg"].is_object()).map(|(title, rows)| (title, rows.to_vec())));
+    sections.extend(own(kind).into_iter().filter(|(title, _)| match *title {
+        "AMNEZIAWG" => config["awg"].is_object(),
+        "JIYU" => config["stealth"].is_object(),
+        _ => true,
+    }).map(|(title, rows)| (title, rows.to_vec())));
     let (streams, quic) = (matches!(kind, "vless" | "vmess" | "trojan"), matches!(kind, "hysteria" | "hysteria2" | "tuic") || config["quic"] == true);
     let always = quic || matches!(kind, "naive" | "anytls" | "shadowtls");
     if streams {
@@ -247,7 +279,7 @@ fn known(config: &Value) -> (Vec<(&'static str, Vec<Row>)>, Vec<&'static str>) {
             tls.push(&[("tls.enabled", "TLS", Bool)]);
         }
         if always || on("tls.enabled") {
-            tls.extend([&[("tls.server_name", "SNI", Text)][..], &[("tls.alpn", "ALPN", List)], &[("tls.insecure", "Allow any certificate", Bool)]]);
+            tls.extend([&[("tls.server_name", "SNI", Text)][..], alpn(config), &[("tls.insecure", "Allow any certificate", Bool)]]);
             if !quic {
                 tls.push(&[("tls.reality.enabled", "REALITY", Bool)]);
                 if on("tls.reality.enabled") {
@@ -287,8 +319,11 @@ pub fn sections(config: &Value) -> Vec<Section> {
             let kind = if value.is_array() && matches!(kind, Text | Long) { List } else { kind };
             let text = match path {
                 "tag" => name(config),
-                "awg" => if value.is_object() { "awg".into() } else { String::new() },
+                "awg" => if value.is_object() { "awg".into() } else if config["stealth"].is_object() { "stealth".into() } else { String::new() },
                 "multiplex.protocol" => muxed(config).into(),
+                // one that has no choice does not go by what the config says
+                "tls.alpn" if matches!(kind, Choice([_])) => String::new(),
+                "tls.alpn" => text(value).replace('\n', ","),
                 "multiplex.xudp_proxy_udp443" if value == "reject" => String::new(),
                 _ => text(value),
             };
@@ -356,6 +391,17 @@ pub fn set(config: &mut Value, field: &Field, text: &str) -> Result<(), String> 
             let place = tag.rfind(" § ").map_or("", |i| &tag[i..]);
             config["tag"] = json!(format!("{}{place}", value.as_ref().and_then(Value::as_str).unwrap_or("Config")));
         }
+        // the one's options are not the other's
+        ("awg", Some(value)) if value == "stealth" => {
+            take(config, "awg");
+            if !config["stealth"].is_object() {
+                put(config, "stealth.way", json!("udp"));
+            }
+        }
+        ("awg", value) if config["stealth"].is_object() => {
+            take(config, "stealth");
+            return if value.is_some() { set(config, field, text) } else { Ok(()) };
+        }
         // AmneziaWG's own client's, till the config says others
         ("awg", Some(_)) if !config["awg"].is_object() => put(config, "awg", json!({"jc": 4, "jmin": 40, "jmax": 70})),
         ("awg", Some(_)) => {}
@@ -382,6 +428,7 @@ pub fn set(config: &mut Value, field: &Field, text: &str) -> Result<(), String> 
                 }
             }
         }
+        ("tls.alpn", Some(value)) => put(config, "tls.alpn", value.as_str().unwrap_or("").split(',').collect()),
         (path, Some(value)) => put(config, path, value),
         (path, None) => take(config, path),
     }
@@ -487,16 +534,26 @@ mod tests {
     #[test]
     fn a_page_reads_and_writes_a_config() {
         let mut c = get(&parse(), entries(&parse())[0]).clone();
-        assert_eq!((field(&c, "tag").text.as_str(), field(&c, "tls.alpn").text.as_str()), ("A", "h2\nhttp/1.1"));
+        assert_eq!((field(&c, "tag").text.as_str(), field(&c, "tls.alpn").text.as_str()), ("A", ""), "TCP goes by the browser's");
         assert_eq!(field(&c, "finalmask.tcp.0.type").text, "fragment", "what it does not know is there too");
         put_in(&mut c, "tag", "B");
         put_in(&mut c, "server_port", " 8443\n");
-        put_in(&mut c, "tls.alpn", "h3\n");
+        // XHTTP has a choice, and shows two that a link gave it; WebSocket has none
+        let mut x = c.clone();
+        put_in(&mut x, "transport.type", "xhttp");
+        assert_eq!(field(&x, "tls.alpn").text, "h2,http/1.1");
+        for (pick, kept) in [("h3", json!(["h3"])), ("h2,http/1.1", json!(["h2", "http/1.1"])), ("", Value::Null)] {
+            put_in(&mut x, "tls.alpn", pick);
+            assert_eq!((&x["tls"]["alpn"], field(&x, "tls.alpn").text.as_str()), (&kept, pick));
+        }
+        assert!(matches!(field(&x, "tls.alpn").kind, Choice([("", "Default (h2)"), ("h3", _), ("h2", _), ("http/1.1", _)])));
+        put_in(&mut x, "transport.type", "ws");
+        assert!(matches!(field(&x, "tls.alpn").kind, Choice([("", "http/1.1, as WebSocket is")])));
         put_in(&mut c, "tls.server_name", "a.test");
         put_in(&mut c, "finalmask.tcp.0.type", "noise");
         assert!(set(&mut c, &field(&parse()["outbounds"][0], "server_port"), "x").unwrap_err().contains("Port must be a number"));
         assert_eq!((&c["tag"], &c["server_port"], &c["finalmask"]["tcp"][0]["type"]), (&json!("B § 0"), &json!(8443), &json!("noise")));
-        assert_eq!(c["tls"], json!({"enabled": true, "alpn": ["h3"], "server_name": "a.test"}));
+        assert_eq!(c["tls"], json!({"enabled": true, "alpn": ["h2", "http/1.1"], "server_name": "a.test"}), "what it does not go by stays as it is");
         // an emptied one is not there, nor what held it alone
         put_in(&mut c, "tls.server_name", " ");
         assert!(c["tls"].get("server_name").is_none());
@@ -524,6 +581,12 @@ mod tests {
         assert!(!sections(&wg).iter().any(|s| s.title == "AMNEZIAWG"));
         put_in(&mut wg, "awg", "awg");
         assert_eq!((field(&wg, "awg.jc").text.as_str(), field(&wg, "awg").text.as_str()), ("4", "awg"));
+        put_in(&mut wg, "awg", "stealth");
+        assert_eq!((summary(&wg).as_str(), field(&wg, "awg").text.as_str(), wg.get("awg")), ("jiyu udp · 192.0.2.1:1", "stealth", None));
+        put_in(&mut wg, "stealth.way", "tcp");
+        assert_eq!(summary(&wg), "jiyu tcp · 192.0.2.1:1");
+        put_in(&mut wg, "awg", "awg");
+        assert_eq!((wg["awg"]["jc"].as_u64(), wg.get("stealth")), (Some(4), None));
         put_in(&mut wg, "awg", "");
         assert!(wg.get("awg").is_none());
         // a Mux's options go with it
@@ -608,8 +671,10 @@ mod tests {
             }
             if config["type"] == "wireguard" {
                 let mut c = config.clone();
-                put_in(&mut c, "awg", "awg");
-                variants.push(c);
+                for kind in ["awg", "stealth"] {
+                    put_in(&mut c, "awg", kind);
+                    variants.push(c.clone());
+                }
             }
             if matches!(config["type"].as_str(), Some("vless" | "vmess" | "trojan" | "shadowsocks")) {
                 for kind in ["mux.cool", "h2mux", "yamux"] {

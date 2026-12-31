@@ -69,6 +69,8 @@ const BUILT_IN: &[u8] = include_bytes!("psiphon/server_list");
 const LEARNED: &str = "servers";
 const TACTICS: &str = "tactics.json";
 const WORKED: &str = "worked.json";
+/// First the one that hides its packets' lengths, as Psiphon's own client has it since 2.0.42: AES-GCM's go in the open
+const CIPHERS: [&str; 6] = ["chacha20-poly1305@openssh.com", "aes128-gcm@openssh.com", "aes256-gcm@openssh.com", "aes128-ctr", "aes192-ctr", "aes256-ctr"];
 /// What the servers ask of a client that is nobody's in particular
 const NOBODY: &str = "FFFFFFFFFFFFFFFF";
 /// The ways to a server's own address, those that carry the most first, and those through a CDN's edges
@@ -411,9 +413,6 @@ impl Finder {
         use base64::Engine;
         let s = &way.server;
         let host_key = base64::engine::general_purpose::STANDARD.decode(s.text("sshhostkey")).map_err(|_| other("the server's key"))?;
-        // where nothing is around SSH, the cipher that hides its packets' lengths
-        let bare = matches!(way.protocol, "SSH" | "OSSH");
-        let ciphers = if bare { ["chacha20-poly1305@openssh.com", "aes128-gcm@openssh.com"] } else { ["aes128-gcm@openssh.com", "chacha20-poly1305@openssh.com"] };
         let session: String = random_bytes(16).iter().map(|b| format!("{b:02x}")).collect();
         let options = ssh::Options {
             user: s.text("sshusername").into(),
@@ -423,7 +422,7 @@ impl Finder {
             version: "SSH-2.0-Go".into(),
             payload: String::new(),
             host_key_algorithms: ["rsa-sha2-256", "rsa-sha2-512"].map(String::from).into(),
-            ciphers: ciphers.iter().chain(&["aes256-gcm@openssh.com", "aes128-ctr", "aes192-ctr", "aes256-ctr"]).map(|c| c.to_string()).collect(),
+            ciphers: CIPHERS.map(String::from).into(),
             macs: vec![],
             kex: vec![],
             udp: false,

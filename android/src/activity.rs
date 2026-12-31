@@ -233,13 +233,13 @@ fn profile_row(item: &Value) -> ConfigItem {
     let tag = item["tag"].as_str().unwrap_or("");
     let name = tag.rsplit_once(" § ").map_or(tag, |(name, _)| name);
     let host = item["server"].as_str().or_else(|| item["peers"][0]["address"].as_str()).unwrap_or("");
-    let kind = item["type"].as_str().unwrap_or("").to_uppercase();
+    let kind = if item["stealth"].is_object() { "JIYU".into() } else { item["type"].as_str().unwrap_or("").to_uppercase() };
     let transport = &item["transport"];
     let network = match transport["type"].as_str() {
         Some("xhttp") => format!("XHTTP {}", transport["mode"].as_str().unwrap_or("auto")),
         Some(other) => other.to_uppercase(),
         None if item["tls"]["reality"]["enabled"] == true => "REALITY".into(),
-        None if item["type"] == "wireguard" => "UDP".into(),
+        None if item["type"] == "wireguard" && !matches!(item["stealth"]["way"].as_str(), Some("tcp" | "worker")) => "UDP".into(),
         None => "TCP".into(),
     };
     let (ping_state, ping) = pings::shared().row(&item.to_string());
@@ -288,6 +288,7 @@ fn android_main(app: AndroidApp) {
     let here = |settings: &Value| {
         jiyu_net::dns::set(settings);
         jiyu_net::congestion::set(settings);
+        jiyu_net::tls::set(settings);
     };
     here(&saved);
     crate::hosts::bind(&ui);

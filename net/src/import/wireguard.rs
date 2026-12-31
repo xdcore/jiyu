@@ -78,6 +78,11 @@ pub(super) fn link(link: &Link) -> Result<Value, String> {
                        get(&["keepalive", "persistentkeepaliveinterval", "persistentkeepalive"]), get(&["reserved"]))?]});
     let awg = awg_fields(params.iter().map(|(k, v)| (k.clone(), v.clone())));
     if !awg.is_empty() { out["awg"] = json!(awg); }
+    // our own server's
+    if link.scheme == "jiyu" {
+        out["stealth"] = json!({"way": Some(get(&["way"])).filter(|way| !way.is_empty()).unwrap_or("udp")});
+        set(&mut out["stealth"], "host", get(&["host", "sni"]));
+    }
     Ok(out)
 }
 

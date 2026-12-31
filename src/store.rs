@@ -41,6 +41,8 @@ pub struct Settings {
     pub spoof: Spoof,
     /// The uTLS fingerprint every TLS handshake imitates (crate::utls); "" Auto, the core's pick.
     pub tls_fingerprint: String,
+    /// What web requests say they are, but a subscription's (`Profile::user_agent`); "": the fingerprint's browser
+    pub user_agent: String,
     /// The core's region: ir, or other for elsewhere; Argo's public servers are the region's.
     pub region: String,
     pub argo: Argo,
@@ -524,6 +526,7 @@ impl Default for Settings {
             tls_tricks: TlsTricks::default(),
             spoof: Spoof::default(),
             tls_fingerprint: String::new(),
+            user_agent: String::new(),
             // Jiyu's rules start with Iran's, so its users are Iran's
             region: "ir".into(),
             argo: Argo::default(),
@@ -661,6 +664,7 @@ impl Settings {
         }
         // apart: one more key overflows json!'s recursion
         v["hosts"] = json!(self.hosts);
+        v["user-agent"] = json!(self.user_agent);
         v["proton-fetch"] = json!({ "mode": self.fetch_mode(&self.proton.fetch_route) });
         v["proton"] = json!(self.proton_options);
         // the service may have to get Argo's list itself
@@ -924,12 +928,13 @@ mod tests {
         let mut s = Settings::default();
         s.tls_tricks.hello = true;
         s.tls_fingerprint = "hellofirefox_120".into();
+        s.user_agent = "me/1".into();
         let v: serde_json::Value = serde_json::from_str(&s.core_json(true)).unwrap();
         assert_eq!(v["tls-tricks"]["enable-fragment"], true);
         assert_eq!(v["tls-tricks"]["fragment-size"], "10-30");
         assert_eq!(v["tls-tricks"]["segment-max-split"], "");
         assert!(v["tls-tricks"].get("enable-padding").is_none() && v["tls-tricks"].get("mixed-sni-case").is_none());
-        assert_eq!(v["tls-fingerprint"], "hellofirefox_120");
+        assert_eq!((&v["tls-fingerprint"], &v["user-agent"]), (&json!("hellofirefox_120"), &json!("me/1")));
         // an older settings file has neither: the defaults, Auto
         let s: Settings = serde_json::from_str("{}").unwrap();
         assert_eq!((s.tls_tricks, s.tls_fingerprint.as_str()), (TlsTricks::default(), ""));

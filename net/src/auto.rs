@@ -138,6 +138,15 @@ fn ways(s: &Value, before: &[Before], last: &str) -> Ways {
         Some(Way { config: config.into(), ..way(&key, name, "", 20, &|_| {}) })
     };
     let own = |late: bool| s["auto"]["configs"].as_array().into_iter().flatten().filter(move |c| (c["late"] == true) == late).filter_map(config).map(|w| vec![w]);
+    // one device's links go one after the other
+    let mut mine: Vec<Vec<Way>> = vec![];
+    for list in own(false).take(CONFIGS) {
+        let device = crate::url_test::device(&list[0].config);
+        match mine.iter_mut().find(|other| device.is_some() && crate::url_test::device(&other[0].config) == device) {
+            Some(other) => other.extend(list),
+            None => mine.push(list),
+        }
+    }
     let built_in = vec![
         // one account, which its servers know at one of the two alone
         vec![way("warp", "WARP", "warp", 20, &|_| {}), way("warp-masque", "WARP", "warp_masque", 25, &|_| {})],
@@ -148,7 +157,7 @@ fn ways(s: &Value, before: &[Before], last: &str) -> Ways {
         vec![argo("B", false)],
     ];
     // the two kinds take turns
-    let mut soon: Vec<_> = built_in.into_iter().enumerate().map(|(i, list)| (2 * i, list)).chain(own(false).take(CONFIGS).enumerate().map(|(i, list)| (2 * i + 1, list))).collect();
+    let mut soon: Vec<_> = built_in.into_iter().enumerate().map(|(i, list)| (2 * i, list)).chain(mine.into_iter().enumerate().map(|(i, list)| (2 * i + 1, list))).collect();
     soon.sort_by_key(|(turn, _)| *turn);
     let mut soon: Vec<Vec<Way>> = soon.into_iter().map(|(_, list)| list).collect();
     let mut late: Vec<Vec<Way>> = vec![vec![way("tor", "Tor", "tor", 95, &|_| {})]];
@@ -561,6 +570,13 @@ mod tests {
         // one the user left at once: after the others
         assert_eq!(names(&keys(&[], "psiphon")), "warp+warp-masque a.test argo-A-spoof argo-B-spoof argo-A argo-B tor b.test psiphon");
         assert_eq!(names(&keys(&[], "warp")).split(' ').next(), Some("warp-masque+warp"));
+        // two links of one device: never at once
+        let key = format!("{}=", "A".repeat(43));
+        let link = |way: &str| json!({"name": way, "config": json!({"endpoints": [{"type": "wireguard", "address": ["10.0.0.2/32"], "private_key": key,
+            "stealth": {"way": way}, "peers": [{"address": "192.0.2.1", "port": 1, "public_key": key}]}]}).to_string()});
+        let own = ways(&json!({"auto": {"configs": [link("udp"), config("a.test", false), link("tcp")]}}), &[], "");
+        assert_eq!(own[1].1.iter().map(|w| &w.name[..]).collect::<Vec<_>>(), ["udp", "tcp"]);
+        assert_eq!(own[3].1[0].name, "a.test");
         // the spoof of its own asks for the name the user set, where one is
         let of = |key: &str, s: Value| ways(&s, &[], "").into_iter().flat_map(|(_, list)| list).find(|w| w.key == key).unwrap().settings;
         let spoof = |s: Value| of("argo-A-spoof", s)["spoof"].clone();

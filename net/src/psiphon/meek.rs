@@ -10,7 +10,7 @@ use crate::h3;
 use crate::noise::random_bytes;
 use crate::pool::{self, Buffer};
 use crate::ssh::Turns;
-use crate::v2ray::{Stream, USER_AGENT};
+use crate::v2ray::Stream;
 use crate::xhttp::{Answer, H2Down, H3Down};
 use base64::Engine;
 use bytes::Bytes;
@@ -499,7 +499,8 @@ impl Meek {
     /// A request on the connection at `line`; `from`: it is asked again, its answer from that byte on.
     fn send(&mut self, line: usize, body: &Bytes, from: Option<usize>) -> io::Result<Down> {
         let (length, range) = (body.len().to_string(), from.map(|n| format!("bytes={n}-")));
-        let mut fields = vec![("user-agent", USER_AGENT), ("content-length", &length), ("content-type", "application/octet-stream"), ("cookie", &self.cookie)];
+        let agent = crate::tls::user_agent();
+        let mut fields = vec![("user-agent", &*agent), ("content-length", &length), ("content-type", "application/octet-stream"), ("cookie", &self.cookie)];
         fields.extend(range.as_ref().map(|r| ("range", r.as_str())));
         match self.lines[line].wire.as_mut().expect("asked for") {
             Wire::H1 { out, .. } => {

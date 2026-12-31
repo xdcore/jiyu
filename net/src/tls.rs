@@ -10,6 +10,7 @@ use foreign_types::{ForeignType, ForeignTypeRef};
 use futures_util::FutureExt;
 use std::io;
 use std::pin::Pin;
+use std::sync::{Arc, RwLock};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 pub type TlsStream<S> = tokio_btls::SslStream<S>;
@@ -154,7 +155,54 @@ pub fn hello(name: &str) -> &'static Hello {
     find(name).or_else(|| find(auto)).expect("Auto's hello is in HELLOS")
 }
 
+/// What web requests with no User-Agent of their own say they are
+static AGENT: RwLock<Option<Arc<str>>> = RwLock::new(None);
+
+/// The settings' own, else that of the browser their fingerprint is of: a hello of Firefox's with a request of Chrome's is no browser's.
+fn agent_of(settings: &serde_json::Value) -> String {
+    // it goes in a header
+    let own: String = settings["user-agent"].as_str().unwrap_or("").chars().filter(|c| matches!(c, ' '..='~')).collect();
+    match own.trim() {
+        "" => hello(settings["tls-fingerprint"].as_str().unwrap_or("")).user_agent(),
+        own => own.into(),
+    }
+}
+
+/// This process's requests go by these settings' User-Agent.
+pub fn set(settings: &serde_json::Value) {
+    *AGENT.write().unwrap() = Some(agent_of(settings).into());
+}
+
+pub fn user_agent() -> Arc<str> {
+    AGENT.read().unwrap().clone().unwrap_or_else(|| hello("").user_agent().into())
+}
+
+/// What Chrome sends beside its User-Agent; nothing for another's.
+pub fn client_hints(agent: &str) -> Vec<(&'static str, String)> {
+    let major = || agent.strip_suffix("Safari/537.36")?.split_once(" Chrome/")?.1.split('.').next()?.parse::<usize>().ok();
+    let Some(major) = major() else { return vec![] };
+    // Chromium's GetGreasedUserAgentBrandVersion and ShuffleBrandList
+    let odd = |i: usize| [" ", "(", ":", "-", ".", "/", ")", ";", "=", "?", "_"][i % 11];
+    let brands = [format!("\"Not{}A{}Brand\";v=\"{}\"", odd(major), odd(major + 1), ["8", "99", "24"][major % 3]), format!("\"Chromium\";v=\"{major}\""), format!("\"Google Chrome\";v=\"{major}\"")];
+    let order = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]][major % 6];
+    let mut placed = [""; 3];
+    brands.iter().zip(order).for_each(|(brand, at)| placed[at] = brand);
+    let system = ["Windows", "Android", "Mac OS X"].into_iter().find(|s| agent.contains(s)).map_or("Linux", |s| if s == "Mac OS X" { "macOS" } else { s });
+    vec![("Sec-CH-UA", placed.join(", ")), ("Sec-CH-UA-Mobile", format!("?{}", u8::from(agent.contains(" Mobile ")))), ("Sec-CH-UA-Platform", format!("\"{system}\""))]
+}
+
 impl Hello {
+    /// The browser's on this system, whose TCP the connections have.
+    pub fn user_agent(&self) -> String {
+        let major = self.name.split('_').nth(1).unwrap_or_default();
+        let (system, phone) = if cfg!(target_os = "android") { ("Linux; Android 10; K", " Mobile") } else if cfg!(windows) { ("Windows NT 10.0; Win64; x64", "") } else { ("X11; Linux x86_64", "") };
+        match self.name.starts_with("hellofirefox") {
+            true if phone.is_empty() => format!("Mozilla/5.0 ({system}; rv:{major}.0) Gecko/20100101 Firefox/{major}.0"),
+            true => format!("Mozilla/5.0 (Android 16; Mobile; rv:{major}.0) Gecko/{major}.0 Firefox/{major}.0"),
+            false => format!("Mozilla/5.0 ({system}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0{phone} Safari/537.36"),
+        }
+    }
+
     /// Err: the browser has no ECH, so no hello of its can carry one.
     pub fn takes_ech(&self) -> Result<(), String> {
         let name = self.name.trim_start_matches("hello").replace('_', " ");
@@ -620,8 +668,28 @@ fn random_bit() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{HELLOS, Hello, connect_unverified, hello};
+    use super::{HELLOS, Hello, agent_of, client_hints, connect_unverified, hello};
     use tokio::io::AsyncReadExt;
+
+    /// The User-Agent is the fingerprint's browser's, till the user says another.
+    #[test]
+    fn a_request_is_of_the_hellos_browser() {
+        let of = |fingerprint: &str, own: &str| agent_of(&serde_json::json!({"tls-fingerprint": fingerprint, "user-agent": own}));
+        for h in &HELLOS {
+            let (agent, major) = (h.user_agent(), h.name.split('_').nth(1).unwrap());
+            assert!(agent.contains(&format!("{}/{major}.0", if h.name.contains("firefox") { "Firefox" } else { "Chrome" })), "{agent}");
+            assert_eq!(client_hints(&agent).is_empty(), h.name.contains("firefox"));
+        }
+        assert_eq!(of("", ""), hello("").user_agent());
+        assert_ne!(of("hellochrome_155", ""), of("hellofirefox_148", " "));
+        assert_eq!((of("hellochrome_155", " me/1\r\nX: y ").as_str(), of("hellofirefox_148", "me").as_str()), ("me/1X: y", "me"), "the user's stays, and is one line");
+        // as these versions' own, and Xray's of 144
+        let brands = |major: u32| client_hints(&format!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"));
+        assert_eq!(brands(144), [("Sec-CH-UA", r#""Not(A:Brand";v="8", "Chromium";v="144", "Google Chrome";v="144""#.to_string()), ("Sec-CH-UA-Mobile", "?0".into()), ("Sec-CH-UA-Platform", r#""Windows""#.into())]);
+        assert_eq!(brands(131)[0].1, r#""Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24""#);
+        assert_eq!(brands(133)[0].1, r#""Not(A:Brand";v="99", "Google Chrome";v="133", "Chromium";v="133""#);
+        assert!(client_hints("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36 Edg/144.0.0.0").is_empty(), "another browser's brands");
+    }
 
     /// The ClientHello the client sends: its record, read on a local listener that never answers.
     async fn sent(h: &'static Hello) -> Vec<u8> {

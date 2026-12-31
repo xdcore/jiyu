@@ -11,6 +11,7 @@ use crate::acks::Up;
 use crate::masque::Keys;
 use crate::noise::Noise;
 use crate::stack::Stack;
+use crate::stealth::{self, Stealth, Veil};
 use crate::warp::{Device, Scanner};
 use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
@@ -507,15 +508,7 @@ pub(crate) async fn proton_via(settings:&Value,hop:&Hop)->Result<Link,String>{
             } else {
                 let tls = peer.hello.map(|hello| (peer.server_name.as_str(), hello));
                 let open = || async { crate::tunsafe::open((hop.dial())(address).await?, tls, &peer.tricks).await };
-                let (mut read, write) = crate::spoof::again(open).await.map_err(|e| e.to_string())?;
-                let (send, receive) = tokio::sync::mpsc::channel(32);
-                let task = tokio::spawn(async move {
-                    let mut framer = crate::tunsafe::Receive::default();
-                    while let Ok(frame) = framer.packet(&mut read).await {
-                        if send.send(frame).await.is_err() { break }
-                    }
-                });
-                Wire::Stream(StreamWire { receive, write, frame: Default::default(), task })
+                Wire::framed(crate::spoof::again(open).await.map_err(|e| e.to_string())?, Default::default())
             };
             let addresses = vec![("10.2.0.2".parse().unwrap(), 32), ("2a07:b944::2:2".parse().unwrap(), 128)];
             let noise = if peer.transport == Transport::Udp { noise.as_ref() } else { None };
@@ -545,6 +538,8 @@ struct Peer {
 struct WireGuard {
     addresses: Vec<(IpAddr, u8)>,
     peers: Vec<Peer>,
+    /// Jiyu's own server
+    stealth: Option<Stealth>,
 }
 
 /// The WARP scanner's names for a server to be found
@@ -568,12 +563,15 @@ impl WireGuard {
             Value::Null => vec![],
             one => vec![one.clone()],
         };
-        let known = ["type", "tag", "address", "private_key", "peers", "mtu", "noise", "system", "name", "listen_port", "workers", "awg", "detour", "udp_timeout", "mtu_discovery"];
+        let known = ["type", "tag", "address", "private_key", "peers", "mtu", "noise", "system", "name", "listen_port", "workers", "awg", "stealth", "detour", "udp_timeout", "mtu_discovery"];
         if let Some(other) = e.as_object().and_then(|o| o.keys().find(|k| !known.contains(&k.as_str()))) {
             return Err(format!("Not supported here: WireGuard's {other}"));
         }
         let private = crate::proton::key(e["private_key"].as_str().unwrap_or(""))?;
-        let awg = Awg::parse(&e["awg"])?;
+        let (awg, stealth) = (Awg::parse(&e["awg"])?, Stealth::parse(&e["stealth"])?);
+        if awg.is_some() && stealth.is_some() {
+            return Err("Jiyu Stealth with AmneziaWG's options".into());
+        }
         let addresses = list(&e["address"]).iter().map(prefix).collect::<Option<Vec<_>>>().ok_or("Invalid WireGuard address")?;
         if addresses.is_empty() {
             return Err("WireGuard requires an address".into());
@@ -601,12 +599,13 @@ impl WireGuard {
             if allowed.is_empty() {
                 allowed = vec![(Ipv4Addr::UNSPECIFIED.into(), 0), (Ipv6Addr::UNSPECIFIED.into(), 0)];
             }
-            peers.push(Peer { keys: Keypair { private, public, psk, reserved, awg: awg.clone(), ..Default::default() }, server, port, allowed });
+            let veil = stealth.as_ref().filter(|s| s.way == stealth::Way::Udp).map(|_| Arc::new(Veil::new(&public)));
+            peers.push(Peer { keys: Keypair { private, public, psk, reserved, awg: awg.clone(), veil, ..Default::default() }, server, port, allowed });
         }
         if peers.is_empty() {
             return Err("WireGuard without a server's address".into());
         }
-        Ok(WireGuard { addresses, peers })
+        Ok(WireGuard { addresses, peers, stealth })
     }
 
     /// Whose address it is: the narrowest prefix's, as WireGuard's routing.
@@ -638,6 +637,9 @@ impl WireGuard {
             };
             SocketAddr::new(*ips.first().ok_or("No WireGuard address")?, *port)
         };
+        if let Some(stealth) = self.stealth.as_ref().filter(|s| s.way != stealth::Way::Udp) {
+            return wireguard(stream(stealth, server, to, &keys.public, place).await?, keys, self.addresses.clone(), None, SHAKE).await;
+        }
         let before = keys.bare.load(Ordering::Relaxed);
         let link = shaken(&place.hop, to, keys, self.addresses.clone(), noise).await;
         if link.is_ok() && !before && keys.bare.load(Ordering::Relaxed) {
@@ -645,6 +647,28 @@ impl WireGuard {
         }
         link
     }
+}
+
+/// Jiyu Stealth over TCP to `to`, `server`'s address: the frames in a browser's TLS, which nothing verifies but WireGuard's own keys, or in
+/// a Worker's WebSocket.
+async fn stream(stealth: &Stealth, server: &str, to: SocketAddr, public: &[u8; 32], place: &Place) -> Result<Wire, String> {
+    use crate::v2ray::{Outbound, Tls, Transport};
+    let hello = crate::tls::hello(place.settings["tls-fingerprint"].as_str().unwrap_or(""));
+    let tricks = Tricks::from_settings(&place.settings, false)?;
+    let host = Some(stealth.host.as_str()).filter(|h| !h.is_empty());
+    let ends = if stealth.way == stealth::Way::Worker {
+        let host = host.unwrap_or(server).to_string();
+        let tls = Tls { server_name: host.clone(), insecure: false, hello, tricks, ech: None, reality: None, pins: vec![] };
+        let transport = Transport::WebSocket { path: stealth::path(public), host, headers: vec![], early: None };
+        let socket = Outbound::new(vec![to], Some(tls), transport, crate::roam::little_waits(place.hop.dial())).open().await.map_err(|e| e.to_string())?;
+        let (read, write) = tokio::io::split(socket);
+        (Box::new(tokio::io::BufReader::with_capacity(1 << 16, read)) as crate::tunsafe::Reader, Box::new(write) as crate::tunsafe::Writer)
+    } else {
+        let name = host.unwrap_or_else(|| crate::proton::server_name(&to.to_string()));
+        let open = || async { crate::tunsafe::open((place.hop.dial())(to).await?, Some((name, hello)), &tricks).await };
+        crate::spoof::again(open).await.map_err(|e| e.to_string())?
+    };
+    Ok(Wire::framed(ends, crate::tunsafe::Send::padded()))
 }
 
 /// Where a config's endpoint is opened: through what, with which settings, and what looks its server up.
@@ -752,11 +776,26 @@ impl Drop for StreamWire {
 }
 
 impl Wire {
+    /// TunSafe's frames on a stream.
+    fn framed((mut read, write): (crate::tunsafe::Reader, crate::tunsafe::Writer), frame: crate::tunsafe::Send) -> Wire {
+        let (send, receive) = tokio::sync::mpsc::channel(32);
+        let task = tokio::spawn(async move {
+            let mut framer = crate::tunsafe::Receive::default();
+            while let Ok(frame) = framer.packet(&mut read).await {
+                if send.send(frame).await.is_err() { break }
+            }
+        });
+        Wire::Stream(StreamWire { receive, write, frame, task })
+    }
+
     async fn send(&mut self, packet: &[u8]) -> std::io::Result<()> {
         use tokio::io::AsyncWriteExt;
         match self {
             Self::Udp(socket) => socket.send(packet).await.map(|_| ()),
-            Self::Stream(link) => link.write.write_all(&link.frame.frame(packet)).await,
+            Self::Stream(link) => {
+                link.write.write_all(&link.frame.frame(packet)).await?;
+                link.write.flush().await
+            }
         }
     }
 
@@ -785,18 +824,21 @@ struct Keypair {
     psk: Option<[u8; 32]>,
     reserved: Option<[u8; 3]>,
     awg: Option<Arc<Awg>>,
+    /// Jiyu Stealth's over UDP
+    veil: Option<Arc<Veil>>,
     /// AmneziaWG's special packets are left out, as they were when the server answered last
     bare: AtomicBool,
     /// the longest packet is looked for
     measure: bool,
 }
 
-/// WireGuard's messages on a wire, or AmneziaWG's.
+/// WireGuard's messages on a wire, or AmneziaWG's, or Jiyu Stealth's.
 struct Messages {
     wire: Wire,
     noise: Option<Noise>,
     reserved: Option<[u8; 3]>,
     awg: Option<crate::awg::Session>,
+    veil: Option<Arc<Veil>>,
     dressed: Vec<u8>,
     /// the initiations sent since the last answer
     unanswered: u32,
@@ -816,7 +858,7 @@ impl Messages {
                 }
             }
         }
-        if self.awg.is_none() {
+        if self.awg.is_none() && self.veil.is_none() {
             reserve(self.reserved, message);
             return self.wire.send(message).await;
         }
@@ -829,6 +871,9 @@ impl Messages {
 
     /// `message` as it goes on the wire, in `out`.
     fn dress(&mut self, message: &[u8], out: &mut Vec<u8>) {
+        if let Some(veil) = &self.veil {
+            return veil.seal(message, out);
+        }
         match &mut self.awg {
             Some(awg) => awg.seal(message, out),
             None => {
@@ -845,6 +890,13 @@ impl Messages {
             let n = self.wire.recv(buf).await?;
             if self.reserved.is_some() && n >= 4 {
                 buf[1..4].fill(0);
+            }
+            if let Some(veil) = &self.veil {
+                if veil.open(&buf[..n], &mut self.dressed) {
+                    buf[..self.dressed.len()].copy_from_slice(&self.dressed);
+                    return Ok(self.dressed.len());
+                }
+                continue;
             }
             let Some(awg) = &mut self.awg else { return Ok(n) };
             if let Some(at) = awg.open(&mut buf[..n]) {
@@ -901,7 +953,7 @@ pub(crate) async fn send_batch(socket: &tokio::net::UdpSocket, mut packets: &[im
 /// on a flow of its own: what they look like may be the very thing a filter drops, and the server knows nothing of them.
 async fn shaken(hop: &Hop, to: SocketAddr, keys: &Keypair, addresses: Vec<(IpAddr, u8)>, noise: Option<&Noise>) -> Result<Link, String> {
     if !keys.awg.as_ref().is_some_and(|a| a.pretends()) {
-        return wireguard(udp(hop, to, keys.awg.is_none()).await?, keys, addresses, noise, SHAKE).await;
+        return wireguard(udp(hop, to, keys.awg.is_none() && keys.veil.is_none()).await?, keys, addresses, noise, SHAKE).await;
     }
     let mut why = String::new();
     for seconds in [1, 1, 2, 2] {
@@ -921,7 +973,7 @@ async fn wireguard(wire: Wire, keys: &Keypair, addresses: Vec<(IpAddr, u8)>, noi
     let awg = keys.awg.as_ref().map(|a| crate::awg::Session::new(a.clone(), &keys.public, PublicKey::from(&own).as_bytes(), keys.bare.load(Ordering::Relaxed)));
     let rekey = keys.awg.as_ref().and_then(|a| a.rekey());
     let mut tunn = Tunn::new(own, PublicKey::from(keys.public), keys.psk, Some(crate::warp::KEEPALIVE), u32::from_le_bytes(index) >> 8, None);
-    let mut messages = Messages { wire, noise: noise.cloned(), reserved: keys.reserved, awg, dressed: Vec::new(), unanswered: 0 };
+    let mut messages = Messages { wire, noise: noise.cloned(), reserved: keys.reserved, awg, veil: keys.veil.clone(), dressed: Vec::new(), unanswered: 0 };
     let (mut out, mut buf) = (vec![0u8; 65536 + 64], vec![0u8; 65536]);
     // the handshake, sent again each second
     let shake = async {
@@ -988,6 +1040,8 @@ async fn carry_stream(mut tunn: Tunn, mut unanswered: u32, reserved: Option<[u8;
     let (mut plain, mut waiting) = (Vec::with_capacity(64), Waiting::default());
     // encrypted, in the stream's order, and how much of it is written
     let (mut frames, mut written) = (Vec::<u8>::with_capacity(2 * SOME), 0);
+    // a Worker's WebSocket keeps small writes till then: once nothing more waits
+    let mut flushed = true;
     let mut shaken = boottime();
     loop {
         if written == frames.len() {
@@ -1002,7 +1056,7 @@ async fn carry_stream(mut tunn: Tunn, mut unanswered: u32, reserved: Option<[u8;
                 }
             }
         }
-        let held = waiting.held;
+        let (held, write, due) = (waiting.held, &mut link.write, written < frames.len());
         tokio::select! {
             count = up.recv_many(&mut plain, 64) => {
                 if count == 0 { return }
@@ -1010,8 +1064,9 @@ async fn carry_stream(mut tunn: Tunn, mut unanswered: u32, reserved: Option<[u8;
                     waiting.put(packet, 0, crate::congestion::fewer_acks());
                 }
             }
-            n = link.write.write(&frames[written..]), if written < frames.len() => match n {
-                Ok(n) if n > 0 => written += n,
+            n = async { if due { write.write(&frames[written..]).await } else { write.flush().await.map(|()| 0) } }, if due || !flushed => match n {
+                Ok(n) if n > 0 => (written, flushed) = (written + n, false),
+                Ok(_) if !due => flushed = true,
                 _ => return,
             },
             () = async { tokio::time::sleep_until(held.unwrap()).await }, if held.is_some() && frames.is_empty() => {}

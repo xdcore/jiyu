@@ -7,7 +7,7 @@ use crate::ech::Key;
 use crate::fragment::Tricks;
 use crate::mhr::Dial;
 use crate::tls::Hello;
-use crate::v2ray::{Outbound, Tls, Transport, USER_AGENT};
+use crate::v2ray::{Outbound, Tls, Transport};
 use crate::relay::{Client, Target, relay};
 use crate::vmess;
 use base64::Engine as _;
@@ -123,7 +123,7 @@ impl Conn {
 
     fn user_agent(&self) -> String {
         match header(&self.headers, "User-Agent") {
-            "" => USER_AGENT.into(),
+            "" => crate::tls::user_agent().to_string(),
             agent => agent.into(),
         }
     }
@@ -734,7 +734,7 @@ pub async fn fetch(core: &Value, route: &str, warp: &Path, at_least: u64, file: 
         async move {
             let mut why = String::new();
             for _ in 0..DOWNLOADS {
-                match opened.get(MIRRORS[mirror], &[("accept", "*/*".into()), ("user-agent", USER_AGENT.into())], Duration::from_secs(10)).await {
+                match opened.get(MIRRORS[mirror], &[("accept", "*/*".into()), ("user-agent", crate::tls::user_agent().to_string())], Duration::from_secs(10)).await {
                     Ok((200, _, body)) => {
                         let body = String::from_utf8(body).map_err(|_| "Argo's server list is not text".to_string())?;
                         let remote = Remote::parse(&body)?;
@@ -957,7 +957,7 @@ mod tests {
     fn falcon_takes_the_users_domain() {
         let mut c = falcon(" my.test ", r#"{"falconVersion":1,"port":443,"headers":{"Host":"AUTO"}}"#).unwrap();
         c.prepare(false).unwrap();
-        assert_eq!((c.host.as_str(), c.url().as_str(), c.user_agent().as_str()), ("my.test", "https://my.test/", USER_AGENT));
+        assert_eq!((c.host.as_str(), c.url().as_str(), c.user_agent().as_str()), ("my.test", "https://my.test/", &*crate::tls::user_agent()));
         assert_eq!(c.hidden("my.test: refused"), "server: refused");
         assert!(falcon("my.test", r#"{"falconVersion":2,"port":443}"#).is_err());
         let none = serde_json::json!({"argo": {"network": "falcon"}});
@@ -1035,7 +1035,7 @@ mod tests {
                     let (q, auth) = open(r.headers()["authorization"].to_str().unwrap(), &key);
                     let protocol = if r.version() == http::Version::HTTP_2 { "B" } else { "A" };
                     assert_eq!((q["request"].as_str(), q["protocol"].as_str(), q["version"].as_i64()), (Some("auth"), Some(protocol), Some(3)));
-                    assert_eq!(r.headers()["user-agent"], USER_AGENT);
+                    assert_eq!(r.headers()["user-agent"], *crate::tls::user_agent());
                     let key = aead::LessSafeKey::new(aead::UnboundKey::new(&aead::AES_256_GCM, &auth.key).unwrap());
                     let mut answer = br#"{"uuid":"b831381d-6324-4d53-ad4f-8cda48b30811","token":"tok","wsPath":"/w","grpcServiceName":"svc","headers":{"Host":"front.test","X":"1"}}"#.to_vec();
                     key.seal_in_place_append_tag(aead::Nonce::assume_unique_for_key(auth.iv), aead::Aad::from(auth.aad.as_ref()), &mut answer).unwrap();

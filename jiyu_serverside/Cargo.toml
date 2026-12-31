@@ -1,0 +1,18 @@
+[package]
+name = "jiyu-serverside"
+version = "0.1.0"
+authors = ["XD", "Claude"]
+edition = "2024"
+
+# Servers of the protocols Jiyu speaks, each a program of its own (README.md), on the app's own code (../net)
+[dependencies]
+jiyu-net = { path = "../net" }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "signal", "macros", "sync"] }
+boringtun = { version = "0.7", default-features = false }
+# many datagrams a system call, each with where it is from: quinn's, which the app has already
+quinn-udp = { version = "0.5", default-features = false }
+serde_json = "1"
+base64 = "0.22"
+getrandom = "0.3"
+percent-encoding = "2"
+libc = "0.2"

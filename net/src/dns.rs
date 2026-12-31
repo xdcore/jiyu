@@ -16,6 +16,11 @@ use tokio::sync::{OnceCell, oneshot};
 
 /// How long a question may take
 const ANSWER: Duration = Duration::from_secs(5);
+/// After how much silence a question over UDP goes again: the least RFC 1035 (4.2.1) has, so three times at most. Some networks drop most
+/// of those about some names, and soon let one through
+pub(crate) const AGAIN: Duration = Duration::from_secs(2);
+/// How long the user's servers have for a name before this system's is asked
+const THEIRS: Duration = Duration::from_secs(4);
 const DEFAULT: &str = "1.1.1.1";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -148,6 +153,7 @@ pub(crate) fn remote_only() -> bool {
 
 /// Takes the settings' switch for that, and their "hosts", pairs of a name (or *.name, for those under it) and an address; one that is no such pair is left out.
 pub fn set(settings: &serde_json::Value) {
+    *SERVERS.lock().unwrap() = if settings["remote-dns-address"].is_string() { settings.clone() } else { serde_json::Value::Null };
     REMOTE_ONLY.store(settings["remote-dns-only"] != false, std::sync::atomic::Ordering::Relaxed);
     let pair = |pair: &serde_json::Value| Some((pair[0].as_str()?.trim().trim_end_matches('.').to_ascii_lowercase(), pair[1].as_str()?.trim().parse().ok()?));
     *HOSTS.lock().unwrap() = settings["hosts"].as_array().into_iter().flatten().filter_map(pair).filter(|(name, _)| is_host(name)).collect();
@@ -184,8 +190,30 @@ pub fn answered(query: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-/// A name's addresses by Hosts, else by this system.
+/// The settings with the user's two servers, a static too, for `system`.
+static SERVERS: Mutex<serde_json::Value> = Mutex::new(serde_json::Value::Null);
+
+/// A name's addresses for what has no servers at hand: by Hosts, else the user's servers, else this system's, which are the network's
+/// own, may answer with a filter's, and get nothing out while the kill switch holds.
 pub async fn system(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+    let settings = SERVERS.lock().unwrap().clone();
+    // boxed: every connect has it within, and the engine's stack is no bigger for it
+    Box::pin(found(&settings, host, port)).await
+}
+
+async fn found(settings: &serde_json::Value, host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+    // an address, or a name of this computer's, is no server's to know
+    let theirs = hosted(host).is_none() && host.contains('.') && host.parse::<IpAddr>().is_err() && !settings.is_null();
+    if theirs && let Ok([direct, remote]) = Client::both(settings, &Ways::plain())
+        && let Ok(Ok(ips)) = tokio::time::timeout(THEIRS, lookup(&[remote, direct], host)).await
+    {
+        return Ok(ips.into_iter().map(|ip| (ip, port).into()).collect());
+    }
+    by_system(host, port).await
+}
+
+/// By Hosts, else by this system alone.
+async fn by_system(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
     match hosted(host) {
         Some(ips) => Ok(ips.into_iter().map(|ip| (ip, port).into()).collect()),
         None => Ok(tokio::net::lookup_host((host, port)).await?.collect()),
@@ -296,7 +324,7 @@ impl Client {
                 }
                 let found = match &self.by {
                     Some(by) => Box::pin(by.addresses(host)).await?.first().map(|ip| SocketAddr::new(*ip, port)),
-                    None => system(host, port).await.map_err(|e| format!("DNS {host}: {e}"))?.into_iter().min_by_key(SocketAddr::is_ipv6),
+                    None => by_system(host, port).await.map_err(|e| format!("DNS {host}: {e}"))?.into_iter().min_by_key(SocketAddr::is_ipv6),
                 };
                 found.ok_or_else(|| format!("DNS {host}: no address"))
             })
@@ -354,12 +382,15 @@ impl Client {
         let failed = |e: std::io::Error| format!("{}: {e}", self.server);
         let socket = (self.ways.udp)(to).map_err(failed)?;
         let mut buf = vec![0u8; 65535];
-        socket.send_to(query, to).await.map_err(failed)?;
         loop {
-            let (n, from) = socket.recv_from(&mut buf).await.map_err(failed)?;
-            // the answer to this question (its id), not a stray one
-            if from == to && n >= 12 && buf[..2] == query[..2] {
-                return Ok(buf[..n].to_vec());
+            socket.send_to(query, to).await.map_err(failed)?;
+            let again = tokio::time::Instant::now() + AGAIN;
+            while let Ok(came) = tokio::time::timeout_at(again, socket.recv_from(&mut buf)).await {
+                let (n, from) = came.map_err(failed)?;
+                // the answer to this question (its id), not a stray one
+                if from == to && n >= 12 && buf[..2] == query[..2] {
+                    return Ok(buf[..n].to_vec());
+                }
             }
         }
     }
@@ -697,7 +728,7 @@ mod tests {
         Client::new(Server::parse(&text).unwrap(), Ways::plain(), crate::tls::hello("chrome"), Tricks::default(), by)
     }
 
-    /// A question goes once, however late its answer; an answer to another is not taken.
+    /// A question goes once, where its answer is only late; an answer to another is not taken.
     #[tokio::test]
     async fn udp_asks_once() {
         let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
@@ -714,6 +745,34 @@ mod tests {
         });
         assert_eq!(dns.addresses("slow.test").await, Ok(vec!["104.18.0.1".parse().unwrap()]));
         assert!(udp.try_recv_from(&mut [0u8; 512]).is_err(), "asked again");
+    }
+
+    /// One that is lost goes again. And a name that is nobody's in particular to look up is asked of the user's servers, not of this
+    /// system's.
+    #[tokio::test]
+    async fn a_lost_question_goes_again_to_the_users_servers() {
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let at = udp.local_addr().unwrap().to_string();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, from)) = udp.recv_from(&mut buf).await {
+                if count.fetch_add(1, SeqCst) % 2 == 1 {
+                    udp.send_to(&answer(&buf[..n], [104, 18, 0, 1]), from).await.unwrap();
+                }
+            }
+        });
+        assert_eq!(client(format!("udp://{at}"), None).addresses("lost.test").await, Ok(vec!["104.18.0.1".parse().unwrap()]));
+        assert_eq!(asked.load(SeqCst), 2);
+        let settings = serde_json::json!({"remote-dns-address": at, "direct-dns-address": at});
+        assert_eq!(found(&settings, "only.theirs.test", 443).await.unwrap(), ["104.18.0.1:443".parse().unwrap()]);
+        assert_eq!(asked.load(SeqCst), 4);
+        // none of theirs: an address, and a name of this computer's
+        for (name, is) in [("192.0.2.7", "192.0.2.7"), ("localhost", "127.0.0.1")] {
+            assert!(found(&settings, name, 9).await.unwrap().iter().any(|a| a.ip().to_string() == is));
+        }
+        assert_eq!(asked.load(SeqCst), 4);
     }
 
     /// Questions at once on one connection, answered out of order; a new one after the server closed it.

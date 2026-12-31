@@ -53,8 +53,15 @@ fn used_family(value: &str) -> i32 {
     if FAMILIES[f].1.iter().any(|(v, _)| *v == value) { f as i32 } else { -1 }
 }
 
-/// The page with the fingerprint in use, the family it is in opened.
-pub fn show_page(ui: &AppWindow, value: &str) {
+/// The page's own User-Agent; "": Auto, or a Custom with nothing in it.
+pub fn agent(ui: &AppWindow) -> String {
+    if ui.get_utls_agent_custom() == 1 { ui.get_utls_agent().trim().into() } else { String::new() }
+}
+
+/// The page with the fingerprint in use, the family it is in opened, and the user's own User-Agent.
+pub fn show_page(ui: &AppWindow, value: &str, agent: &str) {
+    ui.set_utls_agent(agent.into());
+    ui.set_utls_agent_custom(i32::from(!agent.is_empty()));
     let names: Vec<SharedString> = FAMILIES.iter().map(|f| f.0.into()).collect();
     ui.set_utls_families(ModelRc::new(VecModel::from(names)));
     show(ui, value);
@@ -67,6 +74,7 @@ pub fn show(ui: &AppWindow, value: &str) {
     let value = if used_family(value) < 0 { "" } else { value };
     ui.set_utls_current(format!("Every TLS handshake looks like: {}", label_of(value)).into());
     ui.set_utls_value(value.into());
+    ui.set_utls_agent_auto(jiyu_net::tls::hello(value).user_agent().into());
     ui.set_utls_used_family(used_family(value));
 }
 

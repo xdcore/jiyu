@@ -1,6 +1,7 @@
 //! Select the carrier for a tunnel or listener.
 
 use jiyu_net::dns::Server;
+use jiyu_net::stealth::{Stealth, Veil, Way};
 use jiyu_net::warp_link;
 #[cfg(test)]
 use jiyu_net::masque::Ech;
@@ -25,6 +26,10 @@ pub struct Plan {
     pub keepalive: Option<u16>,
     /// WARP's client id in bytes 1 to 3 of every WireGuard message
     pub reserved: Option<[u8; 3]>,
+    /// Jiyu Stealth over UDP
+    pub veil: Option<std::sync::Arc<jiyu_net::stealth::Veil>>,
+    /// Jiyu Stealth over TCP: its frames hide how long a handshake is
+    pub padded: bool,
     pub mtu: u16,
     /// nobody chose the MTU: the longest that goes through is looked for, `mtu` till then
     pub auto_mtu: bool,
@@ -123,6 +128,7 @@ pub fn plan(start: &AdminBgStartRequest) -> Result<Plan, String> {
     let s: Value = serde_json::from_str(&start.settings_json).map_err(|e| format!("settings: {e}"))?;
     jiyu_net::dns::set(&s);
     jiyu_net::congestion::set(&s);
+    jiyu_net::tls::set(&s);
     let tun = bool_of(&s, "enable-tun") && !start.proxy_only;
     let router = tun && bool_of(&s, "router-mode");
     let system = bool_of(&s, "set-system-proxy");
@@ -228,6 +234,8 @@ fn empty_plan() -> Plan {
         preshared: None,
         keepalive: None,
         reserved: None,
+        veil: None,
+        padded: false,
         mtu: 0,
         auto_mtu: false,
         noise: None,
@@ -261,7 +269,7 @@ fn connections(proxy: Option<Proxy>) -> Result<Plan, String> {
 
 /// A profile's WireGuard endpoint, a full tunnel to one fixed peer: on the engine's own fast way. Err: the shared chain's.
 fn wireguard_config(e: &Value, settings: &Value) -> Result<Plan, String> {
-    let known = ["type", "tag", "address", "private_key", "peers", "mtu", "noise", "system", "name", "listen_port", "workers"];
+    let known = ["type", "tag", "address", "private_key", "peers", "mtu", "noise", "system", "name", "listen_port", "workers", "stealth"];
     if let Some(other) = e.as_object().and_then(|o| o.keys().find(|k| !known.contains(&k.as_str()))) {
         return Err(format!("WireGuard's {other}"));
     }
@@ -301,10 +309,27 @@ fn wireguard_config(e: &Value, settings: &Value) -> Result<Plan, String> {
         return Err("WireGuard without an address".into());
     }
     let psk = str_of(p, "pre_shared_key");
+    let public_key = key(public)?;
+    let mut peer = Peer { host, port, public_key, transport: Transport::Udp, server_name: String::new(), hello: None, tricks: Default::default() };
+    let mut veil = None;
+    match Stealth::parse(&e["stealth"])? {
+        None => {}
+        Some(Stealth { way: Way::Udp, .. }) => veil = Some(std::sync::Arc::new(Veil::new(&public_key))),
+        // Proton's Stealth, to our own server
+        Some(Stealth { way: Way::Tcp, host }) => {
+            peer.transport = Transport::Tls;
+            peer.server_name = if host.is_empty() { jiyu_net::proton::server_name(&format!("{}:{port}", peer.host)).into() } else { host };
+            peer.hello = Some(jiyu_net::tls::hello(str_of(settings, "tls-fingerprint")));
+            peer.tricks = jiyu_net::fragment::Tricks::from_settings(settings, false)?;
+        }
+        Some(Stealth { way: Way::Worker, .. }) => return Err("a Worker's WebSocket".into()),
+    }
     Ok(Plan {
         private_key: key(str_of(e, "private_key"))?,
         addresses,
-        peers: vec![Peer { host, port, public_key: key(public)?, transport: Transport::Udp, server_name: String::new(), hello: None, tricks: Default::default() }],
+        padded: peer.transport == Transport::Tls,
+        peers: vec![peer],
+        veil,
         preshared: if psk.is_empty() { None } else { Some(key(psk)?) },
         keepalive: p.get("persistent_keepalive_interval").and_then(Value::as_u64).filter(|&k| k > 0).map(|k| k as u16),
         reserved,
@@ -596,6 +621,19 @@ mod tests {
         assert!(alone(plan(&start(vpn(), amnezia.clone()))));
         amnezia["endpoints"][0]["awg"]["h1"] = json!("x");
         assert!(plan(&start(vpn(), amnezia)).err().unwrap().starts_with("AmneziaWG"));
+        // Jiyu Stealth: both straight ways on the fast one, a Worker's is the chain's
+        let stealth = |way: &str| {
+            let mut config = wg(peer.clone());
+            config["endpoints"][0]["stealth"] = json!({"way": way});
+            plan(&start(vpn(), config))
+        };
+        let udp = stealth("udp").unwrap();
+        assert_eq!((udp.veil.is_some(), udp.peers[0].transport, udp.noise.is_some(), udp.padded), (true, Transport::Udp, true, false));
+        let tcp = stealth("tcp").unwrap();
+        assert_eq!((tcp.veil.is_some(), tcp.peers[0].transport, tcp.peers[0].hello.is_some(), tcp.peers[0].server_name.is_empty()), (false, Transport::Tls, true, false));
+        assert!(tcp.padded);
+        assert!(alone(stealth("worker")));
+        assert!(stealth("icmp").is_err());
         let warp = json!({"endpoints": [{"type": "warp", "tag": "in", "mode": "wg", "detour": "out"}, {"type": "warp", "tag": "out", "masque": {"enabled": true, "vhttp": "h2"}}]});
         assert!(alone(plan(&start(vpn(), warp))), "WARP in WARP");
         let mut guarded = vpn();
@@ -751,7 +789,7 @@ mod tests {
         assert_eq!((p.peers.len(), p.peers[0].transport, p.peers[0].port), (1, Transport::Tls, 443));
         assert_eq!(p.peers[0].hello.unwrap().name, "hellochrome_155");
         assert_eq!(p.peers[0].server_name, jiyu_net::proton::server_name("198.51.100.1:443"));
-        assert!(p.noise.is_none());
+        assert!(p.noise.is_none() && !p.padded);
         s["proton"]["server-name"] = json!("example.com");
         assert_eq!(plan(&start(s.clone(), json!({}))).unwrap().peers[0].server_name, "example.com");
         s["proton"]["protocol"] = json!("auto");

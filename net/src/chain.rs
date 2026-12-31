@@ -584,7 +584,22 @@ impl Hop {
             }
         }
     }
+    /// The answer to a DNS message; one that goes as datagrams goes again while nothing comes of it, as dns::Client's.
     pub async fn dns(&self, to: SocketAddr, query: &[u8]) -> Option<Vec<u8>> {
+        if self.tcp_only() || self.parts().is_some() && !self.takes_udp(to.port()) {
+            return self.dns_once(to, query).await;
+        }
+        // boxed: three of them within every connect are more than the engine's stack has
+        let ask = || Box::pin(self.dns_once(to, query));
+        let later = |after| async move {
+            tokio::time::sleep(after).await;
+            ask().await
+        };
+        // what ends first counts, a refusal too
+        tokio::select! { r = ask() => r, r = later(dns::AGAIN) => r, r = later(2 * dns::AGAIN) => r }
+    }
+
+    async fn dns_once(&self, to: SocketAddr, query: &[u8]) -> Option<Vec<u8>> {
         if let Leg::Ip(ip) = &*self.0 {
             let (reply, mut rx) = mpsc::channel(1);
             ip.queries.send((to, query.to_vec(), reply)).await.ok()?;
@@ -642,7 +657,18 @@ impl Hop {
         let question = crate::ech::query(name, 1, 0);
         let asked = async {
             if matches!(remote.server().kind, dns::Kind::Udp | dns::Kind::Local) {
-                self.dns(remote.at().await?, &question).await.ok_or_else(|| "no answer".to_string())
+                let at = remote.at().await?;
+                match self.dns(at, &question).await {
+                    Some(answer) => Ok(answer),
+                    // the way's own reason, as a password that is refused
+                    None => {
+                        let why = match self.parts() {
+                            Some((client, way)) => client.open(way, &Target::Ip(at), false).await.err(),
+                            None => None,
+                        };
+                        Err(why.map_or("no answer".into(), |e| e.to_string()))
+                    }
+                }
             } else {
                 remote.through(Arc::new(self.clone())).ask(&question).await
             }

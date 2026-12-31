@@ -15,9 +15,12 @@ use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
 
+mod accept;
+pub use accept::{Request, Users};
+
 const TAG: usize = 16;
 /// sing-vmess's WriteChunkSize: its reader takes chunks up to 16 KiB
-const CHUNK: usize = 15000;
+pub(crate) const CHUNK: usize = 15000;
 /// An app's bytes sent at once at most: more chunks to a write for a connection that is busy
 pub(crate) const SEND: usize = 4 * CHUNK;
 
@@ -224,6 +227,8 @@ enum Length {
 pub(crate) struct Body {
     length: Length,
     cipher: Option<Counted>,
+    /// Xray's clients' global padding, of masked chunks alone: how much is in the one being read
+    padding: Option<usize>,
 }
 
 /// What a connection's ciphers are made of: the request's key and nonce, and its options.
@@ -234,6 +239,9 @@ struct Keys {
     security: Security,
     sealed_length: bool,
     udp: bool,
+    /// chunks with no cipher whose lengths are masked still, and the padding: a server's clients alone
+    masked: bool,
+    padding: bool,
     /// the old header's, with the byte the server answers with
     old: Option<u8>,
 }
@@ -267,36 +275,37 @@ impl Keys {
             _ => gcm(key),
         };
         if self.security == Security::None {
-            return Body { length: if self.udp { Length::Plain } else { Length::Raw }, cipher: None };
+            let length = if self.masked { Length::Masked(Box::new(Shake::new(nonce))) } else if self.udp { Length::Plain } else { Length::Raw };
+            return Body { length, cipher: None, padding: None };
         }
         let length = if self.sealed_length {
             Length::Sealed(Counted::new(aead(&kdf(&self.key, "auth_len", &[])[..16]), &self.nonce))
         } else {
             Length::Masked(Box::new(Shake::new(nonce)))
         };
-        Body { length, cipher: Some(Counted::new(aead(key), nonce)) }
+        Body { length, cipher: Some(Counted::new(aead(key), nonce)), padding: self.padding.then_some(0) }
     }
 }
 
 impl Body {
     /// The connection's bytes as they are.
     pub(crate) fn raw() -> Body {
-        Body { length: Length::Raw, cipher: None }
+        Body { length: Length::Raw, cipher: None, padding: None }
     }
 
     /// Trojan's datagrams to `address`.
     pub(crate) fn datagrams(address: Vec<u8>) -> Body {
-        Body { length: Length::Addressed(address), cipher: None }
+        Body { length: Length::Addressed(address), cipher: None, padding: None }
     }
 
     /// A datagram after its length (VLESS's).
     pub(crate) fn sized() -> Body {
-        Body { length: Length::Plain, cipher: None }
+        Body { length: Length::Plain, cipher: None, padding: None }
     }
 
     /// XUDP's datagrams to `to`, a port and an address.
     pub(crate) fn xudp(to: Vec<u8>) -> Body {
-        Body { length: Length::Xudp { to, skip: false }, cipher: None }
+        Body { length: Length::Xudp { to, skip: false }, cipher: None, padding: None }
     }
 
     /// `data` as it goes on the wire, added to `out`; empty data is the end (v2ray reads an empty
@@ -305,7 +314,11 @@ impl Body {
         if data.is_empty() && self.cipher.is_none() {
             return;
         }
-        let size = (data.len() + if self.cipher.is_some() { TAG } else { 0 }) as u16;
+        let padding = match (&mut self.length, self.padding) {
+            (Length::Masked(shake), Some(_)) => shake.next() % 64,
+            _ => 0,
+        };
+        let size = (data.len() + if self.cipher.is_some() { TAG } else { 0 }) as u16 + padding;
         match &mut self.length {
             Length::Raw => {}
             Length::Plain => out.put(&size.to_be_bytes()),
@@ -340,6 +353,9 @@ impl Body {
             let nonce = Nonce::assume_unique_for_key(c.next());
             let tag = c.cipher.seal_in_place_separate_tag(nonce, Aad::empty(), &mut out.bytes_mut()[start..]).expect("seal");
             out.put(tag.as_ref());
+        }
+        if padding > 0 {
+            out.put(&crate::noise::random_bytes(padding.into()));
         }
     }
 
@@ -391,7 +407,14 @@ impl Body {
             };
             return Ok(if prefix[5] & 1 == 1 { usize::from(u16::from_be_bytes([prefix[prefix.len() - 2], prefix[prefix.len() - 1]])) } else { 0 });
         }
-        let mask = if let Length::Masked(shake) = &mut self.length { shake.next() } else { 0 };
+        let mask = match (&mut self.length, &mut self.padding) {
+            (Length::Masked(shake), Some(padding)) => {
+                *padding = usize::from(shake.next() % 64);
+                shake.next()
+            }
+            (Length::Masked(shake), None) => shake.next(),
+            _ => 0,
+        };
         Ok(usize::from(u16::from_be_bytes([prefix[0], prefix[1]]) ^ mask))
     }
 
@@ -399,7 +422,8 @@ impl Body {
     fn open(&mut self, chunk: &mut [u8]) -> io::Result<usize> {
         let Some(c) = &mut self.cipher else { return Ok(chunk.len()) };
         let nonce = c.next();
-        Ok(open(&c.cipher, &nonce, &[], chunk)?.len())
+        let size = chunk.len().checked_sub(self.padding.unwrap_or(0)).ok_or_else(|| other("vmess: a chunk shorter than its padding"))?;
+        Ok(open(&c.cipher, &nonce, &[], &mut chunk[..size])?.len())
     }
 }
 
@@ -463,7 +487,7 @@ impl Client {
         let request_nonce: [u8; 16] = random[..16].try_into().unwrap();
         let request_key: [u8; 16] = random[16..32].try_into().unwrap();
         let (response_byte, padding) = (random[32], usize::from(random[33] % 16));
-        let keys = Keys { key: request_key, nonce: request_nonce, security: self.security, sealed_length: self.sealed_length, udp, old: self.alter.map(|_| response_byte) };
+        let keys = Keys { key: request_key, nonce: request_nonce, security: self.security, sealed_length: self.sealed_length, udp, masked: false, padding: false, old: self.alter.map(|_| response_byte) };
         let mut header = vec![1u8];
         header.extend(request_nonce);
         header.extend(request_key);
@@ -871,7 +895,7 @@ mod tests {
     /// Bytes that came before an error are not lost with it, and a chunk cut short is one.
     #[tokio::test]
     async fn an_error_after_bytes_waits_for_them() {
-        let keys = Keys { key: [7; 16], nonce: [9; 16], security: Security::Aes128Gcm, sealed_length: false, udp: false, old: None };
+        let keys = Keys { key: [7; 16], nonce: [9; 16], security: Security::Aes128Gcm, sealed_length: false, udp: false, masked: false, padding: false, old: None };
         let mut wire = Buffer::default();
         keys.body(&[7; 16], &[9; 16]).chunk(b"last words", &mut wire);
         let wire = wire.bytes().to_vec();
@@ -895,8 +919,9 @@ mod tests {
     #[tokio::test]
     async fn chunks_round_trip() {
         for security in [Security::Aes128Gcm, Security::Chacha20Poly1305, Security::None] {
-            for (sealed_length, udp) in [(false, false), (true, false), (false, true)] {
-                let keys = Keys { key: [7; 16], nonce: [9; 16], security, sealed_length, udp, old: None };
+            for (sealed_length, udp, more) in [(false, false, false), (true, false, false), (false, true, false), (false, true, true)] {
+                // masks with no cipher, padding with one: what Xray's clients ask of a server
+                let keys = Keys { key: [7; 16], nonce: [9; 16], security, sealed_length, udp, masked: more, padding: more, old: None };
                 let mut w = keys.body(&[7; 16], &[9; 16]);
                 let (mut wire, long) = (Buffer::default(), vec![3u8; 40000]);
                 w.chunk(b"hello", &mut wire);

@@ -1946,6 +1946,10 @@ export component AppWindow inherits Window {
     // the family opened and its fingerprints
     in property <string> utls-current;
     in property <string> utls-value;
+    // the User-Agent: 0 Auto, the browser's, or 1 the user's own
+    in-out property <int> utls-agent-custom;
+    in-out property <string> utls-agent;
+    in property <string> utls-agent-auto;
     in property <int> utls-used-family;
     in property <[string]> utls-families;
     in property <int> utls-family;
@@ -5254,6 +5258,25 @@ export component AppWindow inherits Window {
                     }
                 }
                 if root.section == 8: Card {
+                    title: "USER AGENT";
+                    ComboBox {
+                        model: ["Auto: the browser's in use", "Custom"];
+                        current-index <=> root.utls-agent-custom;
+                        selected => { root.settings-changed(); }
+                    }
+                    if root.utls-agent-custom == 1: HintLineEdit {
+                        text <=> root.utls-agent;
+                        hint-text: "Empty: as Auto";
+                        edited => { root.settings-changed(); }
+                    }
+                    Note {
+                        text: root.utls-agent-custom == 1 && root.utls-agent != "" ? "Yours stays, whatever browser is picked." : root.utls-agent-auto;
+                    }
+                    Note {
+                        text: "What a config's web requests say they are: WebSocket, HTTPUpgrade, gRPC, XHTTP, Naive, Argo, Meek. A config with a User-Agent of its own keeps it, and subscriptions have theirs beside their link.";
+                    }
+                }
+                if root.section == 8: Card {
                     title: "BROWSER";
                     HorizontalLayout {
                         spacing: 8px;
@@ -5543,7 +5566,7 @@ export component AppWindow inherits Window {
             }
             // beside a phone's keyboard the field comes first
             if !root.android-ui || root.height > 440px: Text {
-                text: root.android-ui ? "Paste a subscription URL, share links one per line (vless, vmess, trojan, socks, wg…), or a sing-box, Clash, WireGuard or OpenVPN config." : "A subscription link (https://… or hiddify://…), share links one per line (vless, vmess, trojan, ss, hy2, tuic, wg, ssh…), or a sing-box, Clash, WireGuard or OpenVPN config.";
+                text: root.android-ui ? "Paste a subscription URL, share links one per line (vless, vmess, trojan, socks, wg, jiyu…), or a sing-box, Clash, WireGuard or OpenVPN config." : "A subscription link (https://… or hiddify://…), share links one per line (vless, vmess, trojan, ss, hy2, tuic, wg, jiyu, ssh…), or a sing-box, Clash, WireGuard or OpenVPN config.";
                 color: Theme.muted;
                 font-size: 12px;
                 wrap: word-wrap;

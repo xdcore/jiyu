@@ -67,7 +67,7 @@ impl Http {
     /// Asks `host` for `path`: the status, and the answer.
     pub async fn ask(&self, method: &str, host: &str, path: &str, headers: &[(&str, &str)], body: Vec<u8>, within: Duration) -> io::Result<(u16, Vec<u8>)> {
         let h2 = matches!(self, Http::H2(_));
-        let mut request = http::Request::builder().method(method).uri(if h2 { format!("https://{host}{path}") } else { path.into() }).header("user-agent", crate::v2ray::USER_AGENT);
+        let mut request = http::Request::builder().method(method).uri(if h2 { format!("https://{host}{path}") } else { path.into() }).header("user-agent", &*crate::tls::user_agent());
         if !h2 {
             request = request.header("host", host);
         }

@@ -270,6 +270,10 @@ struct Shared {
     echoes: Mutex<Option<tokio::sync::mpsc::UnboundedSender<u16>>>,
     noise: Option<Noise>,
     reserved: Option<[u8; 3]>,
+    /// Jiyu Stealth over UDP: what the messages look like on the wire
+    veil: Option<Arc<jiyu_net::stealth::Veil>>,
+    /// and over TCP: frames that hide how long a handshake is
+    padded: bool,
     v6: net::V6,
     rules: Vec<Rule>,
     flow_rules: Option<flow_rules::Matcher>,
@@ -780,6 +784,11 @@ impl Shared {
         {
             message[1..4].copy_from_slice(&r);
         }
+        if let Some(veil) = &self.veil {
+            let mut packet = Vec::new();
+            veil.seal(&message, &mut packet);
+            message = packet;
+        }
         self.send_raw(&message).await.inspect_err(|e| drop(self.failed(e))).is_ok()
     }
 
@@ -811,7 +820,8 @@ impl Shared {
             Link::Stream(writer) => {
                 let mut writer = writer.lock().await;
                 if writer.is_none() {
-                    *writer = Some((self.dial_tcp().await?, tunsafe::Send::default(), Vec::new()));
+                    let framer = if self.padded { tunsafe::Send::padded() } else { tunsafe::Send::default() };
+                    *writer = Some((self.dial_tcp().await?, framer, Vec::new()));
                 }
                 let (stream, framer, frames) = writer.as_mut().unwrap();
                 frames.clear();
@@ -1203,7 +1213,7 @@ impl Shared {
 
     /// Messages from the server: decrypted into the TUN, and what WireGuard answers sent back.
     async fn receive<'a>(self: &Arc<Self>, messages: impl Iterator<Item = &'a mut [u8]>, room: &mut Arrivals) {
-        let (mut to_network, mut shaken) = (Vec::new(), false);
+        let (mut to_network, mut shaken, mut bare) = (Vec::new(), false, Vec::new());
         let mut messages = messages.peekable();
         while messages.peek().is_some() {
             {
@@ -1216,8 +1226,14 @@ impl Shared {
                     if self.reserved.is_some() && message.len() >= 4 && (1..=4).contains(&message[0]) {
                         message[1..4].fill(0);
                     }
-                    let handshake = matches!(message[0], 1 | 2);
                     let mut input: &[u8] = message;
+                    if let Some(veil) = &self.veil {
+                        if !veil.open(message, &mut bare) {
+                            continue;
+                        }
+                        input = &bare;
+                    }
+                    let handshake = matches!(input[0], 1 | 2);
                     loop {
                         let used = room.used;
                         match tunn.decapsulate(None, input, &mut room.data[used..]) {
@@ -1345,7 +1361,10 @@ impl Shared {
                         if let Some(r) = self.reserved {
                             message[1..4].copy_from_slice(&r);
                         }
-                        message.len()
+                        match &self.veil {
+                            Some(veil) => veil.shorten(message),
+                            None => message.len(),
+                        }
                     }
                     // no session yet: the packet waits in the tunnel for one
                     TunnResult::WriteToNetwork(message) => {
@@ -1765,6 +1784,8 @@ impl Running {
             echoes: Mutex::default(),
             noise: plan.noise.clone(),
             reserved: plan.reserved,
+            veil: plan.veil.clone(),
+            padded: plan.padded,
             v6,
             rules: plan.rules,
             flow_rules: plan.flow_rules,
@@ -2008,13 +2029,15 @@ impl Running {
         }
         // the first handshake now, not at the first packet
         let mut answered = true;
-        if plan.proton {
-            // a server that is filtered here is said at the connect, as on a phone; `over` waits meanwhile
+        // Proton's servers and Jiyu's own, udp or tcp
+        let waited = plan.proton || shared.veil.is_some() || shared.padded;
+        if waited {
+            // a server that is filtered here, or is of another version, is said at the connect, as on a phone; `over` waits meanwhile
             shared.reviving.store(true, Ordering::SeqCst);
             answered = shared.shake().await;
             shared.reviving.store(false, Ordering::SeqCst);
         }
-        let first = if !shared.wireguard() || plan.proton { None } else {
+        let first = if !shared.wireguard() || waited { None } else {
             let mut tunn = shared.tunn.lock().unwrap();
             let mut out = vec![0u8; 256];
             match tunn.format_handshake_initiation(&mut out, false) {
@@ -2028,7 +2051,9 @@ impl Running {
         let running = Running { stats, log, early: Mutex::new(Some(early)), name: plan.name, system_proxy: plan.system_proxy, tun: true, stop, tasks: Mutex::new(tasks), proxy, ended, ended_tx, runtime: Mutex::new(None), lanes, #[cfg(windows)] _host: host };
         if !answered {
             running.stop().await;
-            return Err(format!("Proton: {}", jiyu_net::proton::SILENT));
+            return Err(if plan.proton { format!("Proton: {}", jiyu_net::proton::SILENT) } else {
+                "the Jiyu server does not answer. This network may filter it, or it is of another version than this app: update both".into()
+            });
         }
         Ok(running)
     }

@@ -249,7 +249,7 @@ pub(crate) fn show(ui: &AppWindow, value: &Value) {
     ui.set_mhr_worker(text(&mhr["worker-url"]));
     ui.set_mhr_front(text(&mhr["front-address"]));
     ui.set_mhr_names(joined(&mhr["server-names"], "\n"));
-    crate::utls::show_page(ui, value["tls-fingerprint"].as_str().unwrap_or_default());
+    crate::utls::show_page(ui, value["tls-fingerprint"].as_str().unwrap_or_default(), value["user-agent"].as_str().unwrap_or_default());
     let tricks = &value["tls-tricks"];
     ui.set_trick_hello(flag(&tricks["enable-fragment"]));
     ui.set_trick_ech(flag(&tricks["enable-ech"]));
@@ -417,6 +417,7 @@ pub(crate) fn snapshot(ui: &AppWindow) -> Value {
     // apart: one more key overflows json!'s recursion
     let (theme, colour) = crate::look::read(ui);
     (settings["theme"], settings["colour"]) = (theme.into(), colour.into());
+    settings["user-agent"] = crate::utls::agent(ui).into();
     settings["fewer-acks"] = ui.get_inbound_fewer_acks().into();
     settings["remote-dns-only"] = ui.get_remote_only().into();
     settings["connect-on-start"] = ui.get_connect_on_start().into();

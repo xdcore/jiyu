@@ -21,6 +21,10 @@ UI in English only. Its look is the system's, dark or light and in its colour, a
 - `net/` (jiyu-net): the network code the app, the service and Android share.
 - `android/`: the arm64 app (`android/README.md`): Java `JiyuVpn` (VpnService) and `MainActivity`, the rest Rust over `net/`.
 - `proto/`: the app's and the service's gRPC, our own now: change it freely, on both sides.
+- `jiyu_serverside/`: servers for a Linux of the owner's, each a program of its own (`README.md` there): `jiyu-stealth`, `jiyu-vmess-ws`,
+  `jiyu-vmess-grpc`. No part of the app or its packages; `build.sh` there makes static files. On one TLS port `jiyu-stealth` serves all three (`Ways`),
+  by the first four bytes once TLS is off: a new protocol there needs some that no other begins with. All else there is a web server's (`net/src/site.rs`, a folder):
+  a stranger must never be able to tell a path of the users' from one that is not there, so any answer of a new way goes through `serve::http` or `serve::refuse`.
 
 ### What runs what
 
@@ -121,6 +125,9 @@ picked by `cfg` (`#[cfg_attr(windows, path = …)]`). A change to one side's fil
   in DNS over UDP (2026-12-27; `crypto.cloudflare.com` has the same key and passes): so `ech-with` combines it with Fragment (tiny
   records get through there, the SNI cut does not); the spoof, where it is on, works with either. A server that has another key by now tells it, and `v2ray.rs` takes it
   (`ech_now`). Domain fronting is no way for Argo: Cloudflare answers 403 to another site's name.
+- User-Agent (`tls::user_agent`, a static of each process, `tls::set` where `dns::set` is): a new way that sends a web request takes it from there, never one of its
+  own, as Cloudflare marks a program's (gRPC said `grpc-go` till 1.2.0) and one whose hello is another browser's. `client_hints`: Chrome's Sec-CH-UA by its version.
+  Not by it: subscriptions (`fetch::AGENTS`), Proton's API and MASQUE, whose servers want their own apps'.
 - `spoof.rs`: the SNI spoof (Settings > Spoof), a fake ClientHello, as the connection's own browser, for a name the filter lets
   through, or a web request. It is before every TLS over TCP to a server, by `Tricks::begin` in the place of `wrap`: a new way that opens
   one uses `begin`, inside `spoof::again` (or asks `spoof::failed`), as a TTL that was too high wants the connection made anew. Without it,
@@ -169,6 +176,16 @@ picked by `cfg` (`#[cfg_attr(windows, path = …)]`). A change to one side's fil
   `masque://` link: noise before every initiation, a link that is over made again by `kept`, or
   Android's `Warp::reconnect`, also after a phone's sleep, which only `boottime` sees),
   `masque.rs` (CONNECT-IP over HTTP/2 and HTTP/3; auto both at once; a rejected ECH dropped for a second try), `quic.rs`, `h3.rs`.
+- `stealth.rs`, Jiyu Stealth: WireGuard to our own server alone, a config's `stealth` (`way`: `udp`, `tcp`, `worker`; `host`), its link `jiyu://`. Its names in the app: jiyu udp, jiyu tcp.
+  UDP: `Veil`, QUIC's short header in the place of WireGuard's, 9 bytes for 16, masked by QUIC's own header protection, the receiver as well as the counter: boringtun numbers its sessions one after another, each two minutes. A change to
+  what is on the wire takes new labels in `Veil::new`, and both sides new. It keeps no state:
+  a counter's high half is always 0, as a key lives 180 s. boringtun pads no packet, so lengths tell nothing either; a handshake and a keepalive get random
+  bytes after them. The user's UDP noise goes before a handshake as WireGuard's does. TCP: TunSafe's frames, in TLS as Proton's Stealth or, by a
+  Worker, in a WebSocket; after a handshake and a keepalive a frame of zeros (`Send::padded`), which every version leaves out, never to Proton's servers. On Linux and Windows the first two run in `tunnel.rs`, the Worker's on the chain; Android has all on the chain.
+  A device's links share one key, which the server knows at one place at a time: two tunnels at once wait 15 s for each other, so the URL test
+  and Auto take those of one key one after the other (`url_test::device`).
+- `serve.rs`, `site.rs`, `vmess/accept.rs`, `WebSocket::answered` and `Gun::answered` in `v2ray.rs`: a server's side, for `jiyu_serverside` alone. They share the
+  client's code, so a mistake in both does not show between them: test against another's client (`jiyu_serverside/test.sh`: Xray's).
 - `argo.rs`, `mhr.rs` (relay, front scanner, CA, MITM server), `proton.rs` (ways, server test), `srp.rs`, `openvpn.rs`, `noise.rs`.
 - `tunsafe.rs`, Proton's TCP and Stealth on both systems: the frames; `Waiting`, the queue before the stream (small packets first, an upload
   waits 200 ms at most: by time, as a size right for ADSL cut a 100 Mbit upload to 3; with Fewer ACKs a newer bare ACK in an older one's place). A
@@ -179,7 +196,9 @@ picked by `cfg` (`#[cfg_attr(windows, path = …)]`). A change to one side's fil
   `Keep::psiphon`: its servers cap a new channel's window at 128 KB, and close one whose client half-closes). An upload is kept short of the wire, or a page beside it waits 2.3 s for 1 (100 ms, 4 Mbit up): little in the kernel
   (`roam::little_waits`), in SSH (`Keep::waiting`) and between two hops of a chain (`BETWEEN`), all three or none is of use. `entry.rs`: the signed list
   and what an entry says. A server has one port for each protocol, so a port that is picked (`ports`: OSSH and QUIC-OSSH alone have several) is a choice of
-  servers; a name is asked for only where a filter sees it (`takes_name`), as no server goes by it. `meek.rs`: SSH in requests, which the server takes one after another: through a CDN one waits there
+  servers; a name is asked for only where a filter sees it (`takes_name`), as no server goes by it. SSH offers ChaCha20 first in every protocol, as
+  Psiphon does since 2.0.42 (AES-GCM shows packets' lengths). Its LIGHT protocols (in its master since 2026-12-16) are not here: looked at on 2026-12-31, no
+  server of its list had them, and its own client had no way to get a proxy's entry. `meek.rs`: SSH in requests, which the server takes one after another: through a CDN one waits there
   while another is answered, never more, as two on their way may change places; a broken connection's are asked again from the byte that
   came (`Range`). `conduit.rs`: by a volunteer's device, which a broker finds; behind a hop with UDP too, only when
   picked (`Offer::through`, as a hard NAT). `tactics.rs`: which protocols its servers say get
@@ -210,8 +229,9 @@ picked by `cfg` (`#[cfg_attr(windows, path = …)]`). A change to one side's fil
   apps' side: no pace, no small windows), `Far` or `Careful`. Test a change with `service/tests/stack.sh`, both `apps` and `lines`, the vendored
   crate's own 428 tests from a copy with their dev-dependencies, and `stack::tests::no_packet_breaks_it` with other seeds.
 - DNS: `dns.rs`, the user's two servers, the address says the way (UDP, `tcp://`, `tls://`, `quic://`, `https://`, `h3://`, `local`, `dhcp://`), that
-  way alone, each question sent once. `fake_dns.rs`. Hosts (Settings > DNS) is a static of each process, `dns::set`, before every
-  server: `Client::ask` and `answered` look there first, `dns::system` in the place of `lookup_host`, and a chain, which leaves names to
+  way alone. Over UDP a question goes again after each 2 s of silence (RFC 1035), three times at most, in a tunnel too (`Hop::dns`), as the standard has it: without that, from 0.9.6 to 1.1.2,
+  one lost datagram was a DNS error at a connect or a fetch. `fake_dns.rs`. Hosts (Settings > DNS) is a static of each process, `dns::set`, before every
+  server: `Client::ask` and `answered` look there first, `dns::system` in the place of `lookup_host` (it asks the user's servers, and this system's only where those say nothing), and a chain, which leaves names to
   its server, sends the address of one that is there. A name is itself alone, `*.name` those under it. A new place that looks a name up
   goes by one of these. MHR takes names only, so not Hosts.
 - The switch BBR (Settings > Inbound, on by default; `congestion::set_bbr`, a static too) is how TCP sends, never how it receives: `choose`
@@ -286,6 +306,7 @@ good for an hour from its first use. Never look for it, or for a key, in Jiyu's 
   processor's fast cores, `cores.sh`: measure nothing beside them): `netns.sh`, `wg.sh`, `vmess.sh` (`PROXY=trojan` or `vless`
   against Xray; memory with `MEMORY=1`), `mhr.sh`, `chain.sh`, `openvpn.sh`, `plain.sh` (SOCKS, HTTP, Shadowsocks, the DNS
   tunnels, their resolvers over HTTPS and TLS too, and the URL test of each; `WAYS=` some, `KEEP=` a folder for the logs).
+- `jiyu_serverside/test.sh`: our own servers with the service as their client, in three namespaces; `ONLY=stealth`, `vmess` or `shared`, `NUMBERS=1` the speeds.
 - `auto.sh`: the profile Auto, three proxies of which one is dead and one dies (90 s); `THEN=` a script of yours in its network.
 - `stack.sh [apps|lines]`: `net/examples/stack.rs` on a TUN as Android's, then uploads in a tunnel over lines that delay, lose, double and
   reorder, beside the kernel's; `GO=gvisor` for sing-box's, `ONLY=` one, `RTT= RATE= LOSS=` a line. `cores.sh`'s cores.
@@ -337,6 +358,7 @@ Android's side of each is the file of the same name in `android/src/`.
 | An idle or slept-through tunnel made again, noise before every handshake | `net/src/warp_link.rs`, `service/src/wg/tunnel.rs` |
 | Chain (Settings > Chain): hops (Psiphon, Tor, WARP, Proton, Argo, Config; the unblocker also Fragment), built-ins WARP, Psiphon, Tor, Proton, MHR, Fragment, DNSTT, Argo | `net/src/chain.rs`; `src/store.rs` `Chain` (the Config hop is the config picked last under Mine), `src/argo.rs` `BUILTINS` |
 | Fingerprint for every handshake: Chrome 114 to 155, Firefox 102 to 148; Auto is this system's browser; a name gone since is Auto | `net/src/tls.rs`, `src/utls.rs` (the page, both apps) |
+| User-Agent of every config's web requests: the fingerprint's browser's, or the user's own; a subscription's is another | `net/src/tls.rs` `user_agent`, `src/utls.rs` |
 | Psiphon: options (region, protocol, its port, the SNI), servers by country and protocol (rows as Proton's), tests, IPs of the user's for the CDN, the scan of a CDN | `net/src/psiphon.rs`, `src/psiphon.rs`; `src/countries.rs`, `src/edges.rs` (both apps) |
 | Tor: the kind of bridge, bridges of the user's, new ones from its service, the exit's country | `net/src/tor.rs`, `src/tor.rs` (the page, both apps) |
 | Proton VPN: SRP login, CAPTCHA, 2FA, server list (cached) with loads and scores (`apply_status`, after ProtonVPN/proton-vpn-binary-status), Test, Smart location, WireGuard UDP/TCP/TLS, secrets sealed (Android Keystore); on Android a new login speaks as Proton's Android app with the phone's real details and can make a guest account, desktops stay its Windows app | `src/proton.rs` (account in its own owner-only `proton.json`), `src/proton_api.rs`, `src/captcha.rs` (WebKitGTK's window in a process of its own), `net/src/proton.rs` |

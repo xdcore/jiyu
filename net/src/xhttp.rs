@@ -6,7 +6,7 @@
 use crate::h3;
 use crate::pool::{self, Buffer};
 use crate::sealed::between;
-use crate::v2ray::{Outbound, Stream, USER_AGENT, h2_connect, reserve};
+use crate::v2ray::{Outbound, Stream, h2_connect, reserve};
 use bytes::{Buf, Bytes};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde_json::Value;
@@ -295,26 +295,24 @@ impl Config {
     /// A request of `session`'s: the `seq`th POST, or one whose body is our stream.
     fn request(&self, method: &str, session: &str, seq: Option<u64>, streams: bool) -> Request {
         let mut r = Request { method: method.into(), path: self.path.clone(), query: self.query.clone(), headers: Vec::new(), cookies: Vec::new() };
-        // Xray's, a fetch of Chrome's
-        let ours = [
-            ("User-Agent", USER_AGENT),
-            ("Sec-CH-UA", "\"Not(A:Brand\";v=\"8\", \"Chromium\";v=\"144\", \"Google Chrome\";v=\"144\""),
-            ("Sec-CH-UA-Mobile", "?0"),
-            ("Sec-CH-UA-Platform", "\"Windows\""),
+        // Xray's, a fetch of a browser's
+        let agent = crate::tls::user_agent();
+        let hints = crate::tls::client_hints(&agent);
+        let ours = [("User-Agent", &*agent)].into_iter().chain(hints.iter().map(|h| (h.0, &*h.1))).chain([
             ("DNT", "1"),
             ("Accept-Language", "en-US,en;q=0.9"),
             ("Sec-Fetch-Mode", "cors"),
             ("Sec-Fetch-Dest", "empty"),
             ("Sec-Fetch-Site", "same-origin"),
-            ("Priority", "u=1, i"),
+            ("Priority", if hints.is_empty() { "u=4" } else { "u=1, i" }),
             ("Cache-Control", "no-cache"),
             ("Pragma", "no-cache"),
             ("Accept", "*/*"),
-        ];
+        ]);
         let given = |name: &str| self.headers.iter().any(|h| h.0.eq_ignore_ascii_case(name));
         // with a User-Agent of the config's own, none of a browser it may not be
         let browser = !given("user-agent") && self.padding.is_some();
-        r.headers.extend(ours.iter().filter(|h| browser && !given(h.0)).map(|h| (h.0.to_string(), h.1.to_string())));
+        r.headers.extend(ours.filter(|h| browser && !given(h.0)).map(|h| (h.0.to_string(), h.1.to_string())));
         r.headers.extend(self.headers.iter().cloned());
         if let Some(p) = &self.padding {
             let padding = padding(pick(p.length) as usize, p.tokenish);

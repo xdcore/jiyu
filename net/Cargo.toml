@@ -1,6 +1,6 @@
 [package]
 name = "jiyu-net"
-version = "1.1.2"
+version = "1.2.0"
 authors = ["XD", "Claude"]
 edition = "2024"
 
@@ -39,6 +39,8 @@ ruzstd = "0.9"
 hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio", "server"] }
 http = "1"
+# a server's Date (src/serve.rs), as hyper writes its own
+httpdate = "1"
 http-body-util = "0.1"
 bytes = "1"
 h2 = "0.4"

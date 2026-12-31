@@ -178,7 +178,7 @@ async fn http(target: &str, live: Option<Dial>, ways: Ways, settings: &Value, da
     let url = if target.contains("://") { target.to_string() } else { format!("https://{target}") };
     let (uri, host, port) = crate::https::web_target(&url)?;
     let hello = crate::tls::hello(settings["tls-fingerprint"].as_str().unwrap_or(""));
-    let headers = [("user-agent", "Mozilla/5.0".to_string()), ("accept", "*/*".to_string())];
+    let headers = [("user-agent", crate::tls::user_agent().to_string()), ("accept", "*/*".to_string())];
     let (began, mut at) = (Instant::now(), String::new());
     let (status, names, body) = match live {
         Some(dial) => {
