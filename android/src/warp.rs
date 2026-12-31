@@ -278,7 +278,7 @@ fn mtu(settings: &Value, link: &Packets, or: u16) -> Result<u16, String> {
 async fn open(settings: &Value, masque: bool, store: &mut Store) -> Result<Packets, String> {
     if settings["builtin-profile"] == "proton" {
         return tokio::time::timeout(Duration::from_secs(75), warp_link::open_proton(settings))
-            .await.map_err(|_| "Proton: no tunnel within 75 seconds.")?;
+            .await.map_err(|_| format!("Proton: {}", jiyu_net::proton::SILENT))?;
     }
     tokio::time::timeout(Duration::from_secs(75), warp_link::open_packets(settings, masque, store))
         .await.map_err(|_| "WARP: no tunnel within 75 seconds.")?

@@ -4106,11 +4106,12 @@ export component AppWindow inherits Window {
                         text: root.proton-saved-note;
                     }
                 }
-                if root.section == 12 && root.android-ui && root.android-proton-ready: Card {
+                // signed out too: the login itself goes by this route
+                if root.section == 12 && (!root.android-ui || root.android-proton-ready): Card {
                     Field {
                         label: "Fetch route";
                         ComboBox {
-                            model: root.android-proton-route-labels;
+                            model: root.android-ui ? root.android-proton-route-labels : root.route-labels;
                             current-index <=> root.proton-route;
                             enabled: !root.proton-busy && !root.proton-captcha;
                             selected => { root.settings-changed(); }
@@ -4249,17 +4250,6 @@ export component AppWindow inherits Window {
                             text <=> root.proton-server-name;
                             hint-text: "Auto: Proton's name for each server";
                             edited => { root.settings-changed(); }
-                        }
-                    }
-                    if !root.android-ui: Field {
-                        label: "Fetch route";
-                        ComboBox {
-                            model: root.route-labels;
-                            current-index <=> root.proton-route;
-                            selected => { root.settings-changed(); }
-                        }
-                        Note {
-                            text: root.proton-route-note;
                         }
                     }
                 }

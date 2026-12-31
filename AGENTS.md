@@ -90,6 +90,7 @@ picked by `cfg` (`#[cfg_attr(windows, path = …)]`). A change to one side's fil
   A tunnel that is over (three initiations unanswered, its socket failed, the computer slept through the session's life) is made again as a
   phone's is (`over`, `shake`; warp_link's `TRIES`, `SHAKE`, `slept`): each time a new socket, on it the noise and a handshake a second for 6 s,
   after 1, 2, 4... 30 s. Another network took 88 s before, 1.3 s now. Test: `ONLY=ends wg.sh`.
+  Proton's first handshake is waited for at the connect (`proton::SILENT`, the chain's and Android's words too): else a filtered server says "Connected".
 - `proxy.rs`: Jiyu TUN's TCP and UDP carried connection by connection: VMess, Trojan, VLESS, Argo, Fragment and chains (which
   every other config is); the DNS through the proxy too.
 - `lanes.rs`: one thread, and another only once those there are full, given up again after: up to three for VMess, Trojan, VLESS

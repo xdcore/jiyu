@@ -2007,7 +2007,14 @@ impl Running {
             }));
         }
         // the first handshake now, not at the first packet
-        let first = if !shared.wireguard() { None } else {
+        let mut answered = true;
+        if plan.proton {
+            // a server that is filtered here is said at the connect, as on a phone; `over` waits meanwhile
+            shared.reviving.store(true, Ordering::SeqCst);
+            answered = shared.shake().await;
+            shared.reviving.store(false, Ordering::SeqCst);
+        }
+        let first = if !shared.wireguard() || plan.proton { None } else {
             let mut tunn = shared.tunn.lock().unwrap();
             let mut out = vec![0u8; 256];
             match tunn.format_handshake_initiation(&mut out, false) {
@@ -2018,7 +2025,12 @@ impl Running {
         if let Some(message) = first {
             shared.send_wg(message).await;
         }
-        Ok(Running { stats, log, early: Mutex::new(Some(early)), name: plan.name, system_proxy: plan.system_proxy, tun: true, stop, tasks: Mutex::new(tasks), proxy, ended, ended_tx, runtime: Mutex::new(None), lanes, #[cfg(windows)] _host: host })
+        let running = Running { stats, log, early: Mutex::new(Some(early)), name: plan.name, system_proxy: plan.system_proxy, tun: true, stop, tasks: Mutex::new(tasks), proxy, ended, ended_tx, runtime: Mutex::new(None), lanes, #[cfg(windows)] _host: host };
+        if !answered {
+            running.stop().await;
+            return Err(format!("Proton: {}", jiyu_net::proton::SILENT));
+        }
+        Ok(running)
     }
 
     /// Stops the engine and undoes its routing.

@@ -320,6 +320,13 @@ EOF
 fi
 
 if [ -z "${ONLY:-}" ] || [ "$ONLY" = ends ]; then
+  echo "--- Proton over UDP: a server that answers, then one that a filter drops"
+  proton_udp="{\"enable-tun\":true,\"chain-status\":\"off\",\"remote-dns-address\":\"udp://203.0.113.53\",\"builtin-profile\":\"proton\",\"proton\":{\"private-key\":\"$client_key\",\"protocol\":\"wireguard-udp\",\"udp-port\":51820,\"servers\":[{\"public-key\":\"$server_pub\",\"udp-ip\":\"10.99.0.1\"}]}}"
+  export CONFIG='{}' SETTINGS="$proton_udp"
+  $probe start
+  check "web through Proton's UDP" '[ "$(curl -s -m 5 http://203.0.113.80:8080/hello)" = hello ]'
+  $probe stop
+
   echo "--- a rebind after unanswered handshakes"
   $S nft -f - <<'EOF'
 table inet lost {
@@ -329,6 +336,9 @@ table inet lost {
 	}
 }
 EOF
+  export said="$($probe start || true)"
+  check "a silent Proton server fails the connect, and why" 'echo "$said" | grep -q "failed: Proton: the server does not answer. This network may filter"'
+  check "nothing of it stays" '! ip link show tun-jiyu'
   export SETTINGS='{"enable-tun":true,"remote-dns-address":"udp://203.0.113.53","wireguard-noise":{"level":"dht"}}' CONFIG="{\"endpoints\":[{\"type\":\"wireguard\",\"tag\":\"wg\",\"address\":[\"10.8.0.2/32\"],\"private_key\":\"$client_key\",\"peers\":[{\"address\":\"10.99.0.1\",\"port\":51820,\"public_key\":\"$server_pub\"}]}]}"
   $probe start
   sleep 17

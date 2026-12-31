@@ -33,8 +33,8 @@ pub const FIELDS: [(&str, &str, &str); 12] = [
 ];
 pub const OUTBOUNDS: [(&str, &str); 3] = [("proxy", "Proxy"), ("direct", "Direct"), ("block", "Block")];
 pub const NETWORKS: [(&str, &str); 3] = [("all", "All"), ("tcp", "TCP"), ("udp", "UDP")];
-pub const PROTOCOLS: [(&str, &str); 6] =
-    [("tls", "TLS"), ("http", "HTTP"), ("quic", "QUIC"), ("stun", "STUN"), ("dns", "DNS"), ("bittorrent", "BitTorrent")];
+pub const PROTOCOLS: [(&str, &str); 7] =
+    [("tls", "TLS"), ("http", "HTTP"), ("quic", "QUIC"), ("stun", "STUN"), ("dns", "DNS"), ("ssh", "SSH"), ("bittorrent", "BitTorrent")];
 
 /// A routing rule: what it matches, and where what matches goes.
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]

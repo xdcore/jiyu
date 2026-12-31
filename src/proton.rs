@@ -618,18 +618,21 @@ async fn renew_certificate(shared: &Shared, settings: &Settings) {
 /// The Proton profile's options for the core (HiddifyOptions.proton), its certificate renewed first when
 /// due; the message for the user when it cannot connect.
 pub async fn connection_options(shared: &Shared, settings: &Settings) -> Result<Value, String> {
-    const PICK: &str = "Proton: sign in and pick a server in Settings > Proton";
     {
         let st = shared.lock().unwrap();
-        if !st.account.signed_in() || st.account.server.is_empty() {
-            return Err(PICK.into());
+        if !st.account.signed_in() {
+            return Err("Proton: sign in first, in Settings > Proton".into());
+        }
+        if st.account.server.is_empty() {
+            return Err("Proton: pick a server in Settings > Proton".into());
         }
     }
     renew_certificate(shared, settings).await;
     let mut st = shared.lock().unwrap();
     if st.account.certificate_expiration <= now() {
-        let why = if st.error.is_empty() { String::new() } else { format!(": {}", st.error) };
-        return Err(format!("Proton: the connection certificate could not be renewed{why}"));
+        // signed out by now: the session is over, which the error says
+        let hint = if st.account.signed_in() { ". This network may filter Proton's API: try another Fetch route in Settings > Proton" } else { "" };
+        return Err(format!("Proton: the connection certificate could not be renewed: {}{hint}", st.error.trim_end_matches('.')));
     }
     st.read_cache();
     let protocol = settings.proton.protocol.as_str();
@@ -645,7 +648,7 @@ pub async fn connection_options(shared: &Shared, settings: &Settings) -> Result<
         let peer = picked.and_then(|s| st.peer_of(s, protocol).map(|p| server_options(s, p))).or_else(|| st.account.server_peer.clone());
         match peer {
             Some(peer) if peer.as_object().is_some_and(|o| !o.is_empty()) => vec![peer],
-            _ => return Err(PICK.into()),
+            _ => return Err(format!("Proton: {}", jiyu_net::proton::GONE)),
         }
     };
     Ok(st.profile_options(settings, servers))

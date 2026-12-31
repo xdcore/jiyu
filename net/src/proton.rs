@@ -35,6 +35,11 @@ pub struct Peer {
     pub tricks: crate::fragment::Tricks,
 }
 
+/// What a connect says, after "Proton: ", of a server that no handshake got an answer from
+pub const SILENT: &str = "the server does not answer. This network may filter its address: try another server or protocol in Settings > Proton";
+/// and of a picked one that the list or the protocol does not have
+pub const GONE: &str = "the picked server is no longer listed, or lacks this protocol: pick another server or protocol in Settings > Proton";
+
 /// Proton's UDP ports (the Windows app's, 443 left out)
 const UDP_PORTS: [u16; 5] = [88, 1224, 51820, 500, 4500];
 
@@ -58,7 +63,7 @@ pub fn ways(s: &Value) -> Result<Vec<(usize, Peer)>, String> {
     let p = s.get("proton").cloned().unwrap_or(Value::Null);
     let servers: Vec<&Value> = p.get("servers").and_then(Value::as_array).map(|a| a.iter().collect()).unwrap_or_default();
     if servers.is_empty() {
-        return Err("Proton: sign in and pick a server in Settings > Proton".into());
+        return Err(format!("Proton: {GONE}"));
     }
     let protocol = str_of(&p, "protocol");
     let fingerprint = str_of(s, "tls-fingerprint");

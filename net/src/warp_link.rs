@@ -526,8 +526,8 @@ pub(crate) async fn proton_via(settings:&Value,hop:&Hop)->Result<Link,String>{
         };
         match tokio::time::timeout(Duration::from_secs(7), attempt).await {
             Ok(Ok(link)) => return Ok(link),
-            Ok(Err(e)) => error = e,
-            Err(_) => error = "WireGuard handshake timed out.".into(),
+            Ok(Err(e)) => error = format!("{} ({})", proton::SILENT, e.trim_end_matches('.')),
+            Err(_) => error = proton::SILENT.into(),
         }
     }
     Err(format!("Proton: {error}"))

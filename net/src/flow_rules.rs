@@ -234,7 +234,7 @@ impl Matcher {
             && (data.len() < 5
                 || (data[0] == 22
                     && data.len() < 5 + u16::from_be_bytes([data[3], data[4]]) as usize)
-                || (data[0].is_ascii_uppercase()
+                || (data[0].is_ascii_uppercase() && !data.starts_with(b"SSH-")
                     && !data.windows(4).any(|s| s == b"\r\n\r\n")))
         {
             return Action::NeedData;
@@ -304,6 +304,9 @@ pub fn sniff(tcp: bool, b: &[u8]) -> (&'static str, Option<&str>) {
     if tcp {
         if b.starts_with(&[22, 3]) {
             return ("tls", sni(b));
+        }
+        if b.starts_with(b"SSH-") {
+            return ("ssh", None);
         }
         if b.starts_with(b"\x13BitTorrent protocol") {
             return ("bittorrent", None);
@@ -400,6 +403,19 @@ mod tests {
         assert_eq!([ping("8.8.8.8", ""), ping("203.0.113.9", ""), ping("192.0.2.9", ""), ping("8.8.8.8", "a.ir")], [Action::Proxy, Action::Block, Action::Direct, Action::Direct]);
         let addr = "8.8.8.8:9".parse().unwrap();
         assert_eq!(matcher.action(false, addr, addr, "", Owner::default(), &[], false, true), Action::Direct, "UDP goes by its own");
+    }
+
+    /// An app's SSH, on any port, known by its first line with no wait for more; Psiphon's, obfuscated, is not taken for it.
+    #[test]
+    fn ssh_is_known_by_its_first_line() {
+        let settings = json!({"route-rule": {"rules": [{"enabled": true, "outbound": "direct", "protocol": ["ssh"]}]}});
+        let matcher = Matcher::new(&settings, &HashMap::new(), false).unwrap();
+        let action = |tcp, port, data: &[u8], done| {
+            matcher.action(tcp, "10.0.0.1:3000".parse().unwrap(), ([192, 0, 2, 1], port).into(), "", Owner::default(), data, false, done)
+        };
+        assert_eq!([action(true, 22, b"SSH-2.0-OpenSSH_9.6\r\n", false), action(true, 2222, b"SSH-2.0-x", false)], [Action::Direct; 2]);
+        assert_eq!([action(true, 22, b"", false), action(true, 80, b"SEARCH / HTTP/1.1\r\n", false)], [Action::NeedData; 2]);
+        assert_eq!([action(true, 22, &[0x9c, 0x41, 7, 0xe2, 0x10, 3], false), action(true, 22, b"", true), action(false, 22, b"SSH-2.0-x", true)], [Action::Proxy; 3]);
     }
 
     #[test]
