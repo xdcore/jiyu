@@ -16,7 +16,7 @@ tor-geoip = { path = "vendor/tor-geoip" }
 
 [package]
 name = "jiyu"
-version = "1.1.1"
+version = "1.1.2"
 authors = ["XD", "Claude"]
 edition = "2024"
 
@@ -42,6 +42,8 @@ getrandom = "0.3"
 # Proton's test and API, in Rust (net/src/proton.rs, src/proton_api.rs)
 jiyu-net = { path = "net" }
 btls-sys = "0.5.6"
+# the time zone's name, which Proton's own apps send (Slint has it on Linux already)
+iana-time-zone = "0.1"
 
 [target.'cfg(unix)'.dependencies]
 # dlopen for the CAPTCHA window (src/captcha.rs)

@@ -131,6 +131,10 @@ impl Client {
             ("x-pm-locale", "en-US".into()),
             ("user-agent", USER_AGENT.into()),
         ];
+        #[cfg(not(target_os = "android"))]
+        if let Ok(zone) = iana_time_zone::get_timezone() {
+            headers.push(("x-pm-timezone", zone));
+        }
         if !self.device.is_empty() {
             headers = vec![
                 ("x-pm-appversion", "android-vpn@5.22.38.0+apk".into()),
@@ -189,6 +193,7 @@ impl Client {
             .map_err(|_| Error::Other(format!("proton: HTTP {status}: {}", String::from_utf8_lossy(&data[..data.len().min(200)]))))?;
         let code = int(&base, "Code") as i32;
         if code != 1000 && code != 1001 {
+            eprintln!("proton: {method} {path}: HTTP {status}, code {code}");
             let details = field(&base, "Details");
             let token = text(details, "HumanVerificationToken");
             let methods = field(details, "HumanVerificationMethods").as_array().cloned().unwrap_or_default();
@@ -628,11 +633,14 @@ mod tests {
     }
 
     /// `cargo test -p jiyu -- --ignored`: Proton's real modulus and signature through the SRP, for a
-    /// name with no account (Proton answers for any); no login is sent
+    /// name with no account (Proton answers for any); no login is sent. `ROUTE=` a fetch route
+    #[cfg(not(target_os = "android"))]
     #[tokio::test]
     #[ignore]
     async fn proton_signs_the_modulus_srp_reads() {
-        let mut client = Client::new(None, Way { hello: jiyu_net::tls::hello("chrome"), settings: Value::Null, mode: String::new() });
+        let mut settings = Settings::default();
+        settings.proton.fetch_route = std::env::var("ROUTE").unwrap_or_default();
+        let mut client = Client::new(None, way(&settings).unwrap());
         let unauth = client.call("POST", "auth/v4/sessions", None, &[]).await.unwrap_or_else(|e| panic!("{:?}", e.shown()));
         client.take_tokens(&unauth);
         let info = client.call("POST", "auth/v4/info", Some(r#"{"Username":"jiyu-srp-check","Intent":"Proton"}"#.into()), &[]).await;
