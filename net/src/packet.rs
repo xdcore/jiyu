@@ -180,6 +180,10 @@ pub struct Change {
     /// taken off its timestamp, in ms
     pub stamp: u32,
     pub push: bool,
+    /// it says that the connection is over (RST)
+    pub reset: bool,
+    /// it has no window
+    pub shut: bool,
 }
 
 /// `sample`, a packet of the kernel's own with no data (IPv4, TCP), with these changes and `data`: all else in it is as in
@@ -195,7 +199,10 @@ pub fn forged(sample: &[u8], change: Change, data: &[u8]) -> Option<Vec<u8>> {
     tcp[4..8].copy_from_slice(&seq.to_be_bytes());
     let ack = change.ack.map_or(0, |older| word(tcp, 8).wrapping_sub(older));
     tcp[8..12].copy_from_slice(&ack.to_be_bytes());
-    tcp[13] = if change.ack.is_some() { 0x10 } else { 0 } | if change.push { 8 } else { 0 };
+    tcp[13] = if change.ack.is_some() { 0x10 } else { 0 } | if change.push { 8 } else { 0 } | if change.reset { 4 } else { 0 };
+    if change.shut {
+        tcp[14..16].fill(0);
+    }
     let mut option = 20;
     while option < size {
         match tcp[option] {
@@ -395,7 +402,7 @@ mod tests {
         for word in [0x9c40_01bbu32, 1000, 5000, 0x8010_003f, 0, 0x0101_080a, 7000, 9000] {
             sample.extend(word.to_be_bytes());
         }
-        let same = Change { ttl: 64, seq: 1, ack: Some(0), stamp: 0, push: true };
+        let same = Change { ttl: 64, seq: 1, ack: Some(0), stamp: 0, push: true, reset: false, shut: false };
         let of = |change, data: &[u8]| {
             let made = forged(&sample, change, data).unwrap();
             // the checksum is right, and the change is all there is
@@ -407,6 +414,8 @@ mod tests {
         };
         assert_eq!(of(same, b"odd").0, [8, 27, 33], "the TTL, the number, PSH");
         assert_eq!(of(Change { stamp: 1200, push: false, ..same }, b"").0, [8, 27, 46, 47]);
+        let (changed, over) = of(Change { push: false, reset: true, shut: true, ..same }, b"odd");
+        assert_eq!((changed, &over[33..36]), (vec![8, 27, 33, 35], &[0x14, 0, 0][..]), "RST and ACK, no window");
         let (_, old) = of(Change { ack: Some(66_000), ..same }, b"even");
         assert_eq!(old[28..32], 5000u32.wrapping_sub(66_000).to_be_bytes());
         let (_, none) = of(Change { ack: None, ..same }, b"even");

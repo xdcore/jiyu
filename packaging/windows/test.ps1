@@ -166,7 +166,7 @@ foreach ($site in 'www.wikipedia.org', 'github.com', 'www.google.com') {
   & .\test-net.exe --ignored --nocapture --exact spoof::tests::live 2>&1 | Select-String 'let through|panicked' | ForEach-Object { "$_" }
 }
 Remove-Item Env:WAYS, Env:SITE
-foreach ($mode in 'seq', 'ttl', 'timestamp', 'ack', 'no-ack') {
+foreach ($mode in 'seq', 'ttl', 'timestamp', 'ack', 'no-ack', 'ghost') {
   Check "the spoof by $mode ends no connection" ((Get-Content spoof.log | Out-String) -match "(?m)^$mode\d*\s+a fake name let through\s+1[12] of 12")
 }
 
@@ -181,7 +181,7 @@ $parts | Select-Object -First 25 | ForEach-Object { "$_" }
 $mac = (Get-NetAdapter -InterfaceIndex (Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Where-Object InterfaceAlias -ne 'Jiyu' | Select-Object -First 1).ifIndex).MacAddress
 $id = $parts | Select-String "^\s*(\d+)\s+$mac" | ForEach-Object { $_.Matches[0].Groups[1].Value }
 if ($id) {
-  foreach ($mode in 'seq-http', 'ttl-http', 'timestamp-http', 'ack-http', 'no-ack-http') {
+  foreach ($mode in 'seq-http', 'ttl-http', 'timestamp-http', 'ack-http', 'no-ack-http', 'ghost-http') {
     pktmon start --capture --pkt-size 0 --comp $id --file-name wire.etl | Out-Null
     $env:WAYS = $mode
     & "$home_\jiyu.exe" --ignored --nocapture --exact spoof::tests::live 2>&1 | Select-String 'let through|panicked' | ForEach-Object { "$_" }

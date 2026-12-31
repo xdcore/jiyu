@@ -2,6 +2,8 @@
 //! once the connection is made and before its own ClientHello, the filter sees another for a name it lets through, a browser's
 //! as the connection's own is, which the server never takes. Why it does not is the mode:
 //! - seq (after patterniha's SNI-Spoofing): its bytes come before the connection's first, which the server has passed.
+//! - ghost (after mado3ein's SNiBypass): seq's in one packet that also ends the connection (RST), for a filter that stops reading
+//!   there; then, after a ClientHello, TLS's own word that it is over.
 //! - timestamp: it was sent, by its timestamp, long before the connection's last packet.
 //! - ack: what it acknowledges is older than any window.
 //! - no-ack: it has no ACK flag, which every packet of a connection has.
@@ -70,7 +72,7 @@ const PAUSE: Duration = Duration::from_secs(600);
 pub const DOMAIN: &str = "chatgpt.com";
 
 /// The modes of Settings > Spoof as they are stored.
-pub const MODES: [&str; 5] = ["seq", "ttl", "timestamp", "ack", "no-ack"];
+pub const MODES: [&str; 6] = ["seq", "ttl", "timestamp", "ack", "no-ack", "ghost"];
 
 /// Why the server does not take the fake ClientHello.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -85,6 +87,8 @@ enum Mode {
     Ack,
     /// it has no ACK flag, which every packet of a connection has (RFC 9293)
     NoAck,
+    /// as Seq, and a RST counts by its number too (RFC 5961)
+    Ghost,
 }
 
 /// The ttl mode's TTL.
@@ -137,6 +141,7 @@ impl Spoof {
             "timestamp" => Mode::Timestamp,
             "ack" => Mode::Ack,
             "no-ack" => Mode::NoAck,
+            "ghost" => Mode::Ghost,
             _ => Mode::Seq,
         };
         let ttl = match text("ttl") {
@@ -357,21 +362,29 @@ async fn dropped(socket: &TcpStream, (from, to): (SocketAddrV4, SocketAddrV4), s
         RAW.lock().unwrap().insert(key.clone(), Raw { at: boottime(), ..raw });
     };
     let info = Info::of(socket)?;
-    let mut change = Change { ttl: socket.ttl()? as u8, seq: 1, ack: Some(0), stamp: 0, push: false };
+    let rst = spoof.mode == Mode::Ghost;
+    let mut change = Change { ttl: socket.ttl()? as u8, seq: 1, ack: Some(0), stamp: 0, push: false, reset: rst, shut: rst };
     // all but seq's has the numbers of the real ClientHello's bytes: over its whole first packet, as the ttl way's, for a
     // filter that skips what it had
-    let length = if spoof.mode == Mode::Seq { 0 } else { info.mss() };
-    let fake = if spoof.http { request(&spoof.name, length)? } else { fake(&spoof.name, hello, info.mss(), &[usize::MAX])? };
+    let length = if spoof.mode == Mode::Seq || rst { 0 } else { info.mss() };
+    let fake = if spoof.http { request(&spoof.name, length)? } else { fake(&spoof.name, hello, info.mss(), &[if rst { info.mss() } else { usize::MAX }])? };
     match spoof.mode {
         Mode::Timestamp if !info.stamped() => return Ok(None),
         // from before the connection's first packet, by no more than one that was late on its way
         Mode::Timestamp => change.stamp = (2 * info.rtt().0 + SECOND).as_millis() as u32,
         Mode::Ack => change.ack = Some(PAST.max(info.takes() + 1)),
         Mode::NoAck => change.ack = None,
-        Mode::Seq | Mode::Ttl => change.seq = 1u32.wrapping_sub(fake.len() as u32),
+        Mode::Seq | Mode::Ghost | Mode::Ttl => change.seq = 1u32.wrapping_sub(fake.len() as u32),
     }
     let Ok(raw) = raw(socket, from, to) else { return Ok(None) };
     let parts: Vec<&[u8]> = fake.chunks(info.mss()).collect();
+    // what follows a RST with a ClientHello; the connection does without it
+    let close_notify = async || {
+        if rst && !spoof.http && let Ok(samples) = samples(socket, from, to, 1).await {
+            let packet = crate::packet::forged(&samples[0], Change { push: true, reset: false, ..change }, &[21, 3, 3, 0, 2, 1, 0]);
+            let _ = packet.map(|packet| out(&raw, packet));
+        }
+    };
     let mut went = false;
     // one that is lost is sent again
     for _ in 0..2 {
@@ -385,7 +398,7 @@ async fn dropped(socket: &TcpStream, (from, to): (SocketAddrV4, SocketAddrV4), s
             return Ok(None);
         }
         for (i, (part, sample)) in parts.iter().zip(samples).enumerate() {
-            let change = Change { seq: change.seq.wrapping_add((i * info.mss()) as u32), push: i + 1 == parts.len(), ..change };
+            let change = Change { seq: change.seq.wrapping_add((i * info.mss()) as u32), push: i + 1 == parts.len() && !rst, ..change };
             let packet = crate::packet::forged(&sample, change, part).ok_or_else(|| other("not the kernel's packet"))?;
             if let Err(e) = out(&raw, packet) {
                 if !went {
@@ -413,6 +426,7 @@ async fn dropped(socket: &TcpStream, (from, to): (SocketAddrV4, SocketAddrV4), s
                 if known.resets > 0 {
                     learned(Raw { resets: 0, ..known });
                 }
+                close_notify().await;
                 return Ok(Some(Stage::Over));
             }
         }
@@ -420,6 +434,7 @@ async fn dropped(socket: &TcpStream, (from, to): (SocketAddrV4, SocketAddrV4), s
     if !silent {
         learned(Raw { silent: true, resets: 0, ..known });
     }
+    close_notify().await;
     // some servers do not answer: sent twice, and the time one takes to get there
     tokio::time::sleep((info.rtt().0 / 2).clamp(5 * MS, 200 * MS)).await;
     Ok(Some(if spoof.mode == Mode::NoAck { Stage::Over } else { Stage::Unheard(key) }))
@@ -1131,9 +1146,9 @@ mod tests {
         let seq = of(json!({"enabled": true, "mode": "seq", "less": 1, "ttl": "99"})).unwrap().unwrap();
         assert_eq!((seq.ttl, seq.uncounted().ttl), (Ttl::Before(1), Ttl::From(USUAL)));
         let modes = MODES.map(|m| of(json!({"enabled": true, "domain": "a.ir", "mode": m})).unwrap().unwrap().mode);
-        assert_eq!(modes, [Mode::Seq, Mode::Ttl, Mode::Timestamp, Mode::Ack, Mode::NoAck]);
+        assert_eq!(modes, [Mode::Seq, Mode::Ttl, Mode::Timestamp, Mode::Ack, Mode::NoAck, Mode::Ghost]);
         let http = MODES.map(|m| of(json!({"enabled": true, "domain": "a.ir", "mode": m, "http": true})).unwrap().unwrap().http);
-        assert_eq!(http, [true; 5]);
+        assert_eq!(http, [true; 6]);
         for bad in [json!({"enabled": true, "domain": "localhost"}), json!({"enabled": true, "domain": "1.1.1.1"}), json!({"enabled": true, "domain": "a..b"}), json!({"enabled": true, "mode": "ttl", "ttl": "0"}), json!({"enabled": true, "mode": "ttl", "ttl": "99"})] {
             assert!(of(bad.clone()).is_err(), "{bad}");
         }
@@ -1180,7 +1195,7 @@ mod tests {
 
     const NAME: &str = "blocked-site.example.org";
     const SERVER: &str = "10.77.4.2:443";
-    const ALL: [Mode; 5] = [Mode::Seq, Mode::Ttl, Mode::Timestamp, Mode::Ack, Mode::NoAck];
+    const ALL: [Mode; 6] = [Mode::Seq, Mode::Ttl, Mode::Timestamp, Mode::Ack, Mode::NoAck, Mode::Ghost];
 
     fn spoof(mode: Mode, name: &str, less: u8) -> Option<Spoof> {
         Some(Spoof { mode, name: name.into(), http: false, ttl: Ttl::Before(less) })
@@ -1213,8 +1228,10 @@ mod tests {
         let (off, disorder) = (json!({}), json!({"enable-fragment": true, "fragment-method": "disorder"}));
         for (what, to) in [("which says nothing to a fake packet", "10.77.5.2:443"), ("that resets for one", "10.77.6.2:443"), ("without timestamps", "10.77.7.2:443"),
             ("past a filter that blocks the fake name", "10.77.8.2:443"),
+            ("behind a home router's NAT", "10.77.9.2:443"),
             ("next to us", "10.77.1.1:443"), ("on IPv6", "[fd77::1]:443")] {
-            for mode in ALL {
+            // Linux's NAT lets neither a packet without an ACK flag by nor an old RST: the filter sees none, and blocks the name
+            for mode in ALL.into_iter().filter(|mode| !matches!(mode, Mode::NoAck | Mode::Ghost) || !what.contains("home router")) {
                 for made in [spoof(mode, "let-through.example.com", 2), http(mode, "let-through.example.com")] {
                     let mut took = vec![];
                     for n in 1..=3 {
@@ -1246,6 +1263,17 @@ mod tests {
                 println!("200 at once, {mode:?}{what}: {} ms, failed {failed:?}", began.elapsed().as_millis());
                 assert!(failed.is_empty());
             }
+        }
+    }
+
+    /// Each mode with each content, as the page stores it, under a name of its own: spoof.sh looks at what of it is on the wire.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "service/tests/spoof.sh"]
+    async fn each_mode_is_itself() {
+        for (mode, http) in MODES.into_iter().flat_map(|mode| [(mode, false), (mode, true)]) {
+            let name = format!("{mode}-{}.let-through.example.com", if http { "http" } else { "hello" });
+            let spoof = Spoof::from_settings(&json!({"spoof": {"enabled": true, "mode": mode, "domain": name, "http": http}})).unwrap().unwrap();
+            shake(SERVER, &json!({}), Some((*spoof).clone()), "chrome").await.unwrap_or_else(|e| panic!("{name}: {e}"));
         }
     }
 
@@ -1337,7 +1365,7 @@ mod tests {
         let off = json!({});
         let plain = shake(off.clone(), None, "chrome").await;
         assert!(plain.is_err(), "the filter let it through");
-        for mode in [Mode::Seq, Mode::Timestamp, Mode::Ack, Mode::NoAck] {
+        for mode in [Mode::Seq, Mode::Timestamp, Mode::Ack, Mode::NoAck, Mode::Ghost] {
             assert!(shake(off.clone(), spoof(mode, "another.example.com", 2), "chrome").await.is_err(), "{mode:?}: a fake name that is not let through");
         }
         for mode in ALL {
@@ -1359,6 +1387,7 @@ mod tests {
                 for (way, spoof) in [
                     ("seq", spoof(Mode::Seq, "let-through.example.com", 2)), ("timestamp", spoof(Mode::Timestamp, "let-through.example.com", 2)),
                     ("ack", spoof(Mode::Ack, "let-through.example.com", 2)), ("no ack", spoof(Mode::NoAck, "let-through.example.com", 2)),
+                    ("ghost", spoof(Mode::Ghost, "let-through.example.com", 2)), ("ghost, HTTP", http(Mode::Ghost, "let-through.example.com")),
                     ("ttl", spoof(Mode::Ttl, "let-through.example.com", 2)), ("ttl, one hop", spoof(Mode::Ttl, "let-through.example.com", 1)), ("ttl, a long name", spoof(Mode::Ttl, &long, 2)),
                     ("seq, HTTP", http(Mode::Seq, "let-through.example.com")), ("ttl, HTTP", http(Mode::Ttl, "let-through.example.com")), ("ttl, HTTP for a long name", http(Mode::Ttl, &long)),
                     ("timestamp, HTTP", http(Mode::Timestamp, "let-through.example.com")), ("ack, HTTP", http(Mode::Ack, "let-through.example.com")), ("no ack, HTTP", http(Mode::NoAck, "let-through.example.com")),

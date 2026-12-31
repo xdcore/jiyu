@@ -1903,13 +1903,14 @@ export component AppWindow inherits Window {
     in property <[string]> tricks-presets;
     callback tricks-preset(int);
     // Spoof: the mode as an index of Rust's list, on Android always 1, the only one without root; one hop less or two
-    property <[string]> spoof-modes: ["SEQ", "TTL", "Timestamp", "Old ACK", "No ACK flag"];
+    property <[string]> spoof-modes: ["SEQ", "TTL", "Timestamp", "Old ACK", "No ACK flag", "Ghost"];
     property <[string]> spoof-notes: [
         "The fake packet has a number the server has passed, so it drops it.",
         "The fake packet dies on the way, before the server, and is sent again as the real one. About a third of a second slower than the others.",
         "The fake packet's timestamp is from before the connection began, so the server drops it.",
         "The fake packet acknowledges what was over long ago, so the server drops it.",
         "The fake packet has no ACK flag, so the server drops it. It says nothing about it: a lost one is not noticed.",
+        "The fake packet has a number the server has passed, and says the connection is over (RST): a filter may stop reading there, and the server drops it. Some home routers hold it back, and then it does nothing.",
     ];
     in-out property <bool> spoof-on;
     in-out property <int> spoof-mode;

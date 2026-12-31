@@ -276,7 +276,7 @@ In `service/src/wg/` and the crate `net/`, which Android shares:
 - one config through another (`detour`), as many as there are
 - Argo with ECH, Settings > Fragment: the filter sees `cloudflare-ech.com`; alone, or with the ClientHello cut or a spoof before it
 - Every TLS over TCP past an SNI spoof, Settings > Spoof, on by default (a web request for `chatgpt.com`): your configs, Argo,
-  Psiphon, Proton's Stealth, MASQUE over HTTP/2 and MHR. SEQ, TTL, timestamp, old ACK or no ACK flag on Linux, TTL on Android
+  Psiphon, Proton's Stealth, MASQUE over HTTP/2 and MHR. SEQ, TTL, timestamp, old ACK, no ACK flag or Ghost on Linux, TTL on Android
 - The ClientHello in tiny records, cut in its server name, or with that cut's halves in the wrong order (Disorder), Settings > Fragment
 
 ### Auto
