@@ -579,15 +579,16 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     shortcuts_of_every_layout(&ui);
-    ui.on_copied_config({
+    ui.on_shared_config({
         let (weak, profiles) = (ui.as_weak(), profiles.clone());
-        move || {
+        move |i| {
             let p = profiles.lock().unwrap();
             let Some(item) = p.items.get(p.selected).filter(|_| p.builtin.is_empty()) else { return "".into() };
             let entries = configs::entries(&item.parsed);
-            let Some(&e) = entries.get(item.picked.min(entries.len().saturating_sub(1))) else { return item.content.as_str().into() };
-            weak.unwrap().set_message(format!("Copied {}.", configs::name(configs::get(&item.parsed, e))).into());
-            configs::shared(&item.content, &item.parsed, e).into()
+            let Some(&e) = entries.get((i.max(0) as usize).min(entries.len().saturating_sub(1))) else { return item.content.as_str().into() };
+            let (copy, said) = configs::shared(&item.content, &item.parsed, e);
+            weak.unwrap().set_message(said.into());
+            copy.into()
         }
     });
 
@@ -1504,6 +1505,7 @@ fn show_settings(ui: &AppWindow, s: &store::Settings) {
     ui.set_inbound_local_in_vpn(i.local_proxy_in_vpn);
     ui.set_inbound_bbr(i.bbr);
     ui.set_inbound_fewer_acks(i.fewer_acks);
+    ui.set_inbound_smooth_upload(i.smooth_upload);
     ui.set_inbound_local_auth(i.local_proxy_auth);
     ui.set_inbound_secret(i.secret.as_str().into());
     ui.set_inbound_lan(i.lan_sharing);
@@ -1613,6 +1615,7 @@ fn read_settings(ui: &AppWindow, s: &mut store::Settings) {
     i.local_proxy_in_vpn = ui.get_inbound_local_in_vpn();
     i.bbr = ui.get_inbound_bbr();
     i.fewer_acks = ui.get_inbound_fewer_acks();
+    i.smooth_upload = ui.get_inbound_smooth_upload();
     i.local_proxy_auth = ui.get_inbound_local_auth();
     let secret = ui.get_inbound_secret();
     if secret.trim().is_empty() || secret.trim().chars().count() >= 4 {

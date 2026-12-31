@@ -38,12 +38,12 @@ const WINDOW: u32 = 8 << 20;
 /// The longest message sent; any peer takes one of 64 KB
 pub(crate) const MESSAGE: usize = 16 << 10;
 
-const COOKIE: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
-const ASK: u16 = 0x001;
-const ANSWER: u16 = 0x101;
-const USERNAME: u16 = 0x06;
-const INTEGRITY: u16 = 0x08;
-const MAPPED: u16 = 0x20;
+pub(crate) const COOKIE: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
+pub(crate) const ASK: u16 = 0x001;
+pub(crate) const ANSWER: u16 = 0x101;
+pub(crate) const USERNAME: u16 = 0x06;
+pub(crate) const INTEGRITY: u16 = 0x08;
+pub(crate) const MAPPED: u16 = 0x20;
 const PRIORITY: u16 = 0x24;
 const CHOSEN: u16 = 0x25;
 const FINGERPRINT: u16 = 0x8028;
@@ -54,7 +54,7 @@ fn other(e: impl std::fmt::Display) -> io::Error {
 }
 
 /// A STUN message (RFC 8489); with a key, signed as ICE has it.
-fn stun(kind: u16, id: &[u8; 12], attributes: &[(u16, &[u8])], key: Option<&str>) -> Vec<u8> {
+pub(crate) fn stun(kind: u16, id: &[u8; 12], attributes: &[(u16, &[u8])], key: Option<&[u8]>) -> Vec<u8> {
     let mut m = [&kind.to_be_bytes()[..], &[0, 0], &COOKIE, id].concat();
     let add = |m: &mut Vec<u8>, kind: u16, value: &[u8]| {
         m.extend(kind.to_be_bytes());
@@ -70,7 +70,7 @@ fn stun(kind: u16, id: &[u8; 12], attributes: &[(u16, &[u8])], key: Option<&str>
         // both cover the message with its length as if they were in it
         let signed = |m: &mut Vec<u8>, more: u16| { let length = (m.len() as u16 - 20 + more).to_be_bytes(); m[2..4].copy_from_slice(&length); };
         signed(&mut m, 24);
-        let tag = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key.as_bytes()), &m);
+        let tag = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key), &m);
         add(&mut m, INTEGRITY, tag.as_ref());
         signed(&mut m, 8);
         let sum = crc32fast::hash(&m) ^ 0x5354_554e;
@@ -80,14 +80,14 @@ fn stun(kind: u16, id: &[u8; 12], attributes: &[(u16, &[u8])], key: Option<&str>
 }
 
 /// A STUN message's kind and ID.
-fn stun_head(m: &[u8]) -> Option<(u16, [u8; 12])> {
+pub(crate) fn stun_head(m: &[u8]) -> Option<(u16, [u8; 12])> {
     let head = m.first_chunk::<20>()?;
     let whole = usize::from(u16::from_be_bytes([head[2], head[3]])) + 20 == m.len();
     (whole && head[4..8] == COOKIE).then(|| (u16::from_be_bytes([head[0], head[1]]), head[8..].try_into().expect("12 bytes")))
 }
 
 /// Where an attribute's value is.
-fn attribute(m: &[u8], wanted: u16) -> Option<std::ops::Range<usize>> {
+pub(crate) fn attribute(m: &[u8], wanted: u16) -> Option<std::ops::Range<usize>> {
     let mut at = 20;
     while let Some(&[a, b, c, d]) = m.get(at..).and_then(|m| m.first_chunk::<4>()) {
         let length = usize::from(u16::from_be_bytes([c, d]));
@@ -100,23 +100,23 @@ fn attribute(m: &[u8], wanted: u16) -> Option<std::ops::Range<usize>> {
 }
 
 /// Whether it was signed with `key`.
-fn signed(m: &[u8], key: &str) -> bool {
+pub(crate) fn signed(m: &[u8], key: &[u8]) -> bool {
     let Some(tag) = attribute(m, INTEGRITY).filter(|t| t.len() == 20) else { return false };
     let mut before = m[..tag.start - 4].to_vec();
     let length = (tag.end as u16 - 20).to_be_bytes();
     before[2..4].copy_from_slice(&length);
-    hmac::verify(&hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key.as_bytes()), &before, &m[tag]).is_ok()
+    hmac::verify(&hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key), &before, &m[tag]).is_ok()
 }
 
 /// XOR-MAPPED-ADDRESS' value, to and from an address.
-fn mapped(at: SocketAddr, id: &[u8; 12]) -> Vec<u8> {
+pub(crate) fn mapped(at: SocketAddr, id: &[u8; 12]) -> Vec<u8> {
     let mask = [&COOKIE[..], id].concat();
     let ip = match at.ip() { IpAddr::V4(ip) => ip.octets().to_vec(), IpAddr::V6(ip) => ip.octets().to_vec() };
     let port = at.port() ^ 0x2112;
     [&[0, if ip.len() == 4 { 1 } else { 2 }][..], &port.to_be_bytes(), &ip.iter().zip(&mask).map(|(a, b)| a ^ b).collect::<Vec<_>>()].concat()
 }
 
-fn unmapped(value: &[u8], id: &[u8; 12]) -> Option<SocketAddr> {
+pub(crate) fn unmapped(value: &[u8], id: &[u8; 12]) -> Option<SocketAddr> {
     let mask = [&COOKIE[..], id].concat();
     let ip: Vec<u8> = value.get(4..)?.iter().zip(&mask).map(|(a, b)| a ^ b).collect();
     let ip = match ip.len() { 4 => IpAddr::from(<[u8; 4]>::try_from(ip).ok()?), 16 => IpAddr::from(<[u8; 16]>::try_from(ip).ok()?), _ => return None };
@@ -573,15 +573,15 @@ impl Peer {
         let pair = &mut self.pairs[i];
         pair.sent += 1;
         // a full socket is as a packet lost
-        let _ = self.sockets[pair.socket].try_send_to(&stun(ASK, &pair.id, &attributes, Some(&self.theirs.pwd)), pair.to);
+        let _ = self.sockets[pair.socket].try_send_to(&stun(ASK, &pair.id, &attributes, Some(self.theirs.pwd.as_bytes())), pair.to);
     }
 
     fn take(&mut self, socket: usize, from: SocketAddr, packet: &[u8], now: Instant) -> io::Result<()> {
         match packet.first() {
             Some(0..4) => {
                 match stun_head(packet) {
-                    Some((ASK, id)) if signed(packet, &self.ours.1) => {
-                        let answer = stun(ANSWER, &id, &[(MAPPED, &mapped(from, &id))], Some(&self.ours.1));
+                    Some((ASK, id)) if signed(packet, self.ours.1.as_bytes()) => {
+                        let answer = stun(ANSWER, &id, &[(MAPPED, &mapped(from, &id))], Some(self.ours.1.as_bytes()));
                         let _ = self.sockets[socket].try_send_to(&answer, from);
                         self.heard = now;
                         if self.chosen.is_none() {
@@ -590,7 +590,7 @@ impl Peer {
                             self.pairs.iter_mut().filter(|p| p.to == from).for_each(|p| (p.next, p.sent) = (p.next.min(now), p.sent.min(15)));
                         }
                     }
-                    Some((ANSWER, id)) if signed(packet, &self.theirs.pwd) => {
+                    Some((ANSWER, id)) if signed(packet, self.theirs.pwd.as_bytes()) => {
                         self.heard = now;
                         let Some(i) = self.pairs.iter().position(|p| p.id == id && p.to == from) else { return Ok(()) };
                         match self.chosen {
@@ -877,10 +877,10 @@ mod tests {
         let hex = |t: &str| -> Vec<u8> { let t: String = t.split_whitespace().collect(); (0..t.len() / 2).map(|i| u8::from_str_radix(&t[2 * i..2 * i + 2], 16).unwrap()).collect() };
         let ask = hex("000100582112a442b7e7a701bc34d686fa87dfae802200105354554e207465737420636c69656e74002400046e0001ff80290008932ff9b151263b36
                        000600096576746a3a68367659202020000800149aeaa70cbfd8cb56781ef2b5b2d3f249c1b571a280280004e57a3bcf");
-        let key = "VOkJxbRl1RmTxUk/WvJxBt";
+        let key = b"VOkJxbRl1RmTxUk/WvJxBt";
         let id: [u8; 12] = hex("b7e7a701bc34d686fa87dfae").try_into().unwrap();
         assert_eq!(stun_head(&ask), Some((ASK, id)));
-        assert!(signed(&ask, key) && !signed(&ask, "another"));
+        assert!(signed(&ask, key) && !signed(&ask, b"another"));
         assert_eq!(&ask[attribute(&ask, USERNAME).unwrap()], b"evtj:h6vY");
         let v4 = hex("0101003c2112a442b7e7a701bc34d686fa87dfae8022000b7465737420766563746f7220002000080001a147e112a643000800142b91f599fd9e90c38c7489f92af9ba53f06be7d780280004c07d4c96");
         assert!(signed(&v4, key));

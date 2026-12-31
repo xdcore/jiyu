@@ -7,18 +7,26 @@ server. In the end one service runs, `jiyu-stealth`, and serves all of these:
 
 | Way, and its name in Jiyu | Port |
 |---|---|
-| Jiyu Stealth by UDP, for games: **jiyu udp** | 3074 UDP |
+| Jiyu Stealth by UDP, for games: **jiyu udp** | 3478 UDP, TURN's own |
 | Jiyu Stealth by TCP: **jiyu tcp**; VMess over WebSocket, VMess over gRPC, all in TLS | 443 TCP |
-| Jiyu Stealth behind a Cloudflare Worker, only if the owner wants it | 3074 TCP |
+| Jiyu Stealth behind a Cloudflare Worker, only if the owner wants it | 3478 TCP |
 
-Whoever else comes to 443, a browser or a filter's prober, finds an ordinary web server there: the owner's site, by the owner's certificate. No nginx is needed, nor any room for it.
+Whoever else comes to 443, a browser or a filter's prober, finds an ordinary web server there: the owner's site, by the owner's certificate. No nginx is needed, nor any room for it. Whoever comes to 3478 by UDP finds a TURN server that wants a password: it relays nothing for anybody.
 
 Ask the owner first: a name for every device that is to have Stealth, a name for every user of VMess, a domain that points here, and a folder with a small site of
 their own (an `index.html` at least; not a copy of some company's).
 
-**An older version runs here already?** Do steps 1, 2, 4, 5 and 7, not 3: keys, users and links stay as they are, and tunnels are back within a minute. Clients of either version
-go with either server by TCP. **By UDP both must be of the same version:** what is on the wire changed on 2026-12-31 (the first Jiyu that has it is the 1.2.0 of that night), and
-with a pair of two versions Jiyu may say that it is connected, but no site opens, its log says `handshakes unanswered`, and the server's journal has no handshake. The links stay the same.
+**An older version runs here already?** Do steps 1, 2, 4, 5, 6 and 7, not 3: keys and users stay as they are, and tunnels are back within a minute. Clients of either version
+go with either server by TCP. **By UDP both must be of the same version:** it has the look of a call by a TURN server now, and an older Jiyu, or an older server, gets no answer.
+Before step 5 move UDP to TURN's port, as some networks let TURN through nowhere else, and open that port (step 6):
+
+```sh
+cp -p /etc/jiyu-stealth.json /root/jiyu-stealth.json.before
+sed -i 's/"port": 3074/"port": 3478/' /etc/jiyu-stealth.json      # 5349 is TURN's other one, where 3478 does not get through
+```
+
+The `way=udp` links change with it (and a Worker's port in `worker.js`): give the owner the new ones, or have them put the new port in the config. The others stay.
+To go back: the settings from before, the program from before, and `install`.
 
 ## 1. Look at the server; nothing is changed
 
@@ -26,7 +34,7 @@ with a pair of two versions Jiyu may say that it is connected, but no site opens
 uname -m; id -u                          # x86_64 and 0
 ls -l /dev/net/tun                       # there. A container without it cannot run jiyu-stealth
 command -v nft ip systemctl              # three paths; else: apt install nftables iproute2
-ss -Hlntup '( sport = :443 or sport = :3074 )'   # nothing
+ss -Hlntup '( sport = :443 or sport = :3478 )'   # nothing
 timedatectl show -p NTPSynchronized      # yes. VMess refuses a client whose clock is 2 minutes from the server's
 ```
 
@@ -92,16 +100,16 @@ In the cloud's own firewall, if it has one, and in the server's:
 
 ```sh
 ufw status                               # if it is active:
-ufw allow 443/tcp && ufw allow 3074/udp
+ufw allow 443/tcp && ufw allow 3478/udp
 ```
 
-3074/tcp only for the Worker, whose name is then in the settings' `worker`: without it nothing listens there. Open nothing else, but 80/tcp where certbot needs it.
+3478/tcp only for the Worker, whose name is then in the settings' `worker`: without it nothing listens there. Open nothing else, but 80/tcp where certbot needs it.
 
 ## 7. Know that it works
 
 ```sh
 systemctl is-active jiyu-stealth                                    # active
-ss -Hlntup | grep jiyu-stealth                                      # 3074 udp, 443 tcp; 3074 tcp only with a Worker
+ss -Hlntup | grep jiyu-stealth                                      # 3478 udp, 443 tcp; 3478 tcp only with a Worker
 curl -s -o /dev/null -w '%{http_code} %{http_version}\n' https://vpn.example.com/            # 200 2: the site, by a certificate that curl accepts (HTTP/1.1 where VMess is there by WebSocket alone)
 curl -s --http1.1 -w '%{http_code}\n' https://vpn.example.com/nothing                        # a page that says 404
 curl -s -o /dev/null -w '%{http_code}\n' -X POST https://vpn.example.com/                    # 405
@@ -109,7 +117,13 @@ nft list table inet jiyu_stealth | grep -c masquerade               # 1
 journalctl -u jiyu-stealth -n 20 --no-pager                         # how many users each has, and no error
 ```
 
-UDP answers no stranger, so a port scan says nothing of it. The proof is a client: the owner puts a `way=udp` link in Jiyu (one newer than 1.1.2), connects, and the journal says
+UDP, from another computer (3478 as TURN's: a STUN question gets an answer that begins with 0101):
+
+```sh
+python3 -c 'import os, socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(3); s.sendto(bytes.fromhex("000100002112a442") + os.urandom(12), ("203.0.113.5", 3478)); print(s.recv(99).hex()[:4])'
+```
+
+Nothing: a firewall (step 6). The proof is a client: the owner puts a `way=udp` link in Jiyu (1.2.0 or newer, of the same day as the server), connects, and the journal says
 `ali-phone: a handshake by UDP`. Then give the owner the links, by `./jiyu-stealth links` and the same of the other two.
 
 ## 443 is taken
@@ -121,7 +135,7 @@ sed -i 's/"tls_port": 443/"tls_port": 8443/' /etc/jiyu-stealth.json
 sed -i 's/"port": 443/"port": 8443/' /etc/jiyu-vmess-ws.json /etc/jiyu-vmess-grpc.json
 ```
 
-For UDP it is `"port": 3074` in `/etc/jiyu-stealth.json`.
+For UDP it is `"port": 3478` in `/etc/jiyu-stealth.json`.
 
 ## Later
 

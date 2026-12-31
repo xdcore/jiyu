@@ -11,6 +11,8 @@ use crate::acks::Up;
 use crate::masque::Keys;
 use crate::noise::Noise;
 use crate::stack::Stack;
+use crate::shape::Shape;
+use tokio::time::Instant;
 use crate::stealth::{self, Stealth, Veil};
 use crate::warp::{Device, Scanner};
 use boringtun::noise::{Tunn, TunnResult};
@@ -622,7 +624,8 @@ impl WireGuard {
     async fn open(&self, peer: usize, place: &Place) -> Result<Link, String> {
         let Peer { keys, server, port, .. } = &self.peers[peer];
         let noise = crate::noise::from_settings(&place.settings)?;
-        let noise = if keys.awg.is_some() { None } else { noise.as_ref() };
+        // Jiyu Stealth begins as a call does, before which nothing goes
+        let noise = if keys.awg.is_some() || keys.veil.is_some() { None } else { noise.as_ref() };
         let to = if any_server(server) || *port == 0 {
             // WARP's config with no server of its own
             let mut device = Device { private_key: keys.private, peer_key: keys.public, ..Default::default() };
@@ -813,6 +816,8 @@ impl Wire {
 
 /// The initiations with no answer after which a link is over: every 5 s, then a new socket, so a new flow to a filter.
 pub const TRIES: u32 = 3;
+/// Of Jiyu's own server
+pub const SILENT: &str = "the Jiyu server does not answer. This network may filter it, or it is of another version than this app: update both";
 /// How long the first handshake is tried for, an initiation a second
 pub const SHAKE: Duration = Duration::from_secs(6);
 
@@ -967,12 +972,17 @@ async fn shaken(hop: &Hop, to: SocketAddr, keys: &Keypair, addresses: Vec<(IpAdd
 }
 
 async fn wireguard(wire: Wire, keys: &Keypair, addresses: Vec<(IpAddr, u8)>, noise: Option<&Noise>, within: Duration) -> Result<Link, String> {
+    if let (Some(veil), Wire::Udp(socket)) = (&keys.veil, &wire) {
+        veil.join(socket).await.map_err(|e| if e.kind() == std::io::ErrorKind::TimedOut { SILENT.into() } else { e.to_string() })?;
+    }
     let mut index = [0u8; 4];
     let _ = getrandom::fill(&mut index);
     let own = StaticSecret::from(keys.private);
     let awg = keys.awg.as_ref().map(|a| crate::awg::Session::new(a.clone(), &keys.public, PublicKey::from(&own).as_bytes(), keys.bare.load(Ordering::Relaxed)));
     let rekey = keys.awg.as_ref().and_then(|a| a.rekey());
-    let mut tunn = Tunn::new(own, PublicKey::from(keys.public), keys.psk, Some(crate::warp::KEEPALIVE), u32::from_le_bytes(index) >> 8, None);
+    // the veil has its own, at no regular time
+    let keepalive = keys.veil.is_none().then_some(crate::warp::KEEPALIVE);
+    let mut tunn = Tunn::new(own, PublicKey::from(keys.public), keys.psk, keepalive, u32::from_le_bytes(index) >> 8, None);
     let mut messages = Messages { wire, noise: noise.cloned(), reserved: keys.reserved, awg, veil: keys.veil.clone(), dressed: Vec::new(), unanswered: 0 };
     let (mut out, mut buf) = (vec![0u8; 65536 + 64], vec![0u8; 65536]);
     // the handshake, sent again each second
@@ -994,11 +1004,14 @@ async fn wireguard(wire: Wire, keys: &Keypair, addresses: Vec<(IpAddr, u8)>, noi
     };
     tokio::time::timeout(within, shake).await.map_err(|_| "No answer to WireGuard's handshake.")??;
     messages.unanswered = 0;
-    let src = addresses.iter().find_map(|a| match a.0 { IpAddr::V4(v4) if keys.measure => Some(v4), _ => None });
-    let mtu = match src { Some(src) => measured(&mut tunn, &mut messages, src).await, None => None };
+    let src = addresses.iter().find_map(|a| match a.0 { IpAddr::V4(v4) => Some(v4), _ => None });
+    let mtu = match src { Some(src) if keys.measure => measured(&mut tunn, &mut messages, src).await, _ => None };
+    // another hop's datagrams are handed over on this host: how fast they go is that one's to say
+    let straight = matches!(&messages.wire, Wire::Udp(socket) if socket.peer_addr().is_ok_and(|to| !to.ip().is_loopback()));
+    let shape = src.filter(|_| straight && crate::congestion::smooth_upload()).map(|src| (Shape::default(), src));
     let carry = move |(mut up, down): Ends| -> Pin<Box<dyn Future<Output = Ends> + Send>> {
         Box::pin(async move {
-            carry(tunn, messages, rekey, &mut up, &down).await;
+            carry(tunn, messages, rekey, shape, &mut up, &down).await;
             (up, down)
         })
     };
@@ -1117,7 +1130,7 @@ pub fn slept(tunn: &Tunn, shaken: Duration) -> bool {
 
 /// The packets both ways, until the link is over: its socket failed, the server no longer answers, or the device slept
 /// through the session's life.
-async fn carry(mut tunn: Tunn, mut messages: Messages, rekey: Option<Duration>, up: &mut Up, down: &Sender<Vec<u8>>) {
+async fn carry(mut tunn: Tunn, mut messages: Messages, rekey: Option<Duration>, shape: Option<(Shape, Ipv4Addr)>, up: &mut Up, down: &Sender<Vec<u8>>) {
     if let Wire::Stream(link) = &mut messages.wire {
         return carry_stream(tunn, messages.unanswered, messages.reserved, link, up, down).await;
     }
@@ -1126,25 +1139,23 @@ async fn carry(mut tunn: Tunn, mut messages: Messages, rekey: Option<Duration>, 
     let mut plain = Vec::with_capacity(BATCH);
     let mut encrypted: [Vec<u8>; BATCH] = std::array::from_fn(|_| Vec::new());
     let mut shaken = boottime();
+    // what waits its turn while the line is a slow one
+    let (shape, mut waiting) = (shape.as_ref(), crate::tunsafe::Waiting::default());
     loop {
+        let pause = waiting.pause().map(|held| held.max(shape.and_then(|(shape, _)| shape.wait(Instant::now(), true)).unwrap_or_default()));
         tokio::select! {
             count = up.recv_many(&mut plain, BATCH) => {
                 if count == 0 { return }
-                let mut used = 0;
-                for mut packet in plain.drain(..) {
-                    if let Some(awg) = &mut messages.awg {
-                        awg.pad(&mut packet);
-                    }
-                    if let TunnResult::WriteToNetwork(b) = tunn.encapsulate(&packet, &mut out) {
-                        // with no session it is an initiation, which goes by itself
-                        if count > 1 && b.first() != Some(&1) && matches!(messages.wire, Wire::Udp(_)) {
-                            messages.dress(b, &mut encrypted[used]);
-                            used += 1;
-                        } else if messages.send(b).await.is_err() { return }
-                    }
+                if shape.is_some_and(|(shape, _)| shape.on()) {
+                    plain.drain(..).for_each(|packet| waiting.put(packet, 0, crate::congestion::fewer_acks()));
                 }
-                if used > 0 && let Wire::Udp(udp) = &messages.wire
-                    && send_batch(udp, &encrypted[..used]).await.is_err() { return }
+            }
+            () = tokio::time::sleep(pause.unwrap_or_default()), if pause.is_some() => {
+                let mut size = 0;
+                while size < crate::tunsafe::SOME && plain.len() < BATCH && let Some(packet) = waiting.next() {
+                    size += packet.len();
+                    plain.push(packet);
+                }
             }
             n = messages.recv(&mut buf) => {
                 let Ok(n) = n else { return };
@@ -1160,7 +1171,10 @@ async fn carry(mut tunn: Tunn, mut messages: Messages, rekey: Option<Duration>, 
                             r = tunn.decapsulate(None, &[], &mut out);
                         }
                         TunnResult::WriteToTunnelV4(p, _) | TunnResult::WriteToTunnelV6(p, _) => {
-                            let _ = down.try_send(p.to_vec());
+                            match shape.zip(crate::packet::answered(p)) {
+                                Some(((shape, _), number)) => shape.came(number, Instant::now()),
+                                None => drop(down.try_send(p.to_vec())),
+                            }
                             break;
                         }
                         _ => break,
@@ -1176,8 +1190,40 @@ async fn carry(mut tunn: Tunn, mut messages: Messages, rekey: Option<Duration>, 
                     if b.first() == Some(&1) && messages.unanswered >= TRIES { return }
                     if messages.send(b).await.is_err() { return }
                 }
+                if let Some(veil) = messages.veil.clone() {
+                    for message in veil.due().into_iter().flatten() {
+                        if messages.wire.send(&message).await.is_err() { return }
+                    }
+                    if veil.rests() && let TunnResult::WriteToNetwork(b) = tunn.encapsulate(&[], &mut out)
+                        && messages.send(b).await.is_err() { return }
+                }
+                if let Some((shape, src)) = shape && tunn.stats().0.is_some() && let Some(ask) = shape.tick(Instant::now())
+                    && let TunnResult::WriteToNetwork(b) = tunn.encapsulate(&crate::packet::echo(*src, ask), &mut out)
+                {
+                    shape.sent(crate::shape::cost(b.len()));
+                    if messages.send(b).await.is_err() { return }
+                }
             }
         }
+        let (count, mut used, mut cost) = (plain.len(), 0, 0);
+        for mut packet in plain.drain(..) {
+            if let Some(awg) = &mut messages.awg {
+                awg.pad(&mut packet);
+            }
+            if let TunnResult::WriteToNetwork(b) = tunn.encapsulate(&packet, &mut out) {
+                cost += crate::shape::cost(b.len());
+                // with no session it is an initiation, which goes by itself
+                if count > 1 && b.first() != Some(&1) && matches!(messages.wire, Wire::Udp(_)) {
+                    messages.dress(b, &mut encrypted[used]);
+                    used += 1;
+                } else if messages.send(b).await.is_err() { return }
+            }
+        }
+        if let Some((shape, _)) = shape.filter(|_| cost > 0) {
+            shape.sent(cost);
+        }
+        if used > 0 && let Wire::Udp(udp) = &messages.wire
+            && send_batch(udp, &encrypted[..used]).await.is_err() { return }
     }
 }
 

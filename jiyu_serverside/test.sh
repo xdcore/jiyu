@@ -2,7 +2,7 @@
 # The servers end to end, in namespaces of their own (no password, the host's network untouched): a client's, with Jiyu's own service; the
 # server's; and the internet's, which knows no way back to the tunnel's addresses. Prints ok/FAIL lines, and with NUMBERS=1 the speeds.
 # Usage: jiyu_serverside/test.sh
-# ONLY=stealth, vmess, shared (all three on one port, four clients at once) or installs; WAYS="udp tcp worker", some, so that runs side by side take a minute; BUILT=1: nothing is built; SERVERS: their folder (target/debug); SERVICE_BIN: another build of the service; KEEP: a folder for the logs
+# ONLY=stealth, vmess, shared (all three on one port, four clients at once), installs or line (a game beside a download, on a line that takes few packets up); WAYS="udp tcp worker", some, so that runs side by side take a minute; BUILT=1: nothing is built; SERVERS: their folder (target/debug); SERVICE_BIN: another build of the service; KEEP: a folder for the logs
 set -eu
 if [ "${TEST_INNER:-}" != 1 ]; then
   cd "$(dirname "$0")/.."
@@ -52,21 +52,28 @@ $W ip addr add 203.0.113.53/24 dev s1
 $W ip link set s1 up
 $W ip addr add 1.1.1.1/32 dev lo # answers the MTU's test
 $W ip addr add 192.168.77.1/32 dev lo # another computer of the server's own network
-# WireGuard's own messages, by their first four bytes: none is ever to be seen
-# (what a packet has after its flags, the receiver and the counter, is looked at by numbers())
+# The owner's network (2026-12-31): UDP is let through only in a flow that began as STUN, on TURN's port. And what is seen: WireGuard's
+# own messages, by their first four bytes, are never to be; numbers() looks at the rest
 $S nft -f - <<'RULES'
 table inet seen {
 	counter wireguard { }
-	counter quic { }
-	counter noise { }
-	chain both {
-		udp dport 3074 @ih,0,32 { 0x01000000, 0x02000000, 0x03000000, 0x04000000 } counter name "wireguard" return
-		udp sport 3074 @ih,0,32 { 0x01000000, 0x02000000, 0x03000000, 0x04000000 } counter name "wireguard" return
-		udp dport 3074 @ih,0,32 0x00010000 counter name "noise" return
-		meta l4proto udp @ih,0,2 1 counter name "quic"
+	counter refused { }
+	counter stun { }
+	counter channel { }
+	chain input {
+		type filter hook input priority -5
+		meta l4proto != udp accept
+		udp dport != 3478 return
+		@ih,0,32 { 0x01000000, 0x02000000, 0x03000000, 0x04000000 } counter name "wireguard"
+		@ih,0,2 0 @ih,32,32 0x2112a442 counter name "stun" ct mark set 1 accept
+		ct mark != 1 counter name "refused" drop
+		@ih,0,16 0x4000 counter name "channel" accept
+		counter name "refused" drop
 	}
-	chain input { type filter hook input priority -5; udp dport 3074 jump both; }
-	chain output { type filter hook output priority -5; udp sport 3074 jump both; }
+	chain output {
+		type filter hook output priority -5
+		udp sport 3478 @ih,0,32 { 0x01000000, 0x02000000, 0x03000000, 0x04000000 } counter name "wireguard"
+	}
 }
 RULES
 helpers="$root/service/tests/wg_helpers.py"
@@ -180,26 +187,39 @@ PY
 }
 strange() { if strangers "$@" >"$work/strangers.log" 2>&1; then echo "ok   a stranger at $1 ($2) finds a web server: $(grep -c '^ok' "$work/strangers.log") checks"; else grep -v '^ok' "$work/strangers.log"; fails=$((fails + 1)); fi; }
 
-numbers() { # of the packets of a tunnel each way (PACKETS=13500: for 135 s, past a new session): no two have the same bytes in the place of WireGuard's receiver, nor does any bit there stand still
+numbers() { # the packets of a tunnel each way (PACKETS=13500: for 135 s, past a new session), as one who looks into the channel for a call has them
   ping -q -c $((${PACKETS:-200} + 100)) -i 0.01 -s 200 203.0.113.80 >/dev/null & pinged=$!
-  $S python3 -I - ${PACKETS:-200} <<'PY' && echo "ok   no session's number on the wire" || { echo "FAIL no session's number on the wire"; fails=$((fails + 1)); }
-import socket, sys
+  $S python3 -I - ${PACKETS:-200} <<'PY' && echo "ok   a call's channel: RTP's number, time and source go on as they should, and nothing after them stands still" || { echo "FAIL a call's channel"; fails=$((fails + 1)); }
+import socket, struct, sys, time
 s = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(3)); s.bind(("v1", 0)); s.settimeout(5)
 seen = {"to the server": [], "from it": []}
 while min(map(len, seen.values())) < int(sys.argv[1]):
     p, about = s.recvfrom(65535)
     if about[1] != 0x0800 or p[9] != 17: continue
     at = (p[0] & 15) * 4
-    ports, data = (int.from_bytes(p[at:at + 2]), int.from_bytes(p[at + 2:at + 4])), p[at + 8:]
-    # one at a time, a packet of the ping's: nothing joined
-    if 3074 in ports and len(data) == 253: seen["to the server" if ports[1] == 3074 else "from it"].append(data[1:5])
-for way, ids in seen.items():
-    n = [int.from_bytes(i) for i in ids]; any_, all_ = 0, 0xffffffff
-    for i in n: any_ |= i; all_ &= i
-    if len(set(n)) < len(n) - 1 or any_ != 0xffffffff or all_: raise SystemExit(f"{way}: {len(set(n))} of {len(n)}, {any_:08x} {all_:08x}")
+    ports, data = struct.unpack("!HH", p[at:at + 4]), p[at + 8:]
+    if 3478 not in ports or data[0] >> 6 == 0: continue
+    seen["to the server" if ports[1] == 3478 else "from it"].append((time.time(), data))
+sources = set()
+for way, packets in seen.items():
+    def bad(why): raise SystemExit(f"{way}: {why}")
+    heads = [struct.unpack("!HHBBHII", d[:16]) for _, d in packets]
+    if any(h[0] != 0x4000 or h[1] != len(d) - 4 or h[2] != 0x80 or h[3] & 0x7f != 96 for h, (_, d) in zip(heads, packets)): bad("no channel's, or no RTP")
+    if len({h[6] for h in heads}) != 1: bad("more than one source")
+    sources.add(heads[0][6])
+    if any((b[4] - a[4]) & 0xffff != 1 for a, b in zip(heads, heads[1:])): bad("the numbers")
+    took, clock = packets[-1][0] - packets[0][0], ((heads[-1][5] - heads[0][5]) & 0xffffffff) / 90000
+    if abs(took - clock) > 0.2 or any((b[5] - a[5]) & 0xffffffff > 90000 for a, b in zip(heads, heads[1:])): bad(f"{clock} s of its clock in {took}")
+    for at in range(16, 41):
+        some = [d[at] for _, d in packets]; any_, all_ = 0, 255
+        for b in some: any_ |= b; all_ &= b
+        if any_ != 255 or all_: bad(f"byte {at}: {any_:02x} {all_:02x}")
+    ids = [d[17:21] for _, d in packets]
+    if len(set(ids)) < len(ids) - 1: bad("a receiver twice")
+if len(sources) != 2: raise SystemExit("one source both ways")
 PY
   wait $pinged || true
-  echo "handshakes so far: $(grep -c 'a handshake by UDP' "$work/stealth.log")"
+  echo "handshakes so far: $(grep -c 'a handshake by UDP' "$work/stealth.log"); TURN's requests, three at first and two each four minutes: $($S nft list counter inet seen stun | sed -n 's/.*packets \([0-9]*\).*/\1/p')"
 }
 
 stealth() {
@@ -223,7 +243,7 @@ async def pump(a, b):
     b.close()
 async def one(r, w):
     # one thread: two on one TLS socket of Python's stand still now and then
-    r2, w2 = await asyncio.open_connection("127.0.0.1", 3074)
+    r2, w2 = await asyncio.open_connection("127.0.0.1", 3478)
     await asyncio.gather(pump(r, w2), pump(r2, w))
 async def main():
     async with await asyncio.start_server(one, "10.99.0.1", 8443, ssl=c) as s: await s.serve_forever()
@@ -249,7 +269,7 @@ PY
     fi
     if [ $way = udp ]; then
       $S nft list counters table inet seen | tr -d '\n\t' >"$work/seen.log"
-      check "nothing on the wire is WireGuard's" "grep -q 'wireguard {[ ]*packets 0 ' $work/seen.log && grep -q 'quic {[ ]*packets [1-9]' $work/seen.log && grep -q 'noise {[ ]*packets [1-9]' $work/seen.log"
+      check "nothing on the wire is WireGuard's, and a filter that knows TURN alone finds nothing else" "grep -q 'wireguard {[ ]*packets 0 ' $work/seen.log && grep -q 'refused {[ ]*packets 0 ' $work/seen.log && grep -q 'channel {[ ]*packets [1-9]' $work/seen.log && grep -q 'stun {[ ]*packets 3 ' $work/seen.log"
       numbers
       # the user goes to another network: the same tunnel, from another address
       ip addr add 10.99.0.3/24 dev v0; ip addr del 10.99.0.2/24 dev v0; ip route replace default via 10.99.0.1
@@ -263,22 +283,45 @@ PY
     $probe stop >/dev/null 2>&1; sleep 1
   done
   # whoever knocks without a key hears nothing
-  $S python3 -I - <<'PY' && echo "ok   silent to strangers" || { echo "FAIL silent to strangers"; fails=$((fails + 1)); }
+  $S python3 -I - <<'PY' && echo "ok   a stranger finds a TURN server with passwords" || { echo "FAIL a stranger finds a TURN server with passwords"; fails=$((fails + 1)); }
 import os, socket
-u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.settimeout(1); u.connect(("127.0.0.1", 3074))
+u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.settimeout(1); u.connect(("127.0.0.1", 3478))
 for n in list(range(1, 200)) + [1200] * 50: u.send(bytes([0x40 | os.urandom(1)[0] & 0x1f]) + os.urandom(n))
-try: u.recv(2000); raise SystemExit("an answer")
-except socket.timeout: pass
+def heard():
+    try: return u.recv(2000)
+    except socket.timeout: return None
+if heard(): raise SystemExit("an answer to nothing")
+# but TURN's requests are answered as RFC 8656 has it, whoever asks
+import struct
+def ask(kind, *attributes, cookie=0x2112a442):
+    body = b"".join(struct.pack("!HH", k, len(v)) + v + bytes(-len(v) % 4) for k, v in attributes); id = os.urandom(12)
+    u.send(struct.pack("!HHI", kind, len(body), cookie) + id + body); m = heard()
+    if m is None: return None, {}
+    kind, size, magic = struct.unpack("!HHI", m[:8]); assert (size, magic, m[8:20]) == (len(m) - 20, 0x2112a442, id), m
+    at, found = 20, {}
+    while at < len(m): k, n = struct.unpack("!HH", m[at:at + 4]); found[k] = m[at + 4:at + 4 + n]; at += 4 + n + -n % 4
+    return kind, found
+kind, found = ask(1)
+port, ip = struct.unpack("!HI", found[0x20][2:]); assert kind == 0x101 and (ip ^ 0x2112a442, port ^ 0x2112) == (0x7f000001, u.getsockname()[1]), found
+wanted = (0x19, b"\x11\0\0\0")
+for kind in 3, 4, 8, 9:
+    said, found = ask(kind, wanted); assert said == kind | 0x110 and found[9][:4] == b"\0\0\4\1" and found[0x14] and len(found[0x15]) == 16, (kind, said, found)
+who = [(6, b"1799999999:a"), (0x14, found[0x14]), (0x15, found[0x15]), (8, os.urandom(20))]
+assert ask(3, wanted, *who)[0] == 0x113, "a wrong password"
+assert not any(b"iyu" in v for v in found.values()), found
+assert ask(0x11)[0] is None and ask(0x113)[0] is None and ask(3, cookie=1)[0] is None, "an answer to what is no request"
+u.send(b"\x40\0\0\x64\x80\x60" + os.urandom(98)); assert heard() is None, "a channel of nobody's"
 PY
   kill $stealth; sleep 0.5
   # with no certificate and no site: a new machine's web server
   sed -i 's/"domain": ""/"domain": "a.test"/' "$JIYU_SERVERS/jiyu-stealth.json"
   start
   check "a certificate of its own has a name, and lives a year" "$S sh -c 'echo | openssl s_client -connect 127.0.0.1:443 2>/dev/null' | openssl x509 -noout -subject -ext subjectAltName -checkend 30000000 | tr -d ' \n' | grep -q 'CN=a.test.*DNS:a.test.*notexpire'"
+  check "TURN's answer does not tell the domain" "$S python3 -I -c 'import os, socket; u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.settimeout(3); u.sendto(bytes.fromhex(\"000300002112a442\") + os.urandom(12), (\"127.0.0.1\", 3478)); m = u.recv(999); assert m[:2] == bytes([1, 0x13]) and b\"a.test\" not in m, m'"
   for version in --http1.1 --http2; do
     check "with no site a stranger's $version request: a page that says 404" "$S curl -sk -m 5 $version https://127.0.0.1/ -w '%{http_code} %{content_type}' | tr -d '\n' | grep -q '404 Not Found.*404 text/html$'"
   done
-  check "and so on the Worker's port" "$S curl -s -m 5 http://127.0.0.1:3074/ | grep -q '404 Not Found'"
+  check "and so on the Worker's port" "$S curl -s -m 5 http://127.0.0.1:3478/ | grep -q '404 Not Found'"
   kill $stealth
 }
 
@@ -372,11 +415,11 @@ shared() { # one server and one port: two users of Stealth, by TCP and by UDP, a
   links=$("$servers/jiyu-stealth" links | grep '^jiyu://')
   echo "--- one server, port 443: Jiyu Stealth, VMess over WebSocket and over gRPC"
   mem "its memory with nobody" $stealth
-  check "with no Worker 3074 is closed to TCP, and open to UDP" "[ -z \"\$($S ss -Hltn 'sport = :3074')\" ] && [ -n \"\$($S ss -Hlun 'sport = :3074')\" ]"
+  check "with no Worker 3478 is closed to TCP, and open to UDP" "[ -z \"\$($S ss -Hltn 'sport = :3478')\" ] && [ -n \"\$($S ss -Hlun 'sport = :3478')\" ]"
   check "the link has the certificate's name" "echo '$links' | grep -q 'way=tcp&host=worker.test&'"
   check "one program has the port" "[ \$($S ss -Hltn 'sport = :443' | wc -l) = 1 ]"
   CONFIG="$(config "$(echo "$links" | grep 'way=tcp&' | head -1)")" $probe start >"$work/start-one.log" 2>&1 || cat "$work/start-one.log"
-  CONFIG="$(config "$(echo "$links" | grep 'way=udp&' | tail -1)" 10.98.0.1:3074)" $O env JIYU_SERVICE_DATA="$work/data2" $probe start >"$work/start-two.log" 2>&1 || cat "$work/start-two.log"
+  CONFIG="$(config "$(echo "$links" | grep 'way=udp&' | tail -1)" 10.98.0.1:3478)" $O env JIYU_SERVICE_DATA="$work/data2" $probe start >"$work/start-two.log" 2>&1 || cat "$work/start-two.log"
   within 8 || true
   want=$(sha256sum <"$work/www/random100")
   get() { # $1: whose, then where and by what
@@ -410,6 +453,61 @@ shared() { # one server and one port: two users of Stealth, by TCP and by UDP, a
   check "a renewed one is there, and the new page" "[ -n '$was' ] && [ '$was' != '$(serial)' ] && $W curl -sk -m 5 https://203.0.113.1/ | grep -q new"
   wait $a
   check "a user's download goes on meanwhile" "[ -e $work/got-renewed ]"
+  $probe stop >/dev/null 2>&1 || true
+  kill $stealth
+}
+
+line() { # the owner's line (2026-12-31): a DSL of 1 Mbit/s up, whose modem keeps 16 packets and drops what comes then; 12 Mbit/s down, 100 ms
+  export JIYU_SERVERS="$work/etc-line"
+  mkdir -p "$JIYU_SERVERS"
+  "$servers/jiyu-stealth" add one 10.99.0.1 >/dev/null
+  $S env JIYU_SERVER_TELL=1 "$servers/jiyu-stealth" run >"$work/stealth.log" 2>&1 & stealth=$!; bg="$bg $stealth"; sleep 1
+  # the modem between the two, or the client's own kernel would hold back what the line does not take
+  unshare -n sleep 1800 & modem=$!; bg="$bg $modem"; sleep 0.3
+  M="nsenter -t $modem -n"
+  ip link del v0
+  ip link add v0 type veth peer name m0 netns "$modem"
+  $S ip link add v1 type veth peer name m1 netns "$modem"
+  $M ip link add bridge type bridge; for end in m0 m1; do $M ip link set $end master bridge; $M ip link set $end up; done; $M ip link set bridge up
+  ip addr add 10.99.0.2/24 dev v0; ip link set v0 up; ip route add default via 10.99.0.1
+  $S ip addr add 10.99.0.1/24 dev v1; $S ip link set v1 up
+  # in cells, as ATM has it, what one packet has beside its own bytes; and no packet of 64 KB, which would count as one
+  $M tc qdisc add dev m1 root netem rate ${UP:-1mbit} 16 48 5 limit ${QUEUE:-16}
+  $M tc qdisc add dev m0 root netem rate 12mbit 16 48 5 limit 100
+  $S tc qdisc add dev v1 root netem delay 100ms limit 10000
+  for end in "ethtool -K v0" "$S ethtool -K v1" "$M ethtool -K m0" "$M ethtool -K m1"; do $end gso off tso off gro off tx-udp-segmentation off >/dev/null 2>&1 || true; done
+  # the download's server gives 4 Mbit/s
+  $W tc qdisc add dev s1 root tbf rate 4mbit burst 20k latency 300ms
+  export CONFIG="$(config "$("$servers/jiyu-stealth" links | grep 'way=udp&')")"
+  # with a second peer, which nothing goes to, it runs on the chain's engine, Android's
+  [ "${ENGINE:-}" != chain ] || CONFIG="$(echo "$CONFIG" | python3 -I -c 'import copy, json, sys; c = json.load(sys.stdin); p = c["endpoints"][0]["peers"]; p.append(dict(copy.deepcopy(p[0]), allowed_ips=["198.51.100.0/24"])); print(json.dumps(c))')"
+  export SETTINGS="$(echo "$SETTINGS" | sed "s/^{/{\"bbr\":${BBR:-true},\"smooth-upload\":${SMOOTH:-true},/")"
+  $probe start >"$work/start-line.log" 2>&1 || cat "$work/start-line.log"
+  within 8 || true
+  sleep 3 # the MTU's test
+  for beside in ${BESIDE:-nothing download upload both}; do
+    down=; up=
+    case $beside in download | both) curl -s -m ${SECONDS_OF:-24} -o /dev/null -w "beside $beside: a download of %{speed_download} bytes a second\n" http://203.0.113.80:8080/big & down=$! ;; esac
+    case $beside in upload | both) curl -s -m ${SECONDS_OF:-24} -o /dev/null -w "beside $beside: an upload of %{speed_upload} bytes a second\n" -H Expect: -T "$work/www/big100" http://203.0.113.80:8081/ & up=$! ;; esac
+    sleep 3
+    python3 -I - "$beside" <<'PY' & seen=$!
+import collections, socket, sys, time
+s = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(3)); s.bind(("v0", 0)); s.settimeout(1)
+until, sizes, times = time.time() + 20, collections.Counter(), []
+while time.time() < until:
+    try: p, about = s.recvfrom(65535)
+    except socket.timeout: continue
+    if about[2] != 4 or about[1] != 0x0800 or p[9] != 17: continue
+    n = len(p); sizes["to 130" if n < 130 else "to 200" if n < 200 else "to 1000" if n < 1000 else "more"] += 1; times.append(time.time())
+bunch = most = 0
+for a, b in zip(times, times[1:]): bunch = bunch + 1 if b - a < 0.001 else 1; most = max(most, bunch)
+print(f"beside {sys.argv[1]}: up {len(times) / 20:.0f} packets a second, the most in a row {most}; by size {dict(sizes)}")
+PY
+    # a game's: 100 bytes, 20 a second
+    echo "beside $beside: $(ping -q -c 390 -i 0.05 -s 72 203.0.113.80 | sed -n 's/.*received, \(.*\), time.*/\1/p; s/.*= \([0-9./]*\) .*/ms, least, mean, most \1/p' | tr '\n' ' ')"
+    wait $seen $down $up || true
+    sleep 1
+  done
   $probe stop >/dev/null 2>&1 || true
   kill $stealth
 }

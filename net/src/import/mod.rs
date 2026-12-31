@@ -1,10 +1,13 @@
 //! Converts user profiles to the outbounds and endpoints shared by both connection engines.
 
 mod link;
+mod share;
 mod structured;
 mod tunnel_links;
 mod v2ray;
 mod wireguard;
+
+pub use share::link as share_link;
 
 use base64::Engine as _;
 use serde_json::{Value, json};

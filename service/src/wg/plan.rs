@@ -213,7 +213,9 @@ pub fn plan(start: &AdminBgStartRequest) -> Result<Plan, String> {
     }
     // the noise goes over UDP only (WireGuard's, or MASQUE's QUIC); behind a stream it does nothing
     let quic = plan.masque.as_ref().is_some_and(|m| m.options.mode != jiyu_net::masque::Mode::H2);
-    plan.noise = if plan.peers.iter().all(|p| p.transport != Transport::Udp) && !quic { None } else { noise };
+    // and before a call's beginning, which Jiyu Stealth's is, no call has anything
+    let none = plan.veil.is_some() || plan.peers.iter().all(|p| p.transport != Transport::Udp) && !quic;
+    plan.noise = if none { None } else { noise };
     plan.remote_dns = remote_dns;
     plan.direct_dns = direct_dns;
     plan.dns_tls = (jiyu_net::tls::hello(str_of(&s, "tls-fingerprint")), jiyu_net::fragment::Tricks::from_settings(&s, false)?);
@@ -329,9 +331,10 @@ fn wireguard_config(e: &Value, settings: &Value) -> Result<Plan, String> {
         addresses,
         padded: peer.transport == Transport::Tls,
         peers: vec![peer],
-        veil,
         preshared: if psk.is_empty() { None } else { Some(key(psk)?) },
-        keepalive: p.get("persistent_keepalive_interval").and_then(Value::as_u64).filter(|&k| k > 0).map(|k| k as u16),
+        // the veil has its own, at no regular time
+        keepalive: p.get("persistent_keepalive_interval").and_then(Value::as_u64).filter(|&k| k > 0 && veil.is_none()).map(|k| k as u16),
+        veil,
         reserved,
         // Imported links use zero for Auto. Raw endpoints without the field keep the core default.
         mtu: warp_link::mtu(settings, e, if e["mtu"] == 0 { 1280 } else { DEFAULT_MTU })?,
@@ -628,7 +631,7 @@ mod tests {
             plan(&start(vpn(), config))
         };
         let udp = stealth("udp").unwrap();
-        assert_eq!((udp.veil.is_some(), udp.peers[0].transport, udp.noise.is_some(), udp.padded), (true, Transport::Udp, true, false));
+        assert_eq!((udp.veil.is_some(), udp.peers[0].transport, udp.noise.is_none(), udp.keepalive, udp.padded), (true, Transport::Udp, true, None, false));
         let tcp = stealth("tcp").unwrap();
         assert_eq!((tcp.veil.is_some(), tcp.peers[0].transport, tcp.peers[0].hello.is_some(), tcp.peers[0].server_name.is_empty()), (false, Transport::Tls, true, false));
         assert!(tcp.padded);

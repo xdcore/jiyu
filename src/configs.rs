@@ -83,8 +83,10 @@ pub fn single(parsed: &Value, e: Entry) -> Value {
     jiyu_net::config::single(parsed, e.list, get(parsed, e))
 }
 
-/// The config at e as others are given it: the link of `content` it was read from, or its JSON where it has none.
-pub fn shared(content: &str, parsed: &Value, e: Entry) -> String {
+/// The config at e as others are given it, and what is said of that: the link of `content` it was read from, one made of it as it is now, or
+/// its JSON where no link says it.
+pub fn shared(content: &str, parsed: &Value, e: Entry) -> (String, String) {
+    let own = name(get(parsed, e));
     // a list numbers names that are the same, which a link alone has no need of
     let bare = |config: &Value| {
         let mut config = config.clone();
@@ -94,7 +96,14 @@ pub fn shared(content: &str, parsed: &Value, e: Entry) -> String {
     let (wanted, decoded) = (bare(get(parsed, e)), jiyu_net::import::unbase64(content));
     let mut links = decoded.as_deref().unwrap_or(content).lines().map(str::trim).filter(|line| line.contains("://"));
     let link = links.find(|line| jiyu_net::import::parse(line).is_ok_and(|one| entries(&one).iter().any(|&e| bare(get(&one, e)) == wanted)));
-    link.map_or_else(|| single(parsed, e).to_string(), str::to_string)
+    if let Some(link) = link {
+        return (link.into(), format!("Copied the link of {own}."));
+    }
+    match jiyu_net::import::share_link(get(parsed, e), &own) {
+        Some((link, lost)) if lost.is_empty() => (link, format!("Copied the link of {own}.")),
+        Some((link, lost)) => (link, format!("Copied the link of {own}, but links have no word for: {}.", lost.join(", "))),
+        None => (single(parsed, e).to_string(), format!("Copied {own} as sing-box JSON: no link can say it.")),
+    }
 }
 
 /// Puts `config` in the place of e's; those that go through it are told if its name is another.
@@ -473,14 +482,18 @@ mod tests {
         let list = links.join("\n");
         for content in [list.clone(), base64::engine::general_purpose::STANDARD.encode(&list)] {
             let parsed = jiyu_net::import::parse(&content).unwrap();
-            let copies: Vec<_> = entries(&parsed).into_iter().map(|e| shared(&content, &parsed, e)).collect();
+            let copies: Vec<_> = entries(&parsed).into_iter().map(|e| shared(&content, &parsed, e).0).collect();
             assert!(copies.len() == 3 && links.iter().all(|link| copies.iter().any(|c| c == link)), "{copies:?}");
         }
-        // edited since, it has no link: what Jiyu reads as it is now
+        // edited since: a link of what it is now, and what that leaves out is said
         let mut parsed = jiyu_net::import::parse(links[0]).unwrap();
         parsed["outbounds"][0]["password"] = json!("two");
-        let copy = shared(links[0], &parsed, entries(&parsed)[0]);
-        assert_eq!(jiyu_net::import::parse(&copy).unwrap()["outbounds"][0]["password"], "two");
+        let copy = |parsed: &Value| shared(links[0], parsed, entries(parsed)[0]);
+        assert_eq!(copy(&parsed), ("trojan://two@a.test:443?security=tls&type=ws&path=%2Fw#same".into(), "Copied the link of same.".into()));
+        parsed["outbounds"][0]["multiplex"] = json!({"enabled": true});
+        assert!(copy(&parsed).0.starts_with("trojan://two@") && copy(&parsed).1.ends_with("no word for: multiplex."), "{:?}", copy(&parsed));
+        parsed["outbounds"][0]["type"] = json!("shadowtls");
+        assert!(copy(&parsed).0.starts_with('{') && copy(&parsed).1.contains("JSON"));
     }
 
     fn parse() -> Value {

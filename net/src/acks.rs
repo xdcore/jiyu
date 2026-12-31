@@ -118,7 +118,10 @@ impl Up {
                 }
                 () = async { tokio::time::sleep_until(next.unwrap()).await }, if next.is_some() => {}
             }
-            into.extend(std::iter::from_fn(|| self.acks.due()));
+            // never more than `most`, which the reader has room for: the others are in the next, by `next`
+            while into.len() - before < most && let Some(packet) = self.acks.due() {
+                into.push(packet);
+            }
             if into.len() > before {
                 return into.len() - before;
             }
@@ -167,6 +170,17 @@ mod tests {
         assert_eq!(numbers.last(), Some(&(3000 * 2800)), "the last is never kept");
         assert!(numbers.is_sorted());
 
+        // 4 Mbit/s, one for two packets: these too are held back, on the lines that need it most
+        let (mut acks, mut gone) = (Acks::default(), 0);
+        for n in 1..=700u32 {
+            gone += u32::from(!acks.take(&ack(1, n * 2800), 0) && n > 200);
+            for _ in 0..56 {
+                tokio::time::advance(Duration::from_micros(100)).await;
+                gone += u32::from(acks.due().is_some() && n > 200);
+            }
+        }
+        assert!((200..300).contains(&gone), "{gone} in 2.8 s");
+
         // 2 MB in waves 4 ms apart, a gigabit's: what one acknowledgement stands for is never much
         let (mut acks, mut number, mut said, mut most) = (Acks::default(), 0u32, 0, 0);
         for _ in 0..1000 {
@@ -183,5 +197,28 @@ mod tests {
             }
         }
         assert!(most <= ENOUGH as u32, "{most} bytes with no acknowledgement");
+    }
+
+    /// A batch is never longer than asked for, as its reader has room for no more: one held, whose time has come, is in the next.
+    #[tokio::test(start_paused = true)]
+    async fn one_held_does_not_overfill_a_batch() {
+        let _turned = crate::congestion::TURNED.lock().await;
+        let (send, packets) = tokio::sync::mpsc::channel(64);
+        let mut up = Up { packets, acks: Acks::default() };
+        let mut number = 0;
+        while !up.acks.take(&ack(1, number), 0) {
+            number += 2800;
+            tokio::time::advance(Duration::from_millis(1)).await;
+        }
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for _ in 0..32 {
+            send.send(vec![0x45; 1000]).await.unwrap();
+        }
+        let (mut got, mut came) = (vec![], 0);
+        while came < 33 {
+            let count = up.recv_many(&mut got, 16).await;
+            assert!(count <= 16 && count == got.len(), "{count}");
+            came += got.drain(..).count();
+        }
     }
 }

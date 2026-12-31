@@ -379,6 +379,15 @@ fn android_main(app: AndroidApp) {
             form::open(&ui, &store.entries[index].1);
         }
     });
+    ui.on_shared_config({
+        let (weak, library) = (ui.as_weak(), library.clone());
+        move |i| {
+            let (Some(ui), store) = (weak.upgrade(), library.borrow()) else { return "".into() };
+            let Some((copy, said)) = store.entry(&ui, i).and_then(|index| profiles::shared(&store.entries[index].1)) else { return "".into() };
+            ui.set_message(said.into());
+            copy.into()
+        }
+    });
     form::bind(&ui, {
         let library = library.clone();
         move |ui, was, config| {

@@ -13,6 +13,13 @@ pub fn single(entry: &Value) -> String {
     }
 }
 
+/// An entry as others are given it, and what is said of that.
+pub fn shared(entry: &Value) -> Option<(String, String)> {
+    let parsed: Value = serde_json::from_str(&single(entry)).ok()?;
+    let own = crate::configs::entries(&parsed).into_iter().find(|&e| crate::configs::get(&parsed, e)["tag"] == entry["tag"])?;
+    Some(crate::configs::shared("", &parsed, own))
+}
+
 /// `new` in the place of `old`, in the config it is of too; Err: why it cannot run.
 pub fn edited(mut new: Value, old: &Value) -> Result<Value, String> {
     if let Some(mut config) = new.as_object_mut().and_then(|entry| entry.remove(CONFIG)) {
@@ -83,6 +90,17 @@ pub async fn import(input: String, agent: &str, mode: &str, settings: Value, dat
 mod tests {
     use super::*;
     use base64::Engine as _;
+
+    #[test]
+    fn an_entry_is_shared_as_a_link_or_whole() {
+        let entry = &parse("trojan://p@a.test:443?sni=s.test#one").unwrap()[0];
+        assert_eq!(shared(entry).unwrap().0, "trojan://p@a.test:443?security=tls&sni=s.test&type=tcp#one");
+        // one through another: both, as the engine runs them
+        let chained = parse("trojan://p@a.test:443#in -> trojan://q@b.test:443#out").unwrap();
+        let entry = chained.iter().find(|e| e["detour"].is_string()).unwrap();
+        let (text, said) = shared(entry).unwrap();
+        assert!(text.contains("a.test") && text.contains("b.test") && said.contains("JSON"), "{said} {text}");
+    }
 
     #[test]
     fn panel_links_reach_the_engine() {

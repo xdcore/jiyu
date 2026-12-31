@@ -12,6 +12,7 @@ use jiyu_net::offload::{self, Joiner, VIRTIO};
 use jiyu_net::serve;
 use jiyu_net::stealth::{self, Veil};
 use jiyu_net::tunsafe;
+use jiyu_net::turn;
 use jiyu_net::v2ray::Stream;
 use jiyu_serverside::{Front, HOST, Kind, escaped, files, in_tls, listen, port, random, text, users, vmess};
 use quinn_udp::{BATCH_SIZE, RecvMeta, Transmit, UdpSocketState};
@@ -42,7 +43,7 @@ mod net {
     pub const TUN: &str = "jiyu0";
     /// The users' addresses, the first the server's
     pub const NETWORK: [u8; 3] = [10, 74, 30];
-    /// With what goes around it a packet is 1473 bytes at most, whole on every usual line
+    /// With what goes around it a packet is 1489 bytes at most, whole on every usual line, PPPoE's 1492 too
     const MTU: &str = "1420";
 
     pub fn run(program: &str, args: &[&str]) -> Result<(), String> {
@@ -121,7 +122,7 @@ fn b64(bytes: &[u8]) -> String {
 fn main() -> std::process::ExitCode {
     jiyu_serverside::main(Kind {
         name: SERVICE,
-        new: || json!({"host": "", "port": 3074, "tls_port": 443, "worker": "", "domain": "", "certificate": "", "key": "", "site": "", "private_key": b64(&random::<32>()), "users": []}),
+        new: || json!({"host": "", "port": 3478, "tls_port": 443, "worker": "", "domain": "", "certificate": "", "key": "", "site": "", "private_key": b64(&random::<32>()), "users": []}),
         user,
         links,
         run,
@@ -164,6 +165,8 @@ enum Place {
 struct User {
     name: String,
     tunn: Tunn,
+    /// what goes to them is a stream of its own
+    veil: Veil,
     address: Ipv4Addr,
     at: Option<Place>,
 }
@@ -206,7 +209,9 @@ struct Server {
     private: StaticSecret,
     public: PublicKey,
     limiter: Arc<RateLimiter>,
+    /// for what comes, and what goes to nobody known
     veil: Veil,
+    turn: turn::Server,
     wire: Wire,
     tun: Arc<Tun>,
     users: Vec<User>,
@@ -232,8 +237,10 @@ impl Server {
         let private = StaticSecret::from(jiyu_net::proton::key(text(settings, "private_key"))?);
         let public = PublicKey::from(&private);
         let limiter = Arc::new(RateLimiter::new(&public, 100));
+        // its realm goes over the wire in the clear: never the domain, which a filter would learn there. The address, where the server's card has another
+        let turn = turn::Server::new(public.as_bytes(), "", text(settings, "host").parse().ok());
         let mut server = Server {
-            veil: Veil::new(public.as_bytes()), private, public, limiter,
+            veil: Veil::new(public.as_bytes()), turn, private, public, limiter,
             wire: Wire::new(port).map_err(|e| format!("UDP port {port}: {e}"))?, tun,
             users: vec![], by_key: HashMap::new(), by_index: HashMap::new(), by_address: HashMap::new(),
             room: vec![0; ARRIVALS], used: 0, joiner: Joiner::default(),
@@ -255,16 +262,16 @@ impl Server {
             server.by_key.insert(key.to_bytes(), place);
             server.by_address.insert(address, place);
             let tunn = Tunn::new(server.private.clone(), key, None, None, index, Some(server.limiter.clone()));
-            server.users.push(User { name, tunn, address, at: None });
+            server.users.push(User { name, tunn, veil: Veil::new(server.public.as_bytes()), address, at: None });
         }
         Ok(server)
     }
 
-    /// A message of WireGuard's own to where someone is.
-    fn send(&mut self, to: &Place, message: &[u8]) {
+    /// A message of WireGuard's own to where someone is, `who` where that is known.
+    fn send(&mut self, who: Option<usize>, to: &Place, message: &[u8]) {
         match to {
             Place::Udp(to, from) => {
-                self.veil.seal(message, &mut self.split);
+                who.map_or(&self.veil, |who| &self.users[who].veil).seal(message, &mut self.split);
                 self.wire.send(*to, *from, &self.split, self.split.len());
             }
             Place::Stream(stream) => drop(stream.try_send(message.to_vec())),
@@ -281,7 +288,7 @@ impl Server {
                     Ok(_) => {}
                     Err(TunnResult::WriteToNetwork(cookie)) => {
                         let cookie = cookie.to_vec();
-                        self.send(from, &cookie);
+                        self.send(None, from, &cookie);
                         return None;
                     }
                     Err(_) => return None,
@@ -342,7 +349,7 @@ impl Server {
             eprintln!("{}: a handshake by {}", user.name, if matches!(from, Place::Udp(..)) { "UDP" } else { "TCP" });
         }
         for answer in answers {
-            self.send(from, &answer);
+            self.send(Some(who), from, &answer);
         }
     }
 
@@ -367,26 +374,27 @@ impl Server {
         let to = Ipv4Addr::from(<[u8; 4]>::try_from(&packet[16..20]).expect("4 bytes"));
         let Some(&who) = self.by_address.get(&to) else { return };
         let Some(at) = self.users[who].at.clone() else { return };
-        let (tunn, veil, out, filled, going) = (&mut self.users[who].tunn, &self.veil, &mut self.out, &mut self.filled, &mut self.going);
+        let (User { tunn, veil, .. }, out, filled, going) = (&mut self.users[who], &mut self.out, &mut self.filled, &mut self.going);
         let mut handshake = None;
         offload::split(header, packet, &mut self.split, |packet| {
             if out.len() < *filled + packet.len() + 256 {
                 out.resize((*filled + packet.len() + 256).next_power_of_two(), 0);
             }
-            let TunnResult::WriteToNetwork(message) = tunn.encapsulate(packet, &mut out[*filled..]) else { return };
+            let TunnResult::WriteToNetwork(message) = tunn.encapsulate(packet, &mut out[*filled + Veil::BEFORE..]) else { return };
             match &at {
                 // no session: the packet waits in the tunnel for one
                 _ if message[0] != 4 => handshake = Some(message.to_vec()),
                 Place::Stream(stream) => drop(stream.try_send(message.to_vec())),
                 Place::Udp(..) => {
-                    let size = veil.shorten(message);
+                    let size = Veil::BEFORE + message.len();
+                    veil.dress(&mut out[*filled..*filled + size]);
                     going.push((*filled..*filled + size, who));
                     *filled += size;
                 }
             }
         });
         if let Some(message) = handshake {
-            self.send(&at, &message);
+            self.send(Some(who), &at, &message);
         }
     }
 
@@ -416,7 +424,7 @@ impl Server {
         for who in 0..self.users.len() {
             let TunnResult::WriteToNetwork(message) = self.users[who].tunn.update_timers(&mut out) else { continue };
             if let Some(at) = self.users[who].at.clone() {
-                self.send(&at, message);
+                self.send(Some(who), &at, message);
             }
         }
     }
@@ -483,6 +491,8 @@ async fn carry(mut server: Server, mut came: mpsc::Receiver<(Vec<u8>, Place)>) -
                     for datagram in slot[..meta.len].chunks(meta.stride.max(1)) {
                         if server.veil.open(datagram, &mut message) {
                             server.take(&from, &message);
+                        } else if let Some(answer) = server.turn.answer(datagram, meta.addr, meta.dst_ip) {
+                            server.wire.send(meta.addr, meta.dst_ip, &answer, answer.len());
                         }
                     }
                 }
@@ -517,6 +527,7 @@ async fn carry(mut server: Server, mut came: mpsc::Receiver<(Vec<u8>, Place)>) -
                 ticks += 1;
                 if ticks % 4 == 0 {
                     server.limiter.reset_count();
+                    server.turn.tick();
                 }
             }
         }

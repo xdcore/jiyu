@@ -5,7 +5,7 @@ Three programs for a Linux x64 server, on the app's own code (`../net`). Each is
 
 | Program | What it speaks | Port |
 |---|---|---|
-| `jiyu-stealth` | Jiyu Stealth, which Jiyu alone connects to: UDP with the look of QUIC, and TCP in TLS or behind a Worker | 3074 UDP, 443 TLS, 3074 TCP for the Worker |
+| `jiyu-stealth` | Jiyu Stealth, which Jiyu alone connects to: UDP with the look of a video call, and TCP in TLS or behind a Worker | 3478 UDP, 443 TLS, 3478 TCP for the Worker |
 | `jiyu-vmess-ws` | VMess, WebSocket, TLS | 443 TLS |
 | `jiyu-vmess-grpc` | VMess, gRPC, TLS | 443 TLS |
 
@@ -17,7 +17,8 @@ any path that is not there, and what is no request at all gets a 400 (`strangers
 
 ## Jiyu Stealth
 
-- `udp`: for games. Straight to the server; a packet has 25 bytes of ours around it, WireGuard's own 32 and up to 15 of padding.
+- `udp`: for games. Straight to the server; each socket begins as a call's client does at its TURN server, then a packet is that channel's,
+  with RTP's header and 41 bytes of ours in all around it, WireGuard's own are 32 and up to 15 of padding. Whoever has no key finds a TURN server with passwords, whose realm is `turn`: the domain is never said there.
 - `tcp`: Proton's Stealth, WireGuard in a browser's TLS. A handshake and a keepalive, which have one length each, have a frame of a random one after them (`tunsafe::Send::padded`). For a network that drops UDP; a lost packet holds up those after it.
 - `worker`: the same frames in a WebSocket, by Cloudflare. A Worker cannot send UDP on to a server, so there is no other way through one. Put `worker.js` in a Worker with the
   server's name in it (a DNS record that is not proxied), then the Worker's name (`x.workers.dev`, or a domain of its own) in the settings' `worker`, and `links` has that way too. For a

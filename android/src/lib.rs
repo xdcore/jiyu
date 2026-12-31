@@ -43,7 +43,7 @@ mod traffic;
 #[cfg(target_os = "android")]
 #[path = "../../src/pings.rs"]
 mod pings;
-#[cfg(target_os = "android")]
+#[cfg(any(test, target_os = "android"))]
 #[path = "../../src/configs.rs"]
 // where a config is in a profile is the Linux app's
 #[allow(dead_code)]

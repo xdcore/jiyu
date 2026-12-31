@@ -150,6 +150,7 @@ pub(crate) fn show(ui: &AppWindow, value: &Value) {
     ui.set_inbound_local_in_vpn(flag(&value["local-proxy-in-vpn"]));
     ui.set_inbound_bbr(value["bbr"] != false);
     ui.set_inbound_fewer_acks(value["fewer-acks"] != false);
+    ui.set_inbound_smooth_upload(value["smooth-upload"] != false);
     ui.set_inbound_bbr_kernel(jiyu_net::congestion::kernel_has_bbr());
     let pair = |row: &Value| Some((row[0].as_str()?.to_string(), row[1].as_str()?.to_string()));
     crate::hosts::show(ui, value["hosts"].as_array().into_iter().flatten().filter_map(pair).collect());
@@ -419,6 +420,7 @@ pub(crate) fn snapshot(ui: &AppWindow) -> Value {
     (settings["theme"], settings["colour"]) = (theme.into(), colour.into());
     settings["user-agent"] = crate::utls::agent(ui).into();
     settings["fewer-acks"] = ui.get_inbound_fewer_acks().into();
+    settings["smooth-upload"] = ui.get_inbound_smooth_upload().into();
     settings["remote-dns-only"] = ui.get_remote_only().into();
     settings["connect-on-start"] = ui.get_connect_on_start().into();
     settings["rule-update"] = ui.get_rule_update().into();

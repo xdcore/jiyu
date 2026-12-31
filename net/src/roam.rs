@@ -47,7 +47,8 @@ impl Pace {
     pub fn wait(&mut self, now: Instant) -> Option<Duration> {
         let (got, time) = (self.got, now - self.since);
         if got < FULL && time <= WHILE {
-            return None;
+            // a slow line's download gives less than that in one wait, and is as full as it was
+            return (now - self.full.1 <= WHILE && self.full.1 - self.full.0 >= SETTLED).then_some(PACE);
         }
         (self.got, self.since) = (0, now);
         if got < FULL {

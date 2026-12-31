@@ -222,7 +222,7 @@ fn one(raw: &str) -> Result<Option<Value>, String> {
     let default = match scheme.as_str() {
         "http" | "phttp" => 80,
         "ssh" => 22,
-        "jiyu" => 3074,
+        "jiyu" => 3478,
         "socks" | "socks5" | "socks4" | "socks4a" => 1080,
         _ => 443,
     };

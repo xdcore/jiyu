@@ -397,6 +397,7 @@ pub struct Inbound {
     pub bbr: bool,
     /// a download by TCP leaves a slow line's upload free (jiyu_net::roam)
     pub fewer_acks: bool,
+    pub smooth_upload: bool,
     pub local_proxy_auth: bool,
     /// The password (user "hiddify") of the sharing port, and of the local port with local_proxy_auth;
     /// empty, at the user's own risk, the ports ask for none.
@@ -426,6 +427,7 @@ impl Default for Inbound {
             local_proxy_in_vpn: false,
             bbr: true,
             fewer_acks: true,
+            smooth_upload: true,
             local_proxy_auth: false,
             secret: new_secret(),
             lan_sharing: false,
@@ -590,7 +592,6 @@ impl Settings {
             "enable-mixed-port": i.mixed_on,
             "local-proxy-in-vpn": i.local_proxy_in_vpn,
             "bbr": i.bbr,
-            "fewer-acks": i.fewer_acks,
             "local-proxy-auth": i.local_proxy_auth,
             "lan-sharing-password": i.secret,
             "allow-connection-from-lan": i.lan_sharing,
@@ -665,6 +666,7 @@ impl Settings {
         // apart: one more key overflows json!'s recursion
         v["hosts"] = json!(self.hosts);
         v["user-agent"] = json!(self.user_agent);
+        (v["fewer-acks"], v["smooth-upload"]) = (json!(i.fewer_acks), json!(i.smooth_upload));
         v["proton-fetch"] = json!({ "mode": self.fetch_mode(&self.proton.fetch_route) });
         v["proton"] = json!(self.proton_options);
         // the service may have to get Argo's list itself
@@ -903,7 +905,7 @@ mod tests {
         let mut s = Settings::default();
         let v: serde_json::Value = serde_json::from_str(&s.core_json(true)).unwrap();
         assert_eq!(v["wireguard-noise"], json!({ "level": "stun" }), "a new install's");
-        assert_eq!((&v["bbr"], &v["fewer-acks"], &v["hosts"]), (&json!(true), &json!(true), &json!([])));
+        assert_eq!((&v["bbr"], &v["fewer-acks"], &v["smooth-upload"], &v["hosts"]), (&json!(true), &json!(true), &json!(true), &json!([])));
         s.noise_level = "custom".into();
         let v: serde_json::Value = serde_json::from_str(&s.core_json(false)).unwrap();
         assert_eq!(v["wireguard-noise"]["size"], "48-190");

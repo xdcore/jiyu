@@ -127,6 +127,14 @@ impl Waiting {
         }
     }
 
+    /// Till the next may go; None: there is none.
+    pub fn pause(&self) -> Option<Duration> {
+        if !self.bulk.is_empty() {
+            return Some(Duration::ZERO);
+        }
+        (!self.small.is_empty()).then(|| self.held.map_or(Duration::ZERO, |till| till.saturating_duration_since(Instant::now())))
+    }
+
     /// The next to go; none while there is none, or only what is `held`.
     pub fn next(&mut self) -> Option<Vec<u8>> {
         if self.held.is_none_or(|till| till <= Instant::now()) {

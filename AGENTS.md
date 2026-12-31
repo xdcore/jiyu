@@ -177,10 +177,14 @@ picked by `cfg` (`#[cfg_attr(windows, path = …)]`). A change to one side's fil
   Android's `Warp::reconnect`, also after a phone's sleep, which only `boottime` sees),
   `masque.rs` (CONNECT-IP over HTTP/2 and HTTP/3; auto both at once; a rejected ECH dropped for a second try), `quic.rs`, `h3.rs`.
 - `stealth.rs`, Jiyu Stealth: WireGuard to our own server alone, a config's `stealth` (`way`: `udp`, `tcp`, `worker`; `host`), its link `jiyu://`. Its names in the app: jiyu udp, jiyu tcp.
-  UDP: `Veil`, QUIC's short header in the place of WireGuard's, 9 bytes for 16, masked by QUIC's own header protection, the receiver as well as the counter: boringtun numbers its sessions one after another, each two minutes. A change to
-  what is on the wire takes new labels in `Veil::new`, and both sides new. It keeps no state:
-  a counter's high half is always 0, as a key lives 180 s. boringtun pads no packet, so lengths tell nothing either; a handshake and a keepalive get random
-  bytes after them. The user's UDP noise goes before a handshake as WireGuard's does. TCP: TunSafe's frames, in TLS as Proton's Stealth or, by a
+  UDP: `Veil`, a video call through a TURN server: on the owner's network (2026-12-31) a flow that begins as nothing known, or as QUIC, is dropped, STUN passes on
+  3478 and 5349, and nothing on other ports. So each new socket begins with `Veil::join` (`turn.rs`: Allocate, 401, Allocate with a password, ChannelBind), before anything
+  reads it or goes out on it, the user's noise too, which this way never has: a new place that opens a socket for a veil does the same (`new_udp` in `tunnel.rs`, `wireguard` in
+  `warp_link.rs`). Then all is ChannelData with RTP's header in it, and WireGuard's header masked, the receiver as well as the counter: boringtun numbers its sessions one after
+  another, each two minutes. 41 bytes a packet, WireGuard's are 32. `dress` writes it in place, before the message (`BEFORE`). At each tick of the timers `due` renews what the dialogue
+  got, and `rests` is the keepalive, at no regular time, so boringtun's own is off. A Veil is one stream of RTP's, so the server has one for each
+  user; `turn::Server` keeps no state and tells a stranger what any TURN server with passwords does. A change to what is on the wire takes new labels in `Veil::new`, and both sides new.
+  A counter's high half is always 0, as a key lives 180 s. A handshake and a keepalive get random bytes after them. TCP: TunSafe's frames, in TLS as Proton's Stealth or, by a
   Worker, in a WebSocket; after a handshake and a keepalive a frame of zeros (`Send::padded`), which every version leaves out, never to Proton's servers. On Linux and Windows the first two run in `tunnel.rs`, the Worker's on the chain; Android has all on the chain.
   A device's links share one key, which the server knows at one place at a time: two tunnels at once wait 15 s for each other, so the URL test
   and Auto take those of one key one after the other (`url_test::device`).
@@ -248,6 +252,15 @@ picked by `cfg` (`#[cfg_attr(windows, path = …)]`). A change to one side's fil
   tunnel of IP packets `acks.rs` holds a full download's bare acknowledgements back as long, for the newest to go alone (Linux: `pump`;
   Android and chains: `acks::Up`), never past 64 KB, and nothing else waits. At 16 Mbit/s down and 0.5 up: WireGuard 9.3 to 12.3, Proton's Stealth 6 to 11;
   at 50 and 0.5: Shadowsocks and VMess 32 to 40, VLESS over gRPC 23 to 40, over XHTTP 26 to 37. A fast line's speed is the same.
+  Under some 6 Mbit/s it did next to nothing till 1.2.0, as one wait brings less than `FULL` there. On the owner's own line (a DSL of 1 Mbit/s up, whose modem keeps 16 packets; a bare
+  ACK of jiyu udp is 159 bytes in its cells) a download of 4 Mbit/s sent 173 ACKs a second, 91 now, and beside it and an upload 7 to 13% of a game's packets were lost, 1.5 to 3% now.
+- The switch Smooth upload (Settings > Inbound, on by default; `congestion::smooth_upload`), `shape.rs`: WireGuard straight over UDP, on both engines (`tunnel.rs`, `carry` in
+  `warp_link.rs`), jiyu udp, Proton, WARP and AmneziaWG with it. While there is an upload of 0.2 to 10 Mbit/s a small ping goes through the tunnel at each tick of the timers;
+  two late ones and it sends 0.9 of what the line took, by `tunsafe::Waiting` (small packets first), and tries a little more now and then. A download makes pings late too: so
+  after each cut one ping tells whether it helped, and it is undone if not (`judge`). Above 10 Mbit/s (`FAST`) it does nothing, no ping either: it is on for all, so it must cost a fast line
+  nothing. Not under it: QUIC's (Hysteria, TUIC, MASQUE), which have a pace of their own, OpenVPN, a hop inside another. On the owner's line (`ONLY=line`), a game beside an upload 129 ms for 176, 138 for 239 without
+  BBR, the line's own 102, 0 to 1% lost beside a download too for 2 to 14%, the upload 6 to 11% less; at 20 and 100 Mbit the same on and off. A change there wants `shape::tests` (lines made up),
+  `ONLY=line` with `SMOOTH=false` beside it, and `UP=100mbit QUEUE=600`.
 - `tools.rs`: the page Net tools (DNS by a server the user names, TCP, HTTP, ping), past the tunnel or through the connection that runs.
   Through it DNS by UDP goes by TCP, and a ping only where the VPN's TUN takes this process's packets.
 - `resolvers.rs`: DNSTT's resolver scan and bank (`resolver_bank.txt` in the data folder). One socket, nothing kept of silent
@@ -278,11 +291,12 @@ picked by `cfg` (`#[cfg_attr(windows, path = …)]`). A change to one side's fil
   (`argo::past_tunnel`).
 - `import/`: share links, base64 lists, Clash, Xray and sing-box JSON, WireGuard and OpenVPN files, to one JSON. A list of whole configs, as panels
   answer v2rayNG with, is read as Hiddify does: each has tags of its own, its server the name of its `remarks`. What cannot be read is left out.
+  `share.rs` is the way back, a config's link as other clients read it: a new option that a link has a word for goes in both, and its test writes and reads each kind again.
 - `pool::rests`: the app's allocator gives back what it took, as the window rests most of its time; without it each URL test left 5 MB and more.
 
 The page a config is edited on is `src/configs.rs` (each protocol's fields, a test asks the engine to take every one) and
 `src/form.rs` (a draft till Save), of both apps: a new option of a protocol goes in its list there.
-Ctrl+C copies the picked config (its link, else JSON: `configs::shared`), Ctrl+V adds what is in the clipboard: `back-keys` in
+Ctrl+C and Share copy a config (the link it came by, else one made of it as it is now, else JSON: `configs::shared`), Ctrl+V adds what is in the clipboard: `back-keys` in
 `ui/app.slint`. Slint knows a shortcut by its letter, so `shortcuts_of_every_layout` in `main.rs` makes a Persian layout's Latin.
 
 ### Testing a protocol on the internet: `jiyu open`
@@ -306,7 +320,8 @@ good for an hour from its first use. Never look for it, or for a key, in Jiyu's 
   processor's fast cores, `cores.sh`: measure nothing beside them): `netns.sh`, `wg.sh`, `vmess.sh` (`PROXY=trojan` or `vless`
   against Xray; memory with `MEMORY=1`), `mhr.sh`, `chain.sh`, `openvpn.sh`, `plain.sh` (SOCKS, HTTP, Shadowsocks, the DNS
   tunnels, their resolvers over HTTPS and TLS too, and the URL test of each; `WAYS=` some, `KEEP=` a folder for the logs).
-- `jiyu_serverside/test.sh`: our own servers with the service as their client, in three namespaces; `ONLY=stealth`, `vmess` or `shared`, `NUMBERS=1` the speeds.
+- `jiyu_serverside/test.sh`: our own servers with the service as their client, in three namespaces; `ONLY=stealth`, `vmess` or `shared`, `NUMBERS=1` the speeds;
+  `ONLY=line` a game's packets on the owner's line, `BESIDE="nothing download upload both"`, `BBR=false`, `ENGINE=chain` for Android's engine, `SMOOTH=false`, `UP=` and `QUEUE=` another line.
 - `auto.sh`: the profile Auto, three proxies of which one is dead and one dies (90 s); `THEN=` a script of yours in its network.
 - `stack.sh [apps|lines]`: `net/examples/stack.rs` on a TUN as Android's, then uploads in a tunnel over lines that delay, lose, double and
   reorder, beside the kernel's; `GO=gvisor` for sing-box's, `ONLY=` one, `RTT= RATE= LOSS=` a line. `cores.sh`'s cores.
@@ -354,7 +369,9 @@ Android's side of each is the file of the same name in `android/src/`.
 | Net tools: DNS, TCP, HTTP and ping, Direct or Proxy | `net/src/tools.rs`, `src/tools.rs` (the page, both apps) |
 | BBR: a loss does not slow what TCP sends | `net/src/congestion.rs`, `service/src/wg/net.rs`; Windows: `firewall.rs` `Template` |
 | Fewer ACKs: a download by TCP leaves the upload free, in every protocol | `net/src/roam.rs`, `net/src/acks.rs`; Windows: the same `Template` |
-| UDP noise (stored as `wireguard-noise`; `stun` in a new install), the only noise source: WireGuard, WARP, the QUIC protocols, mKCP, OpenVPN; not AmneziaWG, DNS or Psiphon | `net/src/noise.rs` |
+| Smooth upload: beside an upload on a slow line a game over WireGuard waits and loses less | `net/src/shape.rs` |
+| Share: a config of Mine, edited or not, as a link for any client | `net/src/import/share.rs`, `configs::shared` |
+| UDP noise (stored as `wireguard-noise`; `stun` in a new install), the only noise source: WireGuard, WARP, the QUIC protocols, mKCP, OpenVPN; not AmneziaWG, jiyu udp, DNS or Psiphon | `net/src/noise.rs` |
 | An idle or slept-through tunnel made again, noise before every handshake | `net/src/warp_link.rs`, `service/src/wg/tunnel.rs` |
 | Chain (Settings > Chain): hops (Psiphon, Tor, WARP, Proton, Argo, Config; the unblocker also Fragment), built-ins WARP, Psiphon, Tor, Proton, MHR, Fragment, DNSTT, Argo | `net/src/chain.rs`; `src/store.rs` `Chain` (the Config hop is the config picked last under Mine), `src/argo.rs` `BUILTINS` |
 | Fingerprint for every handshake: Chrome 114 to 155, Firefox 102 to 148; Auto is this system's browser; a name gone since is Auto | `net/src/tls.rs`, `src/utls.rs` (the page, both apps) |

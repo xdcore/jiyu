@@ -255,7 +255,9 @@ struct Shared {
     server_name: String,
     hello: Option<&'static jiyu_net::tls::Hello>,
     tricks: jiyu_net::fragment::Tricks,
-    /// Proton's TCP and Stealth: the TUN's packets on their way to `send_waiting`
+    /// WireGuard over UDP: how fast a slow line takes an upload
+    shape: Option<jiyu_net::shape::Shape>,
+    /// Proton's TCP and Stealth, and over UDP while `shape` is on: the TUN's packets on their way to `send_waiting`
     waiting: Option<(Mutex<tunsafe::Waiting>, tokio::sync::Notify)>,
     link: tokio::sync::RwLock<Arc<Link>>,
     /// the socket's sends of many messages as one work
@@ -434,6 +436,15 @@ impl Drop for Running {
             runtime.shutdown_background();
         }
     }
+}
+
+/// A WireGuard's socket, on which Jiyu Stealth has said what a call begins with: before anything else goes there or reads it.
+async fn new_udp(to: SocketAddr, veil: Option<&jiyu_net::stealth::Veil>) -> std::io::Result<tokio::net::UdpSocket> {
+    let socket = marked_udp(to)?;
+    if let Some(veil) = veil {
+        veil.join(&socket).await?;
+    }
+    Ok(socket)
 }
 
 fn new_tunn(keys: &(StaticSecret, PublicKey, Option<[u8; 32]>, Option<u16>)) -> Tunn {
@@ -905,9 +916,18 @@ impl Shared {
         };
         // of the apps' TCP that goes through the tunnel; what ends here acknowledges to this host
         let (mut acks, tunnel) = (jiyu_net::acks::Acks::default(), self.kernel.is_none() && self.stack.is_none());
-        let leave = |raw: &mut [u8], batch: &mut Departures| match &self.waiting {
-            Some((waiting, _)) => waiting.lock().unwrap().put(raw.to_vec(), VIRTIO, jiyu_net::congestion::fewer_acks()),
-            None => self.outgoing(raw, batch),
+        let mut room = Vec::new();
+        let mut leave = |raw: &mut [u8], batch: &mut Departures, waits: bool| match &self.waiting {
+            Some((waiting, _)) if waits => {
+                let put = |raw: Vec<u8>| waiting.lock().unwrap().put(raw, VIRTIO, jiyu_net::congestion::fewer_acks());
+                if self.shape.is_none() {
+                    return put(raw.to_vec());
+                }
+                // one by one, as a big one would fill a slow line for half a second
+                let (header, packet) = raw.split_at_mut(VIRTIO);
+                offload::split(header, packet, &mut room, |packet| put([&[0; VIRTIO][..], packet].concat()));
+            }
+            _ => self.outgoing(raw, batch),
         };
         loop {
             let due = acks.next();
@@ -919,20 +939,21 @@ impl Shared {
                 },
                 () = async { tokio::time::sleep_until(due.unwrap()).await }, if due.is_some() => None,
             };
+            let waits = self.waiting.is_some() && self.shape.as_ref().is_none_or(|shape| shape.on());
             while let Some(mut raw) = acks.due() {
-                leave(&mut raw, &mut batch);
+                leave(&mut raw, &mut batch, waits);
             }
             let mut taken = 0;
             while let Some(n) = next {
                 taken += n;
                 if n >= VIRTIO && !(tunnel && acks.take(&buf[..n], VIRTIO)) {
-                    leave(&mut buf[..n], &mut batch);
+                    leave(&mut buf[..n], &mut batch, waits);
                 }
                 next = if taken < DEPARTURES { tun.read_now(&mut buf) } else { None };
             }
             match &self.waiting {
-                Some((_, more)) => more.notify_one(),
-                None => self.dispatch(&mut batch).await,
+                Some((_, more)) if waits => more.notify_one(),
+                _ => self.dispatch(&mut batch).await,
             }
         }
     }
@@ -942,6 +963,15 @@ impl Shared {
         let Some((waiting, more)) = &self.waiting else { return };
         let (mut batch, mut stop) = (Departures::default(), self.stop.clone());
         loop {
+            let waits = waiting.lock().unwrap().pause().is_some();
+            let wait = self.shape.as_ref().filter(|_| batch.messages.is_empty()).and_then(|shape| shape.wait(tokio::time::Instant::now(), waits));
+            if let Some(wait) = wait {
+                tokio::select! {
+                    _ = stop.changed() => return,
+                    () = tokio::time::sleep(wait) => {}
+                }
+                continue;
+            }
             let (next, held) = {
                 let mut waiting = waiting.lock().unwrap();
                 (waiting.next(), waiting.held)
@@ -995,6 +1025,9 @@ impl Shared {
         }
         if batch.messages.is_empty() {
             return;
+        }
+        if let Some(shape) = &self.shape {
+            shape.sent(batch.messages.iter().map(|m| jiyu_net::shape::cost(m.len())).sum());
         }
         if let Some(masque) = &self.masque {
             let mut send = masque.send.lock().await;
@@ -1108,7 +1141,7 @@ impl Shared {
     /// first packets are the noise and an initiation, as at a first connect.
     async fn rebind(self: &Arc<Self>) -> bool {
         let link = match self.transport {
-            Transport::Udp => match marked_udp(self.peer) {
+            Transport::Udp => match new_udp(self.peer, self.veil.as_deref()).await {
                 Ok(socket) => Link::Udp(socket),
                 Err(e) => {
                     self.say(1, format!("WireGuard: a new socket: {e}"));
@@ -1118,6 +1151,9 @@ impl Shared {
             Transport::Tcp | Transport::Tls => Link::Stream(tokio::sync::Mutex::new(None)),
         };
         self.generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(shape) = &self.shape {
+            shape.renew();
+        }
         *self.link.write().await = Arc::new(link);
         *self.tunn.lock().unwrap() = new_tunn(&self.keys);
         if self.transport == Transport::Udp {
@@ -1168,9 +1204,28 @@ impl Shared {
         }
     }
 
+    /// Sends `shape`'s ping, past what waits; none while there is no session.
+    async fn ask(self: &Arc<Self>, shape: &jiyu_net::shape::Shape, echo: &[u8]) {
+        let mut out = vec![0; 256];
+        let message = {
+            let mut tunn = self.tunn.lock().unwrap();
+            if tunn.stats().0.is_none() { return }
+            match tunn.encapsulate(echo, &mut out) {
+                TunnResult::WriteToNetwork(message) => message.to_vec(),
+                _ => return,
+            }
+        };
+        shape.sent(jiyu_net::shape::cost(message.len()));
+        self.send_wg(message).await;
+    }
+
     /// An echo of `measure`'s that came back, which is not the apps'.
     fn echoed(&self, packet: &[u8]) -> bool {
         let Some(size) = packet::echoed(packet) else { return false };
+        if let (Some(shape), Some(number)) = (&self.shape, packet::answered(packet)) {
+            shape.came(number, tokio::time::Instant::now());
+            return true;
+        }
         if let Some(tell) = &*self.echoes.lock().unwrap() {
             let _ = tell.send(size);
         }
@@ -1355,16 +1410,18 @@ impl Shared {
         } else {
             let mut tunn = self.tunn.lock().unwrap();
             let mut handshake = None;
+            let before = if self.veil.is_some() { jiyu_net::stealth::Veil::BEFORE } else { 0 };
             offload::split(header, packet, &mut room, |packet| {
-                batch.put(packet.len() + 256, |out| match tunn.encapsulate(packet, out) {
+                batch.put(packet.len() + 256, |out| match tunn.encapsulate(packet, &mut out[before..]) {
                     TunnResult::WriteToNetwork(message) if message[0] == 4 => {
                         if let Some(r) = self.reserved {
                             message[1..4].copy_from_slice(&r);
                         }
-                        match &self.veil {
-                            Some(veil) => veil.shorten(message),
-                            None => message.len(),
+                        let size = before + message.len();
+                        if let Some(veil) = &self.veil {
+                            veil.dress(&mut out[..size]);
                         }
+                        size
                     }
                     // no session yet: the packet waits in the tunnel for one
                     TunnResult::WriteToNetwork(message) => {
@@ -1710,9 +1767,9 @@ impl Running {
         }
         let tun_index = netlink.index(TUN)?;
         let link = match peer.transport {
-            Transport::Udp => Link::Udp(marked_udp(address).map_err(|e| {
+            Transport::Udp => Link::Udp(new_udp(address, plan.veil.as_deref()).await.map_err(|e| {
                 net::down();
-                format!("WireGuard's socket: {e}")
+                if e.kind() == std::io::ErrorKind::TimedOut { warp_link::SILENT.into() } else { format!("WireGuard's socket: {e}") }
             })?),
             Transport::Tcp | Transport::Tls => Link::Stream(tokio::sync::Mutex::new(None)),
         };
@@ -1762,6 +1819,7 @@ impl Running {
             }
             _ => (None, None),
         };
+        let shape = (wireguard && peer.transport == Transport::Udp && tun_v4.is_some() && jiyu_net::congestion::smooth_upload()).then(Default::default);
         let shared = Arc::new(Shared {
             tunn: Mutex::new(tunn),
             tun,
@@ -1774,7 +1832,8 @@ impl Running {
             server_name: peer.server_name.clone(),
             hello: peer.hello,
             tricks: peer.tricks.clone(),
-            waiting: (wireguard && peer.transport != Transport::Udp).then(Default::default),
+            waiting: (shape.is_some() || wireguard && peer.transport != Transport::Udp).then(Default::default),
+            shape,
             link: tokio::sync::RwLock::new(Arc::new(link)),
             gso: AtomicBool::new(true),
             generation: AtomicU64::new(0),
@@ -2001,20 +2060,37 @@ impl Running {
                         _ = stop.changed() => return,
                         _ = tick.tick() => {}
                     }
-                    let (message, slept) = if !shared.wireguard() || shared.reviving.load(Ordering::SeqCst) { (None, false) } else {
+                    let runs = shared.wireguard() && !shared.reviving.load(Ordering::SeqCst);
+                    let veil = shared.veil.as_ref().filter(|_| runs);
+                    for message in veil.and_then(|veil| veil.due()).into_iter().flatten() {
+                        // a lost one is said again, and the next are in time too
+                        let _ = shared.send_raw(&message).await;
+                    }
+                    let (message, slept) = if !runs { (None, false) } else {
                         let mut tunn = shared.tunn.lock().unwrap();
-                        let mut out = vec![0u8; 256];
+                        let (mut out, mut rest) = (vec![0u8; 256], vec![0u8; 256]);
                         let slept = warp_link::slept(&tunn, *shared.shaken.lock().unwrap());
-                        match tunn.update_timers(&mut out) {
-                            TunnResult::WriteToNetwork(b) if !slept => (Some(b.to_vec()), false),
-                            _ => (None, slept),
+                        let mut message = match tunn.update_timers(&mut out) {
+                            TunnResult::WriteToNetwork(b) => Some(b.to_vec()),
+                            _ => None,
+                        };
+                        if message.is_none() && veil.is_some_and(|veil| veil.rests())
+                            && let TunnResult::WriteToNetwork(b) = tunn.encapsulate(&[], &mut rest)
+                        {
+                            message = Some(b.to_vec());
                         }
+                        (message.filter(|_| !slept), slept)
                     };
                     if slept {
                         shared.over("the computer slept");
                     }
                     if let Some(message) = message {
                         shared.send_wg(message).await;
+                    }
+                    if let (Some(shape), Some(src)) = (shared.shape.as_ref().filter(|_| runs), shared.address)
+                        && let Some(ask) = shape.tick(tokio::time::Instant::now())
+                    {
+                        shared.ask(shape, &packet::echo(src, ask)).await;
                     }
                     shared.balance();
                     n += 1;
@@ -2052,7 +2128,7 @@ impl Running {
         if !answered {
             running.stop().await;
             return Err(if plan.proton { format!("Proton: {}", jiyu_net::proton::SILENT) } else {
-                "the Jiyu server does not answer. This network may filter it, or it is of another version than this app: update both".into()
+                warp_link::SILENT.into()
             });
         }
         Ok(running)

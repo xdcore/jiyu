@@ -12,12 +12,19 @@ use std::time::Instant;
 
 static BBR: AtomicBool = AtomicBool::new(true);
 static FEWER_ACKS: AtomicBool = AtomicBool::new(true);
+static SMOOTH_UPLOAD: AtomicBool = AtomicBool::new(true);
 
-/// Takes the settings' "bbr" and "fewer-acks", for this process: on unless they are off. Where the kernel has no BBR nothing shows
+/// Takes the settings' "bbr", "fewer-acks" and "smooth-upload", for this process: on unless they are off. Where the kernel has no BBR nothing shows
 /// the switch, and our own TCP, inside the tunnels, always has it.
 pub fn set(settings: &serde_json::Value) {
     BBR.store(settings["bbr"] != false || !kernel_has_bbr(), Ordering::Relaxed);
     FEWER_ACKS.store(settings["fewer-acks"] != false, Ordering::Relaxed);
+    SMOOTH_UPLOAD.store(settings["smooth-upload"] != false, Ordering::Relaxed);
+}
+
+/// Whether an upload over UDP is kept under a slow line's rate (`crate::shape`).
+pub fn smooth_upload() -> bool {
+    SMOOTH_UPLOAD.load(Ordering::Relaxed)
 }
 
 /// Whether a download by TCP is acknowledged seldom (`crate::roam`).

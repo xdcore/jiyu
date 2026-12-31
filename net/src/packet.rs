@@ -245,6 +245,26 @@ pub fn echoes(src: Ipv4Addr) -> impl Iterator<Item = Vec<u8>> {
     })
 }
 
+/// A small ping from `src`, by its number: how long the way takes just now (`crate::shape`).
+pub fn echo(src: Ipv4Addr, (to, number): crate::shape::Ask) -> Vec<u8> {
+    let mut ip = vec![0x45, 0, 0, 64, 0, 0, 0x40, 0, 64, 1, 0, 0];
+    ip.extend(src.octets());
+    ip.extend(to.octets());
+    let sum = fold(checksum(0, &ip));
+    ip[10..12].copy_from_slice(&sum.to_be_bytes());
+    ip.extend([8, 0, 0, 0, ECHO[0], ECHO[1]]);
+    ip.extend(number.to_be_bytes());
+    ip.resize(64, 0);
+    let sum = fold(checksum(0, &ip[20..]));
+    ip[22..24].copy_from_slice(&sum.to_be_bytes());
+    ip
+}
+
+/// The number of an `echo` that came back.
+pub fn answered(packet: &[u8]) -> Option<u16> {
+    (packet.len() == 64 && echoed(packet).is_some()).then(|| u16::from_be_bytes([packet[26], packet[27]]))
+}
+
 /// The length of one of `echoes` that came back.
 pub fn echoed(packet: &[u8]) -> Option<u16> {
     (packet.len() >= 28 && packet[0] == 0x45 && packet[9] == 1 && packet[20] == 0 && packet[24..26] == ECHO).then_some(packet.len() as u16)

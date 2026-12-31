@@ -1881,6 +1881,7 @@ export component AppWindow inherits Window {
     // no switch without it: the kernel's TCP is as it is then, and Jiyu's own always has BBR
     in property <bool> inbound-bbr-kernel: true;
     in-out property <bool> inbound-fewer-acks: true;
+    in-out property <bool> inbound-smooth-upload: true;
     in-out property <bool> inbound-local-auth;
     in-out property <string> inbound-secret;
     in-out property <bool> inbound-lan;
@@ -1979,8 +1980,19 @@ export component AppWindow inherits Window {
     // keys go to what has the focus, which is gone with the page or the window it was on
     property <string> place: root.page + "," + root.section + (root.adding ? ",a" : "") + (root.configs-open ? ",c" : "");
     changed place => { if !root.adding { back-keys.focus(); } }
-    // the config picked, as it is put on the clipboard; "": there is none
-    callback copied-config() -> string;
+    // a config of the profile's, as others are given it; "": there is none
+    callback shared-config(int) -> string;
+    // puts it on the clipboard
+    function share(i: int) {
+        clipboard.text = root.shared-config(i);
+        if clipboard.text != "" {
+            clipboard.select-all();
+            clipboard.copy();
+        }
+        root.said = root.message;
+    }
+    // a message that is no error's
+    property <string> said;
     // the way to the clipboard
     clipboard := TextEdit {
         visible: false;
@@ -2010,11 +2022,7 @@ export component AppWindow inherits Window {
                     return accept;
                 }
                 if event.text.to-lowercase() == "c" {
-                    clipboard.text = root.copied-config();
-                    if clipboard.text != "" {
-                        clipboard.select-all();
-                        clipboard.copy();
-                    }
+                    root.share(root.picked);
                     return accept;
                 }
             }
@@ -2205,6 +2213,10 @@ export component AppWindow inherits Window {
                                         text: "Edit config";
                                         clicked => { root.edit-config(root.picked); }
                                     }
+                                    if !root.profile-builtin && root.configs.length > 0: MenuRow {
+                                        text: "Share";
+                                        clicked => { root.share(root.picked); }
+                                    }
                                     // on Android each config that is no subscription's is a profile of its own
                                     if !root.profile-builtin && (root.profile-remote || !root.android-ui): MenuRow {
                                         text: root.profile-remote ? "Edit subscription" : "Edit source";
@@ -2300,7 +2312,7 @@ export component AppWindow inherits Window {
                     }
                     if root.message != "": Text {
                         text: root.message;
-                        color: Theme.danger;
+                        color: root.message == root.said ? Theme.ok : Theme.danger;
                         wrap: word-wrap;
                         horizontal-alignment: center;
                     }
@@ -3458,6 +3470,17 @@ export component AppWindow inherits Window {
                         }
                         Note {
                             text: "For TCP in every protocol: a full download's acknowledgements go together, which leaves the upload free. On a line with little upload, such as ADSL, downloads are faster.";
+                        }
+                    }
+                    VerticalLayout {
+                        spacing: 6px;
+                        SwitchRow {
+                            text: "Smooth upload";
+                            checked <=> root.inbound-smooth-upload;
+                            toggled => { root.settings-changed(); }
+                        }
+                        Note {
+                            text: "For WireGuard over UDP: jiyu udp, Proton, WARP and AmneziaWG too. On a line with little upload it finds how much goes, sends just under that and lets games and calls go first, so that an upload does not make them wait or lose packets. A fast line is left as it is.";
                         }
                     }
                     Field {
@@ -5534,6 +5557,17 @@ export component AppWindow inherits Window {
                                     clicked => {
                                         root.configs-open = false;
                                         root.edit-config(i);
+                                    }
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                Button {
+                                    text: "Share";
+                                    clicked => {
+                                        // Home says what was copied
+                                        root.configs-open = false;
+                                        root.share(i);
                                     }
                                 }
                             }
