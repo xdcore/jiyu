@@ -70,6 +70,9 @@ mod hosts;
 #[path = "../../src/tools.rs"]
 mod tools;
 #[cfg(target_os = "android")]
+#[path = "../../src/cdn.rs"]
+mod cdn;
+#[cfg(target_os = "android")]
 #[path = "../../src/tor.rs"]
 mod tor;
 #[cfg(target_os = "android")]

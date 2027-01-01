@@ -266,6 +266,10 @@ picked by `cfg` (`#[cfg_attr(windows, path = …)]`). A change to one side's fil
   `ONLY=line` with `SMOOTH=false` beside it, and `UP=100mbit QUEUE=600`.
 - `tools.rs`: the page Net tools (DNS by a server the user names, TCP, HTTP, ping), past the tunnel or through the connection that runs.
   Through it DNS by UDP goes by TCP, and a ping only where the VPN's TUN takes this process's packets.
+- `cdn.rs`: the page's CDN scanner: on which addresses and ports the sites of `cdn/` (some 1,000 behind each of Cloudflare, Fastly and Akamai, each proven by its certificate
+  from a free network, with no adult, betting or military ones) are reached. A router holds a TCP connection for minutes: at 25 a second the owner's took no new one after some
+  500 to 2000, for 3 to 5 minutes, and only what was open went on, so a ping begun before shows nothing: judge it by new connections. So 12 a second, each ended by a reset, which a router forgets sooner; `lost` tells a full line from a
+  silent site, waits, asks again and goes slower. A filter's cut is quick and final; silence is asked twice. Test: `cdn::tests::live`, `N=`, `SKIP=`, `CDN=`.
 - `resolvers.rs`: DNSTT's resolver scan and bank (`resolver_bank.txt` in the data folder). One socket, nothing kept of silent
   addresses; batches of 10 s with control questions, slower for good once those are lost. Never scan past 50 a second on the
   owner's network: 300 cut their internet. Its ranges `iran_ipv4.txt`, and `iran_resolvers.txt`, 60,000 known resolvers (Known resolvers on the page). Its test on the internet: `resolvers::tests::live`, `LIST=` a file.
@@ -382,6 +386,7 @@ Android's side of each is the file of the same name in `android/src/`.
 | DNS: only the user's two servers, for a proxy's server too | `net/src/dns.rs`, `relay::relay` |
 | Hosts: names with addresses of the user's, before any server, for fetches too | `net/src/dns.rs`, `src/hosts.rs` (the page, both apps) |
 | Net tools: DNS, TCP, HTTP and ping, Direct or Proxy | `net/src/tools.rs`, `src/tools.rs` (the page, both apps) |
+| CDN scanner (Net tools): on which addresses and ports sites behind Cloudflare, Fastly and Akamai are reached | `net/src/cdn.rs`, `src/cdn.rs` (the page, both apps) |
 | BBR: a loss does not slow what TCP sends | `net/src/congestion.rs`, `service/src/wg/net.rs`; Windows: `firewall.rs` `Template` |
 | Fewer ACKs: a download by TCP leaves the upload free, in every protocol | `net/src/roam.rs`, `net/src/acks.rs`; Windows: the same `Template` |
 | Smooth upload: beside an upload on a slow line a game over WireGuard waits and loses less | `net/src/shape.rs` |

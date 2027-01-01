@@ -293,6 +293,10 @@ fn android_main(app: AndroidApp) {
     here(&saved);
     crate::hosts::bind(&ui);
     agents::bind(&ui);
+    crate::cdn::bind(&ui, {
+        let weak = ui.as_weak();
+        move || Ok(settings::snapshot(&weak.unwrap()))
+    });
     crate::tools::bind(&ui, {
         let data = data.clone();
         move |ui| Ok((settings::snapshot(ui), false, data.clone()))
@@ -785,6 +789,8 @@ fn working(ui: &AppWindow) -> String {
     let test = |what: &str, progress: slint::SharedString| format!("Testing {what} {progress}").trim_end().to_string();
     if ui.get_dnstt_scanning() {
         ui.get_dnstt_note().into()
+    } else if ui.get_cdn_scanning() {
+        format!("Scanning CDNs: {}", ui.get_cdn_note())
     } else if ui.get_psiphon_scanning() {
         format!("Scanning a CDN: {}", ui.get_psiphon_scan_note())
     } else if ui.get_argo_testing() {

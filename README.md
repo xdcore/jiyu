@@ -23,7 +23,8 @@ The window and the logo take the system's theme and colour, or those picked in S
 
 Settings > DNS has a Hosts table: a name (or `*.name`, for all under it) and the address to use for it, before any DNS server is asked.
 Settings > Net tools asks a DNS server of your choice for a domain, opens a TCP connection, shows what a site answers over HTTP, or pings,
-directly or through the connection that runs. The switch BBR in Settings > Inbound (on) keeps TCP from slowing down when packets are lost;
+directly or through the connection that runs. Its CDN scanner tries some 3,300 well known sites behind Cloudflare, Fastly and Akamai and lists
+on which addresses, and which of six ports, your network lets you reach them. The switch BBR in Settings > Inbound (on) keeps TCP from slowing down when packets are lost;
 that is of what your device sends, as the speed of a download is the server's to choose. It is not shown where the system has no BBR. Fewer
 ACKs beside it (on) lets a download use much less of your upload, in every protocol, which makes it faster on lines such as ADSL. With Ctrl+C and Ctrl+V a config is copied and added.
 

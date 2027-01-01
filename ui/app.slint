@@ -84,6 +84,17 @@ export struct ResolverRow {
     ip: string,
     detail: string,
 }
+export struct PortTick {
+    label: string,
+    on: bool,
+}
+// An address that the CDN scanner reached: whose it is, and on which ports.
+export struct CdnRow {
+    name: string,
+    ip: string,
+    ports: string,
+    took: string,
+}
 // A DNS tunnel's protocol, as the Protocol tab lists it: picked, the one that connects.
 export struct TunnelRow {
     key: string,
@@ -1853,6 +1864,21 @@ export component AppWindow inherits Window {
     in-out property <bool> tool-failed;
     in-out property <string> tool-result;
     callback tool-run();
+    // the CDN scanner, the page's second tab: the CDN, all of them first, the ports with those ticked, and what it reached
+    property <int> tools-tab;
+    in property <[string]> cdn-labels;
+    in-out property <int> cdn-index;
+    in property <[PortTick]> cdn-ports;
+    callback cdn-port-toggled(int, bool);
+    in property <bool> cdn-scanning;
+    in property <float> cdn-progress;
+    in property <string> cdn-note;
+    in property <bool> cdn-failed;
+    in property <[CdnRow]> cdn-found;
+    callback cdn-scan();
+    callback cdn-stop();
+    // all that was reached, as text
+    callback cdn-list() -> string;
     in property <[string]> noise-levels;
     in-out property <int> noise-index;
     in-out property <string> noise-count;
@@ -1992,12 +2018,15 @@ export component AppWindow inherits Window {
     callback shared-config(int) -> string;
     // puts it on the clipboard
     function share(i: int) {
-        clipboard.text = root.shared-config(i);
+        root.to-clipboard(root.shared-config(i));
+        root.said = root.message;
+    }
+    function to-clipboard(text: string) {
+        clipboard.text = text;
         if clipboard.text != "" {
             clipboard.select-all();
             clipboard.copy();
         }
-        root.said = root.message;
     }
     // a message that is no error's
     property <string> said;
@@ -2851,7 +2880,7 @@ export component AppWindow inherits Window {
                 SectionRow {
                     title: "Net tools";
                     icon: Icons.speed;
-                    description: "DNS lookup, TCP handshake, HTTP request, ping";
+                    description: "DNS lookup, TCP handshake, HTTP request, ping, CDN scanner";
                     clicked => { root.section = 16; }
                 }
             }
@@ -3325,7 +3354,134 @@ export component AppWindow inherits Window {
                         }
                     }
                 }
-                if root.section == 16: Card {
+                if root.section == 16: HorizontalLayout {
+                    alignment: start;
+                    spacing: 6px;
+                    TabPill {
+                        text: "Tests";
+                        active: root.tools-tab == 0;
+                        clicked => { root.tools-tab = 0; }
+                    }
+                    TabPill {
+                        text: "CDN scanner";
+                        active: root.tools-tab == 1;
+                        clicked => { root.tools-tab = 1; }
+                    }
+                }
+                if root.section == 16 && root.tools-tab == 1: Card {
+                    title: "SCAN";
+                    Field {
+                        label: "Sites behind";
+                        ComboBox {
+                            enabled: !root.cdn-scanning;
+                            model: root.cdn-labels;
+                            current-index <=> root.cdn-index;
+                        }
+                    }
+                    Field {
+                        label: "Ports";
+                        HorizontalLayout {
+                            alignment: start;
+                            for p[i] in root.cdn-ports: HorizontalLayout {
+                                if i < 3: CheckBox {
+                                    width: 96px;
+                                    text: p.label;
+                                    checked: p.on;
+                                    enabled: !root.cdn-scanning;
+                                    toggled => { root.cdn-port-toggled(i, self.checked); }
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            alignment: start;
+                            for p[i] in root.cdn-ports: HorizontalLayout {
+                                if i >= 3: CheckBox {
+                                    width: 96px;
+                                    text: p.label;
+                                    checked: p.on;
+                                    enabled: !root.cdn-scanning;
+                                    toggled => { root.cdn-port-toggled(i, self.checked); }
+                                }
+                            }
+                        }
+                        Note {
+                            text: "Each address that DNS gives for a site is tried on these ports, by a TLS handshake under the site's name. From this device, past Jiyu's connection, with no spoof. It goes slowly, as a home router holds only so many connections, and waits if yours is full. A port that 30 addresses of a CDN don't have is not tried on the rest.";
+                        }
+                    }
+                    if root.cdn-scanning: ProgressIndicator {
+                        height: 4px;
+                        progress: root.cdn-progress;
+                    }
+                    if root.cdn-note != "": Note {
+                        danger: root.cdn-failed;
+                        text: root.cdn-note;
+                    }
+                    if root.android-ui && root.cdn-scanning: Note {
+                        text: "It goes on with the screen off or another app open. Closing Jiyu ends it.";
+                    }
+                    MainButton {
+                        text: root.cdn-scanning ? "Stop" : "Start scan";
+                        primary: !root.cdn-scanning;
+                        clicked => {
+                            if root.cdn-scanning { root.cdn-stop(); } else { root.cdn-scan(); }
+                        }
+                    }
+                }
+                if root.section == 16 && root.tools-tab == 1 && root.cdn-found.length > 0: Card {
+                    title: "REACHED";
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Note {
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                            text: root.cdn-found.length + " addresses, the fastest first. The CDN answers on these ports; the site's own server may not.";
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Button {
+                                text: "Copy all";
+                                clicked => { root.to-clipboard(root.cdn-list()); }
+                            }
+                        }
+                    }
+                    ListView {
+                        height: min(420px, root.cdn-found.length * 50px);
+                        for row in root.cdn-found: VerticalLayout {
+                            height: 50px;
+                            padding-right: 12px;
+                            alignment: center;
+                            spacing: 2px;
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: row.name;
+                                    color: Theme.text;
+                                    overflow: elide;
+                                }
+                                Note {
+                                    text: row.took;
+                                    wrap: no-wrap;
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Note {
+                                    text: row.ip;
+                                    wrap: no-wrap;
+                                }
+                                Note {
+                                    horizontal-stretch: 1;
+                                    text: row.ports;
+                                    horizontal-alignment: right;
+                                    overflow: elide;
+                                    wrap: no-wrap;
+                                }
+                            }
+                        }
+                    }
+                }
+                if root.section == 16 && root.tools-tab == 0: Card {
                     Field {
                         label: "Test";
                         ComboBox {
@@ -3361,7 +3517,7 @@ export component AppWindow inherits Window {
                         clicked => { root.tool-run(); }
                     }
                 }
-                if root.section == 16 && root.tool-result != "" && !root.tool-busy: Card {
+                if root.section == 16 && root.tools-tab == 0 && root.tool-result != "" && !root.tool-busy: Card {
                     title: root.tool-failed ? "FAILED" : "RESULT";
                     ListEdit {
                         initial: root.tool-result;

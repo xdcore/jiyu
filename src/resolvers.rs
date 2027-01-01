@@ -202,7 +202,7 @@ fn run(scan: Scan, stopped: tokio::sync::oneshot::Receiver<()>, weak: &slint::We
     });
 }
 
-fn time(seconds: u64) -> String {
+pub fn time(seconds: u64) -> String {
     match seconds {
         s if s < 60 => format!("{s} s"),
         s if s < 3600 => format!("{} min", s / 60),

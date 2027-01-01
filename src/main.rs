@@ -5,6 +5,7 @@ mod agent;
 mod agents;
 mod argo;
 mod captcha;
+mod cdn;
 mod configs;
 mod core;
 mod countries;
@@ -593,6 +594,10 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     hosts::bind(&ui);
+    cdn::bind(&ui, {
+        let settings = settings.clone();
+        move || serde_json::from_str(&settings.lock().unwrap().core_json(false)).map_err(|e| e.to_string())
+    });
     tools::bind(&ui, {
         let settings = settings.clone();
         move |_| {

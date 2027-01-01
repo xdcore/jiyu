@@ -92,6 +92,7 @@ pub mod warp_link;
 mod webrtc;
 pub mod xhttp;
 
+pub mod cdn;
 pub mod chain;
 pub mod config;
 pub mod congestion;

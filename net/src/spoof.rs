@@ -53,7 +53,9 @@ pub use system::rest;
 #[cfg(windows)]
 pub(crate) use system::Low;
 #[cfg(windows)]
-use system::{Info, Pages, ends_at_once, is_root, out, raw, same_way, samples, stream};
+use system::{Info, Pages, is_root, out, raw, same_way, samples, stream};
+#[cfg(windows)]
+pub(crate) use system::ends_at_once;
 
 /// Asked for by the test, at any of Cloudflare's addresses: the first that does not open without the spoof
 const TEST_NAMES: [&str; 2] = ["discord.com", "www.cloudflare.com"];
@@ -665,7 +667,7 @@ impl Way {
 
 /// A reset at a socket's end: nothing of it stays at the server.
 #[cfg(unix)]
-fn ends_at_once(socket: &impl AsRawFd) {
+pub(crate) fn ends_at_once(socket: &impl AsRawFd) {
     let linger = libc::linger { l_onoff: 1, l_linger: 0 };
     // SAFETY: setsockopt with a linger
     unsafe { libc::setsockopt(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_LINGER, (&raw const linger).cast(), size_of_val(&linger) as _) };

@@ -127,7 +127,7 @@ pub(super) fn same_way(from: &TcpStream, to: RawFd) -> io::Result<()> {
 }
 
 /// A socket's end is a reset: nothing of it stays at the server.
-pub(super) fn ends_at_once(socket: &impl AsRawFd) {
+pub(crate) fn ends_at_once(socket: &impl AsRawFd) {
     let linger = LINGER { l_onoff: 1, l_linger: 0 };
     // SAFETY: setsockopt with a linger
     unsafe { setsockopt(socket.as_raw_fd() as SOCKET, SOL_SOCKET, SO_LINGER, (&raw const linger).cast(), size_of::<LINGER>() as i32) };
