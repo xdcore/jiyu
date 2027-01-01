@@ -1486,6 +1486,7 @@ fn show_settings(ui: &AppWindow, s: &store::Settings) {
     ui.set_mhr_key(s.mhr.auth_key.as_str().into());
     ui.set_mhr_worker(s.mhr.worker_url.as_str().into());
     ui.set_mhr_front(s.mhr.front.as_str().into());
+    ui.set_mhr_server(s.mhr.server.as_str().into());
     ui.set_mhr_names(s.mhr.server_names.join("\n").into());
     ui.set_remote_dns(s.remote_dns.as_str().into());
     ui.set_direct_dns(s.direct_dns.as_str().into());
@@ -1577,6 +1578,7 @@ fn read_settings(ui: &AppWindow, s: &mut store::Settings) {
     s.mhr.auth_key = ui.get_mhr_key().trim().to_string();
     s.mhr.worker_url = ui.get_mhr_worker().trim().to_string();
     s.mhr.front = ui.get_mhr_front().trim().to_string();
+    s.mhr.server = ui.get_mhr_server().trim().to_string();
     s.mhr.server_names = lines(ui.get_mhr_names());
     let (theme, colour) = look::read(ui);
     (s.theme, s.colour) = (theme.into(), colour.into());
@@ -2403,6 +2405,7 @@ fn show_chain(ui: &AppWindow, s: &store::Settings) {
         "tor" => 15,
         "proton" => 12,
         "argo" => 9,
+        "mhr" => 5,
         "fragment" => 7,
         _ => -1,
     });

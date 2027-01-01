@@ -444,7 +444,7 @@ impl Drop for Running {
 async fn new_udp(to: SocketAddr, veil: Option<&jiyu_net::stealth::Veil>) -> std::io::Result<tokio::net::UdpSocket> {
     let socket = marked_udp(to)?;
     if let Some(veil) = veil {
-        veil.join(&socket).await?;
+        veil.join(&socket, false).await?;
     }
     Ok(socket)
 }

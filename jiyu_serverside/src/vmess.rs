@@ -23,7 +23,7 @@ fn new(place: &str, before: &str) -> Value {
     json!({"host": "", "port": 443, "domain": "", "certificate": "", "key": "", "site": "", place: format!("{before}{name}"), "dns": "1.1.1.1", "users": []})
 }
 
-fn user(_: &Value) -> Result<Value, String> {
+pub fn user(_: &Value) -> Result<Value, String> {
     let mut id = random::<16>();
     // a random UUID, by its version and variant
     (id[6], id[8]) = (id[6] & 0x0f | 0x40, id[8] & 0x3f | 0x80);
@@ -57,12 +57,18 @@ pub struct Server {
 
 impl Server {
     pub fn new(settings: &Value, over_grpc: bool) -> Result<Arc<Server>, String> {
+        let (place, what) = if over_grpc { ("service", "VMess over gRPC") } else { ("path", "VMess over WebSocket") };
+        Server::at(settings, text(settings, place).into(), what)
+    }
+
+    /// `what`: its name in the journal.
+    pub fn at(settings: &Value, place: String, what: &str) -> Result<Arc<Server>, String> {
         let mut out = Out::new(text(settings, "dns"))?;
         // for the tests, whose sites are on this very computer
         out.private = std::env::var_os("JIYU_SERVER_PRIVATE").is_some();
         let known = Users::new(users(settings).iter().map(|user| text(user, "id")))?;
-        eprintln!("VMess over {} on port {}, {} users", if over_grpc { "gRPC" } else { "WebSocket" }, settings["port"], users(settings).len());
-        Ok(Arc::new(Server { place: text(settings, if over_grpc { "service" } else { "path" }).into(), users: known, out }))
+        eprintln!("{what} on port {}, {} users", settings["port"], users(settings).len());
+        Ok(Arc::new(Server { place, users: known, out }))
     }
 
     /// A connection of a user's, out of its WebSocket or gRPC.

@@ -1551,6 +1551,7 @@ export component AppWindow inherits Window {
     in-out property <string> mhr-key;
     in-out property <string> mhr-worker;
     in-out property <string> mhr-front;
+    in-out property <string> mhr-server;
     in-out property <string> mhr-names;
     in property <string> mhr-note;
     callback mhr-new-key();
@@ -3221,6 +3222,20 @@ export component AppWindow inherits Window {
                     }
                     Text {
                         text: root.mhr-note != "" ? root.mhr-note : "script.google.com > New project: paste Code.gs, Deploy > New deployment > Web app, Execute as: Me, Who has access: Anyone; copy the Deployment ID above.";
+                        color: Theme.muted;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                    Field {
+                        label: "Your server (optional)";
+                        HintLineEdit {
+                            text <=> root.mhr-server;
+                            hint-text: "http://…  the line that jiyu-mhr prints there";
+                            edited => { root.settings-changed(); }
+                        }
+                    }
+                    Text {
+                        text: "With a server of yours behind the script MHR carries everything, every app and UDP too, needs no certificate, and can be a hop in Settings > Chain. Google sees neither the sites nor the content then. Empty: web requests alone.";
                         color: Theme.muted;
                         font-size: 12px;
                         wrap: word-wrap;

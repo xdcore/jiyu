@@ -33,6 +33,8 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
+pub mod pieces;
+
 const SCRIPT_HOST: &str = "script.google.com";
 /// How long the first request waits for others to share its call: a page's requests come together
 const BATCH_WINDOW: Duration = Duration::from_millis(5);
@@ -154,6 +156,11 @@ impl Options {
         let hello = crate::tls::hello(s.get("tls-fingerprint").and_then(Value::as_str).unwrap_or(""));
         Ok(Options { ids, auth_key, front, server_names, scanner, hello, tricks: Tricks::from_settings(s, false)? })
     }
+}
+
+/// Whether the profile the settings name is MHR with no server of the user's own behind it (`pieces`): web requests alone.
+pub fn web_alone(s: &Value) -> bool {
+    s["builtin-profile"] == "mhr" && s["mhr"]["server"].as_str().is_none_or(|line| line.trim().is_empty())
 }
 
 /// One request for the script (Code.gs): method, URL, headers, body, its type.
@@ -304,6 +311,13 @@ impl Relay {
     pub async fn fetch(&self, request: Request) -> Result<Answer, String> {
         let (done, answer) = oneshot::channel();
         self.queue.send(Call { request, done }).map_err(|_| "MHR: closed".to_string())?;
+        answer.await.map_err(|_| "MHR: closed".to_string())?
+    }
+
+    /// The same in a run of its own: the script answers all of a run's requests at once, so one that waits holds up the others.
+    async fn alone(&self, request: Request) -> Result<Answer, String> {
+        let (done, answer) = oneshot::channel();
+        self.send(vec![Call { request, done }]).await;
         answer.await.map_err(|_| "MHR: closed".to_string())?
     }
 
@@ -873,8 +887,11 @@ async fn answer(relay: &Relay, request: http::Request<hyper::body::Incoming>, sc
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// What the script answers to a run.
+    pub(crate) type Script = Arc<dyn Fn(Value) -> Pin<Box<dyn Future<Output = String> + Send>> + Send + Sync>;
 
     #[test]
     fn options_as_the_core_checks_them() {
@@ -933,20 +950,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// A Google front as Apps Script answers through it: a POST to the deployment is redirected to
-    /// script.googleusercontent.com, whose GET answers the requests it was given. Its address, and how
-    /// many script runs it had with how many requests.
+    /// A front whose script says what it was asked. Its address, and how many script runs it had with how many requests.
     async fn front(ca: &Authority, key: &'static str) -> (SocketAddr, Arc<Mutex<Vec<usize>>>) {
+        let one = |r: &Value| {
+            let said = format!("you asked {} {}", r["m"].as_str().unwrap(), r["u"].as_str().unwrap());
+            json!({"s": 200, "h": {"x-seen": r["h"].clone().to_string(), "content-encoding": "gzip"}, "b": base64::engine::general_purpose::STANDARD.encode(said)})
+        };
+        let script = move |v: Value| {
+            let answer = match v.get("q") {
+                Some(q) => json!({"q": q.as_array().unwrap().iter().map(one).collect::<Vec<_>>()}),
+                None => one(&v),
+            };
+            Box::pin(async move { answer.to_string() }) as Pin<Box<dyn Future<Output = String> + Send>>
+        };
+        front_of(ca, key, Arc::new(script)).await
+    }
+
+    /// A Google front as Apps Script answers through it: a POST to the deployment runs the script, then is redirected to
+    /// script.googleusercontent.com, whose GET has what it said.
+    pub(crate) async fn front_of(ca: &Authority, key: &'static str, script: Script) -> (SocketAddr, Arc<Mutex<Vec<usize>>>) {
         let acceptor = ca.acceptor("www.google.com", b"\x02h2\x08http/1.1").unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let runs = Arc::new(Mutex::new(Vec::new()));
-        let pending: Arc<Mutex<HashMap<String, Value>>> = Default::default();
+        let said: Arc<Mutex<Vec<Option<String>>>> = Default::default();
         let counted = runs.clone();
         tokio::spawn(async move {
             loop {
                 let (tcp, _) = listener.accept().await.unwrap();
-                let (acceptor, runs, pending) = (acceptor.clone(), counted.clone(), pending.clone());
+                let (acceptor, runs, said, script) = (acceptor.clone(), counted.clone(), said.clone(), script.clone());
                 tokio::spawn(async move {
                     let ssl = btls::ssl::Ssl::new(acceptor.context()).unwrap();
                     let mut tls = tokio_btls::SslStream::new(ssl, tcp).unwrap();
@@ -954,7 +986,7 @@ mod tests {
                         return;
                     }
                     let service = hyper::service::service_fn(move |request: http::Request<hyper::body::Incoming>| {
-                        let (runs, pending) = (runs.clone(), pending.clone());
+                        let (runs, said, script) = (runs.clone(), said.clone(), script.clone());
                         async move {
                             let path = request.uri().path().to_string();
                             let query = request.uri().query().unwrap_or("").to_string();
@@ -964,27 +996,25 @@ mod tests {
                                 let v: Value = serde_json::from_slice(&body).unwrap();
                                 assert_eq!(v["k"], key, "the key");
                                 runs.lock().unwrap().push(v.get("q").and_then(Value::as_array).map_or(1, Vec::len));
-                                let id = format!("{}", pending.lock().unwrap().len());
-                                pending.lock().unwrap().insert(id.clone(), v);
+                                let answer = script(v).await;
+                                let id = said.lock().unwrap().len();
+                                said.lock().unwrap().push(Some(answer));
                                 *response.status_mut() = http::StatusCode::FOUND;
                                 response.headers_mut().insert("location", format!("https://script.googleusercontent.com/macros/echo?id={id}").parse().unwrap());
                             } else {
                                 assert_eq!(path, "/macros/echo");
-                                let v = pending.lock().unwrap().remove(query.trim_start_matches("id=")).unwrap();
-                                let one = |r: &Value| {
-                                    let said = format!("you asked {} {}", r["m"].as_str().unwrap(), r["u"].as_str().unwrap());
-                                    json!({"s": 200, "h": {"x-seen": r["h"].clone().to_string(), "content-encoding": "gzip"}, "b": base64::engine::general_purpose::STANDARD.encode(said)})
-                                };
-                                let answer = match v.get("q") {
-                                    Some(q) => json!({"q": q.as_array().unwrap().iter().map(one).collect::<Vec<_>>()}),
-                                    None => one(&v),
-                                };
-                                *response.body_mut() = Full::new(Bytes::from(answer.to_string()));
+                                let answer = said.lock().unwrap()[query.trim_start_matches("id=").parse::<usize>().unwrap()].take().unwrap();
+                                *response.body_mut() = Full::new(Bytes::from(answer));
                             }
                             Ok::<_, Infallible>(response)
                         }
                     });
-                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new()).serve_connection(TokioIo::new(tls), service).await;
+                    // the relay goes over to HTTP/1.1 once HTTP/2 failed
+                    if tls.ssl().selected_alpn_protocol() == Some(b"h2") {
+                        let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new()).serve_connection(TokioIo::new(tls), service).await;
+                    } else {
+                        let _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(tls), service).await;
+                    }
                 });
             }
         });

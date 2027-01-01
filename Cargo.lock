@@ -4208,7 +4208,7 @@ dependencies = [
 
 [[package]]
 name = "jiyu"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "base64 0.22.1",
  "btls-sys",
@@ -4239,7 +4239,7 @@ dependencies = [
 
 [[package]]
 name = "jiyu-android"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "base64 0.22.1",
  "btls-sys",
@@ -4258,7 +4258,7 @@ dependencies = [
 
 [[package]]
 name = "jiyu-net"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "aes 0.8.4",
  "async-trait",
@@ -4344,7 +4344,7 @@ dependencies = [
 
 [[package]]
 name = "jiyu-service"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "base64 0.22.1",
  "boringtun",

@@ -39,14 +39,14 @@ pub fn is_argo(settings: &Value) -> bool {
 /// the apps the user gave it to trust.
 fn running(settings: &Value) -> Result<String, String> {
     let url = address(settings)?;
-    Ok(if settings["builtin-profile"] == "mhr" { url.replacen("https://", "http://", 1) } else { url })
+    Ok(if mhr::web_alone(settings) { url.replacen("https://", "http://", 1) } else { url })
 }
 
-/// The chain that the profile the settings name (a built-in one, else `config`) connects with; None: MHR alone, which is none.
+/// The chain that the profile the settings name (a built-in one, else `config`) connects with; None: MHR for web requests alone, which is none.
 pub fn plan(settings: &Value, config: &str) -> Result<Option<Plan>, String> {
     Ok(match (active(settings), settings["builtin-profile"].as_str().unwrap_or("")) {
         (true, _) => Some(Plan::new(settings, config)?),
-        (false, "mhr") => None,
+        (false, "mhr") if mhr::web_alone(settings) => None,
         (false, "") => {
             crate::chain::supported(config, settings)?;
             Some(Plan::single(settings, config))
@@ -65,7 +65,6 @@ pub(crate) fn device(config: &str) -> Option<String> {
 /// The delay of the profile the settings name, with their chain. `data` is the app's own folder.
 pub async fn delay(settings: &Value, config: &str, data: &Path) -> Result<Duration, String> {
     let url = address(settings)?;
-    let profile = settings["builtin-profile"].as_str().unwrap_or("");
     let Some(plan) = plan(settings, config)? else { return relayed(settings, mhr::plain_dial(), &url).await };
     static DEVICES: Mutex<Option<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = Mutex::new(None);
     let one = device(config).map(|key| DEVICES.lock().unwrap().get_or_insert_default().entry(key).or_default().clone());
@@ -76,7 +75,7 @@ pub async fn delay(settings: &Value, config: &str, data: &Path) -> Result<Durati
     let opening = Chain::open(&plan, dns::Ways::plain(), data, quiet());
     let within = plan.within();
     let chain = tokio::time::timeout(within, opening).await.map_err(|_| format!("no tunnel in {} s", within.as_secs()))??;
-    let tested = if profile == "mhr" { relayed(settings, chain.exit.dial(), &url).await } else { through(&chain.exit, settings, &url, FIRST).await };
+    let tested = if mhr::web_alone(settings) { relayed(settings, chain.exit.dial(), &url).await } else { through(&chain.exit, settings, &url, FIRST).await };
     // nothing waits for Argo's goodbye
     tokio::spawn(async move { chain.goodbye().await });
     tested

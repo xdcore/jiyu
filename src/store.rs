@@ -500,6 +500,8 @@ pub struct Mhr {
     pub worker_url: String,
     /// The Google front; empty, the core's scanner finds one
     pub front: String,
+    /// The user's own server behind the script, as jiyu-mhr prints it; empty: web requests alone
+    pub server: String,
     pub server_names: Vec<String>,
 }
 
@@ -655,6 +657,7 @@ impl Settings {
                 "auth-key": self.mhr.auth_key,
                 "worker-url": self.mhr.worker_url,
                 "front-address": self.mhr.front,
+                "server": self.mhr.server,
                 "server-names": self.mhr.server_names,
             },
         });

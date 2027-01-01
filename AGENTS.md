@@ -22,7 +22,7 @@ UI in English only. Its look is the system's, dark or light and in its colour, a
 - `android/`: the arm64 app (`android/README.md`): Java `JiyuVpn` (VpnService) and `MainActivity`, the rest Rust over `net/`.
 - `proto/`: the app's and the service's gRPC, our own now: change it freely, on both sides.
 - `jiyu_serverside/`: servers for a Linux of the owner's, each a program of its own (`README.md` there): `jiyu-stealth`, `jiyu-vmess-ws`,
-  `jiyu-vmess-grpc`. No part of the app or its packages; `build.sh` there makes static files. On one TLS port `jiyu-stealth` serves all three (`Ways`),
+  `jiyu-vmess-grpc`, `jiyu-mhr`. No part of the app or its packages; `build.sh` there makes static files. On one TLS port `jiyu-stealth` serves all three (`Ways`),
   by the first four bytes once TLS is off: a new protocol there needs some that no other begins with. All else there is a web server's (`net/src/site.rs`, a folder):
   a stranger must never be able to tell a path of the users' from one that is not there, so any answer of a new way goes through `serve::http` or `serve::refuse`.
 
@@ -193,6 +193,13 @@ picked by `cfg` (`#[cfg_attr(windows, path = …)]`). A change to one side's fil
   and Auto take those of one key one after the other (`url_test::device`).
 - `serve.rs`, `site.rs`, `vmess/accept.rs`, `WebSocket::answered` and `Gun::answered` in `v2ray.rs`: a server's side, for `jiyu_serverside` alone. They share the
   client's code, so a mistake in both does not show between them: test against another's client (`jiyu_serverside/test.sh`: Xray's).
+- `mhr/pieces.rs`: MHR with a server of the user's own behind the script (`jiyu-mhr`, port 8000; its line in Settings > MHR, `mhr.server`), which carries any TCP and UDP, as the
+  profile and as a hop of a chain either way; without a server (`mhr::web_alone`) MHR is web requests alone, the profile only, with its CA. After meek: a stream in numbered requests, in it
+  VMess over gRPC. The script and the relay send some twice and in any order, so the server gives a number that comes again what it got, and one the client is done with nothing: a change
+  there wants `what_comes_again_takes_nothing` and the faulty script of `anything_goes_through_the_script`. Each request is a run of its own (`Relay::alone`), as a run is answered only when
+  all in it are. Google's 20,000 fetches a day are what is saved (the owner's word, 2027-01-02): a tunnel nobody uses is silent (`Quiet`: gaps
+  up to five minutes), no pings of HTTP/2 (`Outbound::slow`) nor keepalives of a WireGuard inside, what goes up or down waits a little for more. `Flight` keeps little on a slow line's way.
+  An answer takes 1 to 3 s: what has a hop before it asks `Hop::slow` where that is too long for its own patience (WireGuard's first handshake, `warp_link::patience`).
 - `argo.rs`, `mhr.rs` (relay, front scanner, CA, MITM server), `proton.rs` (ways, server test), `srp.rs`, `openvpn.rs`, `noise.rs`.
 - `tunsafe.rs`, Proton's TCP and Stealth on both systems: the frames; `Waiting`, the queue before the stream (small packets first, an upload
   waits 200 ms at most: by time, as a size right for ADSL cut a 100 Mbit upload to 3; with Fewer ACKs a newer bare ACK in an older one's place). A
@@ -339,6 +346,7 @@ good for an hour from its first use. Never look for it, or for a key, in Jiyu's 
   against Xray; memory with `MEMORY=1`), `mhr.sh`, `chain.sh`, `openvpn.sh`, `plain.sh` (SOCKS, HTTP, Shadowsocks, the DNS
   tunnels, their resolvers over HTTPS and TLS too, and the URL test of each; `WAYS=` some, `KEEP=` a folder for the logs).
 - `jiyu_serverside/test.sh`: our own servers with the service as their client, in three namespaces; `ONLY=stealth`, `vmess` or `shared`, `NUMBERS=1` the speeds;
+  `ONLY=mhr` `jiyu-mhr` where only a Google front is open, with the real `Code.gs` in node behind it (`apps_script.js`), `SCRIPT_MS=1500` as slow as Google's, `LINE="1mbit 12mbit"` the owner's line; it says how many runs a page, a download and an upload take;
   `ONLY=line` a game's packets on the owner's line, `BESIDE="nothing download upload both"`, `BBR=false`, `ENGINE=chain` for Android's engine, `SMOOTH=false`, `UP=` and `QUEUE=` another line.
 - `auto.sh`: the profile Auto, three proxies of which one is dead and one dies (90 s); `THEN=` a script of yours in its network.
 - `stack.sh [apps|lines]`: `net/examples/stack.rs` on a TUN as Android's, then uploads in a tunnel over lines that delay, lose, double and
@@ -393,7 +401,7 @@ Android's side of each is the file of the same name in `android/src/`.
 | Share: a config of Mine, edited or not, as a link for any client | `net/src/import/share.rs`, `configs::shared` |
 | UDP noise (stored as `wireguard-noise`; `stun` in a new install), the only noise source: WireGuard, WARP, the QUIC protocols, mKCP, OpenVPN; not AmneziaWG, jiyu udp, DNS or Psiphon | `net/src/noise.rs` |
 | An idle or slept-through tunnel made again, noise before every handshake | `net/src/warp_link.rs`, `service/src/wg/tunnel.rs` |
-| Chain (Settings > Chain): hops (Psiphon, Tor, WARP, Proton, Argo, Config; the unblocker also Fragment), built-ins WARP, Psiphon, Tor, Proton, MHR, Fragment, DNSTT, Argo | `net/src/chain.rs`; `src/store.rs` `Chain` (the Config hop is the config picked last under Mine), `src/argo.rs` `BUILTINS` |
+| Chain (Settings > Chain): hops (Psiphon, Tor, WARP, Proton, Argo, MHR, Config; the unblocker also Fragment), built-ins WARP, Psiphon, Tor, Proton, MHR, Fragment, DNSTT, Argo; MHR is a hop too, with a server of the user's | `net/src/chain.rs`; `src/store.rs` `Chain` (the Config hop is the config picked last under Mine), `src/argo.rs` `BUILTINS` |
 | Fingerprint for every handshake: Chrome 114 to 155, Firefox 102 to 148; Auto is this system's browser; a name gone since is Auto | `net/src/tls.rs`, `src/utls.rs` (the page, both apps) |
 | User-Agent of every config's web requests: the fingerprint's browser's, or the user's own; a subscription's is another | `net/src/tls.rs` `user_agent`, `src/utls.rs` |
 | Psiphon: options (region, protocol, its port, the SNI), servers by country and protocol (rows as Proton's), tests, IPs of the user's for the CDN, the scan of a CDN | `net/src/psiphon.rs`, `src/psiphon.rs`; `src/countries.rs`, `src/edges.rs` (both apps) |
@@ -412,7 +420,7 @@ Android's side of each is the file of the same name in `android/src/`.
 | `jiyu open`: a tunnel for a program's tests, by a password good for an hour, with the time left and Revoke on the Inbound page; desktops alone | `src/agent.rs` |
 | URL test of Home and the config list, only on a tap | `net/src/url_test.rs`, `src/url_test.rs` |
 | DNSTT: DNS tunnels, configs for each protocol from links or by hand, one of them the one that connects (in `dns_tunnels.json`), spread over 1, 8, 12 or 16 resolvers; the resolver scanner (Global, a file, by hand; test domain, speed limit, the records to look for) and bank, saved as txt for other apps | `net/src/dnstt.rs`, `slipstream.rs`, `soar.rs`, `masterdns.rs`, `tunnel_links.rs`, `net/src/resolvers.rs`; `src/tunnels.rs`, `src/resolvers.rs` (the page, both apps) |
-| MHR: web requests through the user's Apps Script, a CA per install (never in backups), Google front scanner, MHR fetch route | `net/src/mhr.rs`, `src/mhr_ca.rs` |
+| MHR: web requests through the user's Apps Script, a CA per install (never in backups), Google front scanner, MHR fetch route; everything else too through the user's own server behind the script | `net/src/mhr.rs`, `net/src/mhr/pieces.rs`, `src/mhr_ca.rs` |
 | Argo: public / bridge / falcon, each at a Cloudflare address, `argo::IP` at first, the user's, or DNS's where it is blank; the ClientHello is cut only by the TLS tricks the user set; its servers close port 80; the session is signed out of at the end | `net/src/argo.rs`, `src/argo.rs` |
 
 On Android an `opacity` on a row of a list is a layer of the GPU's each: dim by colour (`IconTile`'s `dim`). System Proxy is the desktops' alone. What must outlive a

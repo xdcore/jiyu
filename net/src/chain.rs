@@ -6,20 +6,22 @@ pub const CHAIN_STATUSES: [(&str, &str); 3] = [
 /// The modes a hop offers, as Hiddify's ChainMode.extraSecurityModes and unblockerModes:
 /// the TLS tricks' fragment only gets past filtering, it hides nothing.
 pub fn chain_modes(status: &str) -> &'static [(&'static str, &'static str)] {
-    const EXTRA: [(&str, &str); 6] = [
+    const EXTRA: [(&str, &str); 7] = [
         ("warp", "WARP"),
         ("psiphon", "Psiphon"),
         ("tor", "Tor"),
         ("proton", "Proton"),
         ("argo", "Argo"),
+        ("mhr", "MHR"),
         ("profile", "Config"),
     ];
-    const UNBLOCKER: [(&str, &str); 7] = [
+    const UNBLOCKER: [(&str, &str); 8] = [
         ("psiphon", "Psiphon"),
         ("tor", "Tor"),
         ("warp", "WARP"),
         ("proton", "Proton"),
         ("argo", "Argo"),
+        ("mhr", "MHR"),
         ("fragment", "Fragment"),
         ("profile", "Config"),
     ];
@@ -30,7 +32,7 @@ pub fn chain_modes(status: &str) -> &'static [(&'static str, &'static str)] {
     }
 }
 use crate::{
-    argo, dns, fragment::Tricks, mhr::Dial, openvpn, packet,
+    argo, dns, fragment::Tricks, mhr::{Dial, pieces}, openvpn, packet,
     proxy::{self, Fixed}, psiphon,
     relay::{self, Target},
     stack::Stack, tor, tun::UdpFlow, v2ray::{Outbound, Transport}, warp_link::{self, Packets},
@@ -105,6 +107,7 @@ pub fn supported(config: &str, s: &Value) -> Result<(), String> {
     }
     Ok(())
 }
+const NO_SERVER: &str = "MHR carries web requests alone without a server of yours: add it in Settings > MHR";
 const TOR_TWICE: &str = "Tor does not go through Tor";
 impl Plan {
     /// An IP carrier for modes that forward connections through the userspace stack.
@@ -160,8 +163,9 @@ impl Plan {
         if tcp_only.is_some() && last == "profile" && crate::config::hops(config)?.last().is_some_and(proxy::needs_udp) {
             return Err("This config requires UDP. Select another first hop.".into());
         }
-        if first == "mhr" {
-            return Err("MHR relays web requests only. Use it with an Unblocker.".into());
+        // as the profile behind an Unblocker it may be without one
+        if (first == "mhr" || hop == "mhr") && pieces::Own::from_settings(s)?.is_none() {
+            return Err(NO_SERVER.into());
         }
         if let Some(name) = tcp_only && last == "warp" {
             return Err(format!("{name} requires WARP over MASQUE (HTTP/2). WireGuard needs UDP."));
@@ -374,6 +378,13 @@ impl Hop {
             _ => self.parts().is_none_or(|(client, _)| client.takes(port)),
         }
     }
+    /// Whether an answer through it takes seconds, as by MHR.
+    pub(crate) fn slow(&self) -> bool {
+        match &*self.0 {
+            Leg::Fragment(parent, _) => parent.slow(),
+            _ => self.parts().is_some_and(|(_, way)| way.slow),
+        }
+    }
     /// Whether a ping goes on through it.
     pub fn pings(&self) -> bool {
         match &*self.0 {
@@ -533,10 +544,12 @@ impl Hop {
                 }
             }
         };
+        // a tunnel that is made again each time it was silent would not be
+        let most = Duration::from_secs(if self.slow() { 3600 } else { 120 });
         let idle = async {
             loop {
-                tokio::time::sleep(Duration::from_secs(120)).await;
-                if last.lock().unwrap().elapsed() >= Duration::from_secs(120) {
+                tokio::time::sleep(most).await;
+                if last.lock().unwrap().elapsed() >= most {
                     return Ok(());
                 }
             }
@@ -878,7 +891,15 @@ impl Chain {
                     psiphon(&s, None, psiphon::Place { hop: first.clone(), servers: servers.clone(), data: folder.clone(), nested: inner, log: log.clone() }).await?
                 }
                 "tor" => onion(&s["unblocker"]["tor"], &s, first.clone(), &servers, data, &log).await?,
-                "mhr" if nested => continue,
+                "mhr" => match pieces::Own::from_settings(&s)? {
+                    Some(own) => {
+                        let (client, way) = own.open(&s, first.dial()).await?;
+                        Leg::Fixed(client, way)
+                    }
+                    // the engine relays the requests itself, by this hop
+                    None if nested => continue,
+                    None => return Err(NO_SERVER.into()),
+                },
                 _ => return Err(format!("Unsupported chain profile: {key}")),
             };
             last = Hop(Arc::new(layer));
@@ -938,6 +959,7 @@ async fn outbound(
         first.dial(),
     );
     way.chain = Some(first.clone());
+    way.slow = first.slow();
     way.udp_noise = crate::noise::from_settings(s)?.map(Arc::new);
     Ok(way)
 }
@@ -1014,7 +1036,8 @@ mod tests {
         ] {
             for &(mode, _) in chain_modes(status) {
                 let mut s = json!(
-                    { "chain-status" : status, "builtin-profile" : "warp_masque" }
+                    { "chain-status" : status, "builtin-profile" : "warp_masque",
+                    "mhr" : { "server" : "http://b831381d-6324-4d53-ad4f-8cda48b30811@192.0.2.1:8000/p" } }
                 );
                 let selected = json!(
                     { "outbounds" : [{ "type" : "trojan", "server" : "127.0.0.1",
@@ -1034,6 +1057,13 @@ mod tests {
                 }
             }
         }
+        // without a server of the user's MHR is no hop, and as the profile only behind another
+        let mhr = |status: &str, field: &str, main: &str, hop: &str| Plan::new(&json!({ "chain-status": status, "builtin-profile": main, field: { "mode": hop } }), "");
+        for (status, field) in [("unblocker", "unblocker"), ("extra_security", "extra-security")] {
+            assert_eq!(mhr(status, field, "warp_masque", "mhr").unwrap_err(), NO_SERVER);
+        }
+        assert_eq!(mhr("extra_security", "extra-security", "mhr", "psiphon").unwrap_err(), NO_SERVER);
+        assert_eq!(mhr("unblocker", "unblocker", "mhr", "psiphon").unwrap().last, "mhr");
         for mode in ["fragment", "unknown", "profile"] {
             let s = json!(
                 { "chain-status" : "extra_security", "extra-security" : { "mode" : mode }

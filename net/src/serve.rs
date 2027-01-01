@@ -2,7 +2,7 @@
 //! the internet from here. Whoever asks for none of these is answered as by any web server, with its site.
 
 use crate::dns;
-use crate::mhr::Rewind;
+use crate::mhr::{Rewind, pieces::{SERVICE, Sessions}};
 use crate::pool::Buffer;
 use crate::relay::{HALF_CLOSED, NOT_HALF_CLOSED, Target, either, quiet, write_chunks};
 use crate::site::Site;
@@ -13,7 +13,7 @@ use btls::ssl::{AlpnError, Ssl, SslAcceptor, SslFiletype, SslMethod, select_next
 use bytes::{Bytes, BytesMut};
 use http::header::{CONNECTION, DATE, HeaderValue, UPGRADE};
 use http::{Method, Request as Asked, Response};
-use http_body_util::Full;
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use std::io;
@@ -29,8 +29,8 @@ const HANDSHAKE: Duration = Duration::from_secs(10);
 const CONNECT: Duration = Duration::from_secs(5);
 /// How long a stranger's connection stays with nothing asked
 const REST: Duration = Duration::from_secs(75);
-/// A UDP flow's life with nothing in it
-const IDLE: Duration = Duration::from_secs(120);
+/// A UDP flow's life with nothing in it. The client ends its own sooner; a tunnel in MHR is left to be silent
+const IDLE: Duration = Duration::from_secs(3600);
 
 fn other(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
@@ -125,6 +125,39 @@ pub async fn refuse(io: Stream) -> io::Result<()> {
     http1(Box::new(Rewind::new(vec![0], io)), &[], &Site::default()).await.map(drop)
 }
 
+/// jiyu-mhr's sessions: in each is gRPC, and `each` of its streams goes its own way.
+pub fn sessions(each: impl Fn(Stream) + Clone + Send + Sync + 'static) -> Arc<Sessions> {
+    Sessions::new(move |io| {
+        let each = each.clone();
+        tokio::spawn(async move {
+            let (head, io) = first(io).await?;
+            http(head, io, &[], Some(SERVICE), &Site::default(), each).await
+        });
+    })
+}
+
+/// A connection to jiyu-mhr: what is posted at `path` is a piece of one of the `sessions`, all else is a web server's to answer, a request
+/// there that is no piece too.
+pub async fn pieces(io: Stream, path: &str, sessions: &Arc<Sessions>, site: &Site) -> io::Result<()> {
+    let answer = |asked: Asked<Incoming>| async move {
+        let (method, at) = (asked.method().clone(), asked.uri().path().to_string());
+        if method == Method::POST && at == path
+            && let Ok(body) = Limited::new(asked.into_body(), Sessions::MOST).collect().await
+            && let Some(answer) = sessions.answer(body.to_bytes()).await
+        {
+            return Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from(answer))));
+        }
+        Ok(site.answer(&method, &at).map(Full::new))
+    };
+    http1_builder().serve_connection(TokioIo::new(io), hyper::service::service_fn(answer)).await.map_err(other)
+}
+
+fn http1_builder() -> hyper::server::conn::http1::Builder {
+    let mut builder = hyper::server::conn::http1::Builder::new();
+    builder.timer(TokioTimer::new()).header_read_timeout(REST).title_case_headers(true);
+    builder
+}
+
 async fn http1(io: Stream, paths: &[&str], site: &Site) -> io::Result<Option<(usize, Stream)>> {
     let taken = Mutex::new(None);
     let answer = |mut asked: Asked<Incoming>| {
@@ -145,9 +178,7 @@ async fn http1(io: Stream, paths: &[&str], site: &Site) -> io::Result<Option<(us
         };
         async move { Ok::<_, std::convert::Infallible>(answer) }
     };
-    let mut builder = hyper::server::conn::http1::Builder::new();
-    builder.timer(TokioTimer::new()).header_read_timeout(REST).title_case_headers(true);
-    builder.serve_connection(TokioIo::new(io), hyper::service::service_fn(answer)).with_upgrades().await.map_err(other)?;
+    http1_builder().serve_connection(TokioIo::new(io), hyper::service::service_fn(answer)).with_upgrades().await.map_err(other)?;
     let Some((which, socket)) = taken.into_inner().unwrap() else { return Ok(None) };
     let socket = socket.await.map_err(other)?.downcast::<TokioIo<Stream>>().map_err(|_| other("an upgrade of another's"))?;
     Ok(Some((which, Box::new(WebSocket::answered(socket.io.into_inner(), BytesMut::from(socket.read_buf))))))

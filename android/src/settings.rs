@@ -128,7 +128,7 @@ pub(crate) fn show_chain(ui: &AppWindow, saved: &Value) {
     ui.set_chain_mode(mode as i32);
     let (id, name) = modes.get(mode).copied().unwrap_or(("", ""));
     ui.set_chain_edit_section(match id {
-        "warp" => 10, "psiphon" => 11, "tor" => 15, "proton" => 12, "argo" => 9, "fragment" => 7, _ => -1,
+        "warp" => 10, "psiphon" => 11, "tor" => 15, "proton" => 12, "argo" => 9, "mhr" => 5, "fragment" => 7, _ => -1,
     });
     let name = if id == "profile" { "The last config selected under Mine" } else { name };
     ui.set_chain_note(match status {
@@ -250,6 +250,7 @@ pub(crate) fn show(ui: &AppWindow, value: &Value) {
     ui.set_mhr_key(text(&mhr["auth-key"]));
     ui.set_mhr_worker(text(&mhr["worker-url"]));
     ui.set_mhr_front(text(&mhr["front-address"]));
+    ui.set_mhr_server(text(&mhr["server"]));
     ui.set_mhr_names(joined(&mhr["server-names"], "\n"));
     crate::utls::show_page(ui, value["tls-fingerprint"].as_str().unwrap_or_default(), value["user-agent"].as_str().unwrap_or_default());
     let tricks = &value["tls-tricks"];
@@ -400,6 +401,7 @@ pub(crate) fn snapshot(ui: &AppWindow) -> Value {
             "auth-key": ui.get_mhr_key().trim(),
             "worker-url": ui.get_mhr_worker().trim(),
             "front-address": ui.get_mhr_front().trim(),
+            "server": ui.get_mhr_server().trim(),
             "server-names": list(&ui.get_mhr_names()),
         },
         "tls-tricks": {

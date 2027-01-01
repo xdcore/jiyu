@@ -2,8 +2,8 @@
 
 For whoever has root on the server, a person or an agent. Every step says how to know that it worked: stop at the first that did not, and say so.
 
-The files: `jiyu-stealth`, `jiyu-vmess-ws`, `jiyu-vmess-grpc`, each a whole program for Linux x64 that needs no library, and `worker.js`, which is not for the
-server. In the end one service runs, `jiyu-stealth`, and serves all of these:
+The files: `jiyu-stealth`, `jiyu-vmess-ws`, `jiyu-vmess-grpc`, `jiyu-mhr`, each a whole program for Linux x64 that needs no library, and `worker.js`, which is not for the
+server. `jiyu-mhr` is a service by itself and has a part of its own below, "MHR's server": it needs none of the steps in between. Of the others one service runs in the end, `jiyu-stealth`, and serves all of these:
 
 | Way, and its name in Jiyu | Port |
 |---|---|
@@ -125,6 +125,29 @@ python3 -c 'import os, socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGR
 
 Nothing: a firewall (step 6). The proof is a client: the owner puts a `way=udp` link in Jiyu (1.2.0 or newer, of the same day as the server), connects, and the journal says
 `ali-phone: a handshake by UDP`. Then give the owner the links, by `./jiyu-stealth links` and the same of the other two.
+
+## MHR's server
+
+`jiyu-mhr`, by which Jiyu's MHR (Google's Apps Script) carries every app, not web pages alone. TCP 8000, no TLS: what goes through is encrypted by itself. Beside `jiyu-stealth` or without it;
+nothing of that one is touched.
+
+```sh
+ss -Hlnt '( sport = :8000 )'             # nothing. Else take another port: after "add", "port" in /etc/jiyu-mhr.json, then ./jiyu-mhr links
+timedatectl show -p NTPSynchronized      # yes: it refuses a client whose clock is 2 minutes from its own
+cd /root/jiyu && sha256sum -c SHA256SUMS --ignore-missing && chmod 755 jiyu-mhr
+./jiyu-mhr add ali                       # prints the line for Settings > MHR > Your server. It is a key: to the owner alone
+./jiyu-mhr install                       # "It runs."
+ufw allow 8000/tcp                       # where ufw is active, and the same in the cloud's own firewall. To everybody: Google's servers call it
+```
+
+Know that it works, from another computer, with the line that it printed as `http://ID@203.0.113.5:8000/PATH`:
+
+```sh
+curl -s -o /dev/null -w '%{http_code}\n' http://203.0.113.5:8000/                                                   # 404, or 200 with a "site" in the settings
+(head -c 16 /dev/urandom; head -c 20 /dev/zero) | curl -s -m 9 --data-binary @- http://203.0.113.5:8000/PATH | od -An -tx1   # 00 eight times: a session began
+```
+
+A page with 405 in the second: the path is not the one in `/etc/jiyu-mhr.json`. Nothing at all: a firewall. Another user, the links again, a new version, away with it: as in "Later", with this name.
 
 ## 443 is taken
 

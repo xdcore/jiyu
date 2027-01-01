@@ -1,4 +1,4 @@
-//! `jiyu open`: a tunnel of any protocol but MHR for a program's own tests (an AI agent's), as a proxy on the loopback, beside the
+//! `jiyu open`: a tunnel of any protocol, MHR only with a server of the user's, for a program's own tests (an AI agent's), as a proxy on the loopback, beside the
 //! connection there is and past it. Three processes: the command, which prints what it is told, a JSON object on a line; the app,
 //! found by its socket, which knows the profiles and the keys and tells neither; and the tunnel's own, a child of the app's, so the
 //! kill switch lets it by (it goes by the app's cgroup) and nothing it does can end the app or the VPN service.
@@ -232,9 +232,10 @@ fn list(p: &store::Profiles) -> Vec<String> {
 
 /// What a connect of `name` would run, with no chain; without a name, of what Home has picked, with its chain.
 fn target(mut p: store::Profiles, mut s: store::Settings, tests: &argo::Tests, name: &str, protocol: &str) -> Result<Target, String> {
-    const MHR: &str = "MHR carries web requests alone: it is not for tests";
+    const MHR: &str = "MHR carries web requests alone without a server of yours (Settings > MHR): it is not for tests";
+    let web_alone = s.mhr.server.is_empty();
     if name.is_empty() {
-        return if p.builtin == "mhr" { Err(MHR.into()) } else { crate::target(&p, s, tests, None) };
+        return if p.builtin == "mhr" && web_alone { Err(MHR.into()) } else { crate::target(&p, s, tests, None) };
     }
     s.chain.status = "off".into();
     let Some((key, _)) = argo::BUILTINS.iter().find(|b| b.0.eq_ignore_ascii_case(name)) else {
@@ -256,7 +257,7 @@ fn target(mut p: store::Profiles, mut s: store::Settings, tests: &argo::Tests, n
         target.name = all[n].2.clone();
         return Ok(target);
     };
-    if *key == "mhr" {
+    if *key == "mhr" && web_alone {
         return Err(MHR.into());
     }
     if !protocol.is_empty() {
@@ -527,7 +528,7 @@ async fn open(plan: Plan) -> Result<(Arc<Chain>, Proxy, u64), String> {
     // each socket is bound to it, and one that cannot be would go through the VPN there is
     #[cfg(unix)]
     tokio::net::UdpSocket::bind("0.0.0.0:0").await.and_then(|s| s.bind_device(Some(device.as_bytes()))).map_err(|e| format!("past the VPN by {device}: {e}"))?;
-    let chain = url_test::plan(&plan.settings, &plan.config)?.ok_or("MHR is no tunnel")?;
+    let chain = url_test::plan(&plan.settings, &plan.config)?.ok_or("MHR with no server of yours is no tunnel")?;
     std::fs::create_dir_all(&plan.folder).map_err(|e| format!("{}: {e}", plan.folder.display()))?;
     let log = Arc::new(|level: i32, message: String| {
         let level = ["trace", "debug", "info", "warn", "error"].get(level as usize).unwrap_or(&"info");

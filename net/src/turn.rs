@@ -35,8 +35,9 @@ pub(crate) const CHANNEL: [u8; 2] = [0x40, 0];
 const LIFE: u32 = 600;
 /// A request goes again after half a second, then a second, two (RFC 8489, 6.2.1), and is over after as long again
 const AGAIN: [u64; 3] = [500, 1000, 2000];
-/// All of `join`
-const JOIN: Duration = Duration::from_secs(5);
+/// All of `join`, and by a way whose answers take seconds
+pub(crate) const JOIN: Duration = Duration::from_secs(5);
+pub(crate) const JOIN_SLOWLY: Duration = Duration::from_secs(20);
 
 fn other(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(format!("TURN: {e}"))
@@ -108,8 +109,8 @@ impl Client {
     }
 
     /// The whole dialogue, on a connected socket that nobody else reads.
-    pub(crate) async fn join(&self, socket: &UdpSocket) -> io::Result<()> {
-        tokio::time::timeout(JOIN, self.talk(socket)).await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the TURN server does not answer"))?
+    pub(crate) async fn join(&self, socket: &UdpSocket, within: Duration) -> io::Result<()> {
+        tokio::time::timeout(within, self.talk(socket)).await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the TURN server does not answer"))?
     }
 
     async fn talk(&self, socket: &UdpSocket) -> io::Result<()> {
@@ -257,7 +258,7 @@ mod tests {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         socket.connect(to).await.unwrap();
         let client = Client::new(secret(&key));
-        client.join(&socket).await.unwrap();
+        client.join(&socket, JOIN).await.unwrap();
         assert_eq!(*kinds.lock().unwrap(), [0x003, 0x113, 0x003, 0x103, 0x009, 0x109]);
         assert!(client.due().is_none());
         client.joined.lock().unwrap().as_mut().unwrap().renew = Instant::now();
@@ -270,7 +271,7 @@ mod tests {
         assert_eq!([refresh, bind].map(|m| kind(server.answer(&m, from, None))), [Some(0x104), Some(0x109)]);
         let asked = server.answer(&stun(ASK, &[1; 12], &[], None), from, None).unwrap();
         assert_eq!(unmapped(&asked[attribute(&asked, MAPPED).unwrap()], &[1; 12]), Some(from), "STUN is for everybody");
-        assert!(Client::new(secret(&[8; 32])).join(&socket).await.unwrap_err().to_string().contains("not Jiyu's"));
+        assert!(Client::new(secret(&[8; 32])).join(&socket, JOIN).await.unwrap_err().to_string().contains("not Jiyu's"));
         // each second has an end to it, for strangers
         let ask = stun(ALLOCATE, &[1; 12], &[], None);
         assert_eq!((0..2 * STRANGERS).filter(|_| server.answer(&ask, from, None).is_some()).count() as u32, STRANGERS - 1);

@@ -2,13 +2,14 @@
 # The servers end to end, in namespaces of their own (no password, the host's network untouched): a client's, with Jiyu's own service; the
 # server's; and the internet's, which knows no way back to the tunnel's addresses. Prints ok/FAIL lines, and with NUMBERS=1 the speeds.
 # Usage: jiyu_serverside/test.sh
-# ONLY=stealth, vmess, shared (all three on one port, four clients at once), installs or line (a game beside a download, on a line that takes few packets up); WAYS="udp tcp worker", some, so that runs side by side take a minute; BUILT=1: nothing is built; SERVERS: their folder (target/debug); SERVICE_BIN: another build of the service; KEEP: a folder for the logs
+# ONLY=stealth, vmess, shared (all three on one port, four clients at once), mhr (wants node), installs or line (a game beside a download, on a line that takes few packets up); WAYS="udp tcp worker", some, so that runs side by side take a minute; BUILT=1: nothing is built; SERVERS: their folder (target/debug); SERVICE_BIN: another build of the service; KEEP: a folder for the logs
 set -eu
 if [ "${TEST_INNER:-}" != 1 ]; then
   cd "$(dirname "$0")/.."
   export PATH="$HOME/.cargo/bin:$PATH"
   [ -z "${NUMBERS:-}" ] || . service/tests/cores.sh
   [ -n "${BUILT:-}" ] || cargo build -q --offline -p jiyu-service -p jiyu-serverside --bins --examples
+  [ -n "${BUILT:-}" ] || cargo build -q --offline -p jiyu-net --example mhr_front
   export root="$PWD" work="$(mktemp -d)"
   export servers="${SERVERS:-$root/target/debug}"
   trap '[ -z "${KEEP:-}" ] || cp "$work"/*.log "$KEEP"/; rm -rf "$work"' EXIT
@@ -512,9 +513,106 @@ PY
   kill $stealth
 }
 
+mhr() { # only Google is open: a front with Code.gs itself behind it (apps_script.js), which fetches from jiyu-mhr; SCRIPT_MS: how long Google takes for a run
+  export JIYU_SERVERS="$work/etc-mhr" SCRIPT_MS="${SCRIPT_MS:-300}"
+  mkdir -p "$JIYU_SERVERS" "$work/ca"
+  line=$("$servers/jiyu-mhr" add one 203.0.113.1 | grep '^http://')
+  sed -i 's/"dns": "1.1.1.1"/"dns": "203.0.113.53"/' "$JIYU_SERVERS/jiyu-mhr.json"
+  $S "$servers/jiyu-mhr" run >"$work/mhr.log" 2>&1 & mhr=$!
+  $S "$root/target/debug/examples/mhr_front" 10.99.0.1:443 "$work/ca" node "$root/jiyu_serverside/apps_script.js" "$root/assets/mhr/Code.gs" >"$work/front.log" 2>&1 & bg="$bg $mhr $!"
+  $S nft -f - <<'RULES'
+table inet google_alone {
+	counter others { }
+	chain input { type filter hook input priority -10; iifname "v1" tcp dport != 443 counter name "others" drop; iifname "v1" meta l4proto udp counter name "others" drop; }
+	chain forward { type filter hook forward priority -10; iifname "v1" counter name "others" drop; }
+}
+RULES
+  WG="$(command -v wg || echo python3 -I $root/service/tests/wg_tool.py)"
+  (umask 077; $WG genkey >"$work/server.key"); export WG_KEY="$($WG genkey)" WG_PEER="$($WG pubkey <"$work/server.key")"
+  $S ip link add wg0 type wireguard
+  $S $WG set wg0 private-key "$work/server.key" listen-port 51820 peer "$(echo "$WG_KEY" | $WG pubkey)" allowed-ips 10.8.0.2/32
+  $S ip addr add 10.8.0.1/24 dev wg0; $S ip link set wg0 up; $S sysctl -qw net.ipv4.ip_forward=1
+  $S nft 'add table ip out; add chain ip out post { type nat hook postrouting priority 100; }; add rule ip out post ip saddr 10.8.0.0/24 oifname "s0" masquerade'
+  for i in $(seq 50); do [ -s "$work/ca/ca.crt" ] && $S nc -z 127.0.0.1 8000 2>/dev/null && break; sleep 0.1; done
+  # the service reads its roots once: another one, which knows the front's
+  $probe stop >/dev/null 2>&1 || true
+  kill $svc; wait $svc 2>/dev/null || true
+  cat "$work/ca/ca.crt" >>"$work/tls.crt"
+  "${SERVICE_BIN:-$root/target/debug/jiyu-service}" run >>"$work/service.log" 2>&1 & svc=$!; bg="$bg $svc"; sleep 1
+  # an answer takes a while here
+  opens() { [ "$(curl -s -m 12 http://203.0.113.80:8080/hello)" = hello ]; }
+  # LINE="1mbit 12mbit": a line, up and down, for the times beside an upload and a download; some checks are for a fast one
+  [ -z "${LINE:-}" ] || { set -- $LINE; tc qdisc add dev v0 root tbf rate $1 burst 16k latency 1s; $S tc qdisc add dev v1 root tbf rate $2 burst 32k latency 1s; }
+  own="$(echo "$SETTINGS" | sed 's/,"wireguard-noise.*//'),\"mhr\":{\"deployment-ids\":[\"AKfy\"],\"auth-key\":\"k\",\"front-address\":\"10.99.0.1:443\",\"server\":\"$line\"}"
+  runs() { grep -c '^a run' "$work/front.log"; }
+  with() { # $1: what it is, $2: more settings; CONFIG
+    echo "--- $1"
+    SETTINGS="$own,$2}" $probe start 2>&1 | tee "$work/start-mhr.log"
+    if grep -q '^start: OK' "$work/start-mhr.log" && within 20; then echo "ok   $1: a site opens, with no certificate of ours"; else echo "FAIL $1: a site opens"; fails=$((fails + 1)); fi
+    check "$1: by the server's own address" "tail -1 '$work/http.log' | grep -q '^203.0.113.1 '"
+  }
+  export CONFIG='{}'
+  with "the profile MHR" '"builtin-profile":"mhr"'
+  check "names, by UDP" '[ "$(dig +short +tries=1 +time=9 @172.19.0.53 site.test)" = 203.0.113.80 ]'
+  check "not into the server's own network" '! curl -s -m 4 http://192.168.77.1:8080/hello | grep -q hello'
+  echo "a page of one small file: $(curl -s -o /dev/null -w '%{time_total}' http://203.0.113.80:8080/hello) s, a run being $SCRIPT_MS ms and what node takes"
+  before=$(runs)
+  check "20 MB down, every byte" '[ "$(curl -s -m 60 http://203.0.113.80:8080/random20 -w "%{stderr}%{speed_download}" 2>$work/down | sha256sum)" = "$(sha256sum <$work/www/random20)" ]'
+  echo "down: $(cat "$work/down") bytes a second, $(($(runs) - before)) runs"; before=$(runs)
+  head -c 2000000 "$work/www/random20" >"$work/www/random2"
+  crc="2000000 $(python3 -I -c 'import sys, zlib; print(zlib.crc32(open(sys.argv[1], "rb").read()))' "$work/www/random2")"
+  check "2 MB up, every byte" "[ \"\$(curl -s -m 60 -H Expect: -T $work/www/random2 http://203.0.113.80:8081/check -w '%{stderr}%{speed_upload}' 2>$work/up)\" = '$crc' ]"
+  echo "up: $(cat "$work/up") bytes a second, $(($(runs) - before)) runs"
+  # a page as a browser has it: 30 files of 20 KB, six at a time, each on a connection of its own
+  head -c 20000 "$work/www/random20" >"$work/www/small"
+  for i in $(seq 30); do echo "url = http://203.0.113.80:8080/small"; echo "output = /dev/null"; done >"$work/page"
+  sleep 2; before=$(runs)
+  page=$(curl -s -m 60 --parallel --parallel-max 6 -K "$work/page" -w '%{time_total}\n' | wc -l)
+  sleep 2; echo "a page of $page files, six at a time: $(($(runs) - before)) runs"
+  curl -s -m 60 -o /dev/null http://203.0.113.80:8080/big & big=$!; sleep 4
+  echo "such a page beside a download: $(curl -s -m 20 -o /dev/null -w '%{time_total}' http://203.0.113.80:8080/hello) s"
+  kill $big; sleep 3
+  curl -s -m 60 -o /dev/null -H Expect: -T "$work/www/big100" http://203.0.113.80:8081/ & big=$!; sleep 12
+  echo "such a page beside an upload: $(curl -s -m 30 -o /dev/null -w '%{time_total}' http://203.0.113.80:8080/hello) s"
+  kill $big; sleep 9; before=$(runs); sleep ${IDLE:-20}
+  check "nobody uses it: it is silent ($(($(runs) - before)) runs in ${IDLE:-20} s)" "[ $(($(runs) - before)) -le 2 ]"
+  $probe stop >/dev/null 2>&1; sleep 1
+  check "what is no user's finds a web server" "$W curl -s -m 5 http://203.0.113.1:8000/ | grep -q '404 Not Found' && [ \$($W curl -s -m 5 -o /dev/null -w '%{http_code}' -d x=1 http://$(echo "$line" | sed 's/.*@//')) = 405 ]"
+  with "MHR behind the hop Fragment" '"builtin-profile":"mhr","chain-status":"unblocker","unblocker":{"mode":"fragment"}'
+  $probe stop >/dev/null 2>&1; sleep 1
+  # WireGuard, which is UDP, in it: to a server that the line lets nobody reach
+  "$servers/jiyu-stealth" add one 203.0.113.1 >/dev/null
+  sed -i 's/"tls_port": 443/"tls_port": 8443/' "$JIYU_SERVERS/jiyu-stealth.json"
+  $S env JIYU_SERVER_TELL=1 "$servers/jiyu-stealth" run >"$work/stealth.log" 2>&1 & stealth=$!; bg="$bg $stealth"; sleep 1
+  CONFIG="$(config "$("$servers/jiyu-stealth" links | grep 'way=udp&')")"
+  with "the hop MHR before a config of WireGuard (jiyu udp)" '"chain-status":"unblocker","unblocker":{"mode":"mhr"}'
+  check "its handshake came through" "grep -q 'a handshake by UDP' $work/stealth.log"
+  $probe stop >/dev/null 2>&1; sleep 1
+  # and the kernel's WireGuard, as a config of anybody's, WARP's and Proton's is
+  CONFIG=$(python3 -I - <<'PY'
+import json, os
+print(json.dumps({"endpoints": [{"type": "wireguard", "tag": "w", "address": ["10.8.0.2/32"], "private_key": os.environ["WG_KEY"],
+  "peers": [{"address": "203.0.113.1", "port": 51820, "public_key": os.environ["WG_PEER"], "allowed_ips": ["0.0.0.0/0"]}]}]}))
+PY
+)
+  with "the hop MHR before a config of plain WireGuard" '"chain-status":"unblocker","unblocker":{"mode":"mhr"}'
+  $probe stop >/dev/null 2>&1; sleep 1
+  kill $stealth; CONFIG='{}'
+  with "the hop MHR after the profile Fragment" '"builtin-profile":"fragment","chain-status":"extra_security","extra-security":{"mode":"mhr"}'
+  # the server starts again under it
+  kill $mhr; sleep 1; $S "$servers/jiyu-mhr" run >>"$work/mhr.log" 2>&1 & mhr=$!; bg="$bg $mhr"
+  if within 60; then echo "ok   a server that started again"; else echo "FAIL a server that started again"; fails=$((fails + 1)); fi
+  mem "the server's memory" $mhr
+  $probe stop >/dev/null 2>&1; sleep 1
+  SETTINGS="$own,\"builtin-profile\":\"mhr\"}"; SETTINGS=$(echo "$SETTINGS" | sed 's/@203.0.113.1:8000\//&x/') $probe start >"$work/start-wrong.log" 2>&1 || true
+  check "a line of another's is told so: $(head -c 150 "$work/start-wrong.log")" "grep -q 'does not know this line' $work/start-wrong.log"
+  echo "what else than Google was tried, and dropped: $($S nft list counter inet google_alone others | sed -n 's/.*packets \([0-9]*\).*/\1/p') packets"
+  kill $mhr
+}
+
 head -c 100000000 /dev/urandom >"$work/www/random100"
 head -c 20000000 "$work/www/random100" >"$work/www/random20"
-for one in ${ONLY:-stealth vmess shared installs}; do $one; done
+for one in ${ONLY:-stealth vmess shared mhr installs}; do $one; done
 kill $svc 2>/dev/null || true
 echo "failed: $fails"
 [ $fails = 0 ]

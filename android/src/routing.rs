@@ -59,7 +59,7 @@ impl Routing {
             routed: Mutex::default(),
             owner: None,
             dual_stack: AtomicBool::new(false),
-            fake: (settings["enable-fake-dns"] == true && settings["builtin-profile"] != "mhr").then(Default::default),
+            fake: (settings["enable-fake-dns"] == true && !jiyu_net::mhr::web_alone(settings)).then(Default::default),
         })
     }
     #[cfg(target_os = "android")]

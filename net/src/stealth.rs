@@ -123,8 +123,9 @@ impl Veil {
     }
 
     /// What a call's client says to its TURN server first, on a connected socket that nobody else reads yet. For each new socket.
-    pub async fn join(&self, socket: &tokio::net::UdpSocket) -> std::io::Result<()> {
-        self.turn.join(socket).await?;
+    /// `slowly`: by a way whose answers take seconds.
+    pub async fn join(&self, socket: &tokio::net::UdpSocket, slowly: bool) -> std::io::Result<()> {
+        self.turn.join(socket, if slowly { crate::turn::JOIN_SLOWLY } else { crate::turn::JOIN }).await?;
         self.begin();
         Ok(())
     }

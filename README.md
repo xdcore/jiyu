@@ -28,7 +28,7 @@ on which addresses, and which of six ports, your network lets you reach them. Th
 that is of what your device sends, as the speed of a download is the server's to choose. It is not shown where the system has no BBR. Fewer
 ACKs beside it (on) lets a download use much less of your upload, in every protocol, which makes it faster on lines such as ADSL. With Ctrl+C and Ctrl+V a config is copied and added.
 
-On Linux a program, such as an AI agent, can test any protocol but MHR by itself: `jiyu open` gives it a tunnel of its own as a proxy on
+On Linux a program, such as an AI agent, can test any protocol (MHR only with a server of yours) by itself: `jiyu open` gives it a tunnel of its own as a proxy on
 127.0.0.1, beside your connection, and writes what happens in it as JSON. It needs the password you set in Settings > Inbound, good for an
 hour, and sees no key and no account. `jiyu --help` says how.
 
@@ -309,8 +309,9 @@ Reconnect after changing the route. The Proton server test checks the server dir
 
 The shared Rust chain engine (`net/src/chain.rs`) takes VPN traffic through the
 two legs in order. WARP, Proton, Argo, Tor and Config can be used in either position.
-Fragment is available as an unblocker. MHR is a web relay and can only be the
-last leg. Psiphon and Tor take nothing that needs UDP through them: for WARP use
+Fragment is available as an unblocker. MHR is either too with a server of yours
+behind its script (`jiyu-mhr`, in `jiyu_serverside/`): then it carries every app, UDP too, and needs
+no certificate. Without one it is a web relay and can only be the last leg. Psiphon and Tor take nothing that needs UDP through them: for WARP use
 MASQUE HTTP/2 or Auto, for Proton TCP or Stealth. WARP so behind Tor carries UDP over it. If Psiphon or Tor
 is the exit, choose TCP, TLS or HTTPS for DNS. Unsupported chains return an error.
 Imported multi-hop strings are separate from this menu.

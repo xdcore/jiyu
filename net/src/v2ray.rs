@@ -136,6 +136,8 @@ pub struct Outbound {
     pub download: Option<Box<Outbound>>,
     /// another address for one that the server refuses
     pub instead: fn(SocketAddr) -> Option<SocketAddr>,
+    /// an answer takes seconds and each packet costs something, as by MHR: gRPC's connections are not asked now and then if they are alive
+    pub slow: bool,
 }
 
 fn other(e: impl std::fmt::Display) -> io::Error {
@@ -144,7 +146,7 @@ fn other(e: impl std::fmt::Display) -> io::Error {
 
 impl Outbound {
     pub fn new(addresses: Vec<SocketAddr>, tls: Option<Tls>, transport: Transport, dial: Dial) -> Outbound {
-        Outbound { addresses, tls, transport, dial, grpc: Default::default(), mux: Default::default(), chain: None, udp: crate::dns::Ways::plain().udp, udp_noise: None, download: None, instead: |_| None }
+        Outbound { addresses, tls, transport, dial, grpc: Default::default(), mux: Default::default(), chain: None, udp: crate::dns::Ways::plain().udp, udp_noise: None, download: None, instead: |_| None, slow: false }
     }
 
     /// Where the connections are that this thread's streams share.
@@ -315,7 +317,7 @@ impl Outbound {
         {
             return self.call(sender, grpc.open.clone(), service);
         }
-        let grpc = Grpc::connect(self.base(Some(b"\x02h2")).await?).await?;
+        let grpc = Grpc::connect(self.base(Some(b"\x02h2")).await?, self.slow).await?;
         let sender = grpc.ready().await.ok_or_else(|| other("gRPC: the server closed the connection"))?;
         let stream = self.call(sender, grpc.open.clone(), service);
         *shared = Some(grpc);
@@ -353,9 +355,13 @@ pub(crate) fn grpc_path(service: &str) -> String {
 
 /// An HTTP/2 connection on `io`, and whether it has ended.
 pub(crate) async fn h2_connect(io: Stream) -> io::Result<(h2::client::SendRequest<Bytes>, Arc<AtomicBool>)> {
+    h2_connect_as(io, h2_builder()).await
+}
+
+fn h2_builder() -> h2::client::Builder {
     let mut builder = h2::client::Builder::new();
     builder.initial_window_size(WINDOW).initial_connection_window_size(WINDOW * 4).enable_push(false);
-    h2_connect_as(io, builder).await
+    builder
 }
 
 /// The same with the settings of `builder`.
@@ -434,8 +440,15 @@ struct Grpc {
 }
 
 impl Grpc {
-    async fn connect(io: Stream) -> io::Result<Grpc> {
-        Ok(Grpc { sender: h2_connect(io).await?.0, open: Arc::new(()) })
+    async fn connect(io: Stream, slow: bool) -> io::Result<Grpc> {
+        let sender = if slow {
+            let (sender, conn) = h2_builder().handshake(io).await.map_err(other)?;
+            tokio::spawn(conn);
+            sender
+        } else {
+            h2_connect(io).await?.0
+        };
+        Ok(Grpc { sender, open: Arc::new(()) })
     }
 
     /// The connection, while it lives and has room for one more stream.

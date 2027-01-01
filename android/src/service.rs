@@ -114,11 +114,12 @@ pub extern "system" fn Java_com_hiddify_hiddify_JiyuVpn_runTunnel<'a>(
                 let listeners = jiyu_net::inbound::Listener::from_settings(&settings, !proxy_only, false)?;
                 if proxy_only && listeners.is_empty() { return Err("Enable a local or LAN proxy port".into()); }
                 let fake_ip_tunnel = settings["enable-fake-dns"] == true && matches!(profile, "warp" | "warp_masque" | "proton");
-                // an imported config is the shared chain's, whatever its protocol, and so are Psiphon and Tor
-                if !listeners.is_empty() || fake_ip_tunnel || matches!(profile, "" | "psiphon" | "tor" | "auto") {
+                // an imported config is the shared chain's, whatever its protocol, and so are Psiphon, Tor and MHR with a server of the user's
+                let web_alone = jiyu_net::mhr::web_alone(&settings);
+                if !listeners.is_empty() || fake_ip_tunnel || matches!(profile, "" | "psiphon" | "tor" | "auto") || profile == "mhr" && !web_alone {
                     let chain = if jiyu_net::chain::active(&settings) {
                         Some(jiyu_net::chain::Plan::new(&settings, settings["selected-config"].as_str().unwrap_or(""))?)
-                    } else if profile == "mhr" {
+                    } else if web_alone {
                         None
                     } else {
                         Some(jiyu_net::chain::Plan::single(&settings, imported))
@@ -130,7 +131,7 @@ pub extern "system" fn Java_com_hiddify_hiddify_JiyuVpn_runTunnel<'a>(
                         }
                     } else { None };
                     let run = async {
-                        let carrier = if profile == "mhr" {
+                        let carrier = if web_alone {
                             let dial = chain.as_ref().map_or_else(jiyu_net::mhr::plain_dial, |c| c.exit.dial());
                             engine::Carrier::Mhr(mhr::Mhr::via(&settings, data, dial).await?)
                         } else {
@@ -182,7 +183,7 @@ pub extern "system" fn Java_com_hiddify_hiddify_JiyuVpn_runTunnel<'a>(
                         return Err("This exit carries TCP only: choose TCP, TLS or HTTPS for Remote DNS.".into());
                     }
                     let run = async {
-                        let carrier = if profile == "mhr" {
+                        let carrier = if web_alone {
                             engine::Carrier::Mhr(mhr::Mhr::via(&settings, data, chain.exit.dial()).await?)
                         } else { engine::Carrier::Chain(chain.clone()) };
                         let tun = open_tun(env, &service, "172.19.0.1/30", mtu, routing::LISTENER)?;

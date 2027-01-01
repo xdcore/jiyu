@@ -481,7 +481,7 @@ async fn open_wireguard(device: &Device, to: SocketAddr, noise: Option<&Noise>) 
     let socket = plain_udp(to).map_err(|e| format!("WARP: {e}"))?;
     socket.connect(to).await.map_err(|e| format!("WARP: {to}: {e}"))?;
     let keys = Keypair { private: device.private_key, public: device.peer_key, ..Default::default() };
-    wireguard(Wire::Udp(socket), &keys, device.addresses(), noise, SHAKE)
+    wireguard(Wire::Udp(socket), &keys, device.addresses(), noise, QUICK)
         .await.map(Link::packets).map_err(|e| format!("WARP: {to}: {e}"))
 }
 
@@ -517,9 +517,9 @@ pub(crate) async fn proton_via(settings:&Value,hop:&Hop)->Result<Link,String>{
             // a stream takes any length: what goes in one packet is the server's side to say, whatever hop is before
             let measure = (hop.here().is_some() || peer.transport != Transport::Udp) && auto_mtu(settings, &Value::Null);
             let keys = Keypair { private, public: peer.public_key, measure, ..Default::default() };
-            wireguard(link, &keys, addresses, noise, SHAKE).await
+            wireguard(link, &keys, addresses, noise, patience(hop)).await
         };
-        match tokio::time::timeout(Duration::from_secs(7), attempt).await {
+        match tokio::time::timeout(patience(hop).within + Duration::from_secs(1), attempt).await {
             Ok(Ok(link)) => return Ok(link),
             Ok(Err(e)) => error = format!("{} ({})", proton::SILENT, e.trim_end_matches('.')),
             Err(_) => error = proton::SILENT.into(),
@@ -641,7 +641,7 @@ impl WireGuard {
             SocketAddr::new(*ips.first().ok_or("No WireGuard address")?, *port)
         };
         if let Some(stealth) = self.stealth.as_ref().filter(|s| s.way != stealth::Way::Udp) {
-            return wireguard(stream(stealth, server, to, &keys.public, place).await?, keys, self.addresses.clone(), None, SHAKE).await;
+            return wireguard(stream(stealth, server, to, &keys.public, place).await?, keys, self.addresses.clone(), None, patience(&place.hop)).await;
         }
         let before = keys.bare.load(Ordering::Relaxed);
         let link = shaken(&place.hop, to, keys, self.addresses.clone(), noise).await;
@@ -821,6 +821,19 @@ pub const SILENT: &str = "the Jiyu server does not answer. This network may filt
 /// How long the first handshake is tried for, an initiation a second
 pub const SHAKE: Duration = Duration::from_secs(6);
 
+/// How often the first handshake goes, and for how long it is tried. Of the initiations sent only the last two's answers are taken, so
+/// where an answer takes seconds (`slow`) the next is not to go before it; and there nothing is sent only to be heard, as it costs.
+#[derive(Clone, Copy)]
+struct Patience {
+    again: Duration,
+    within: Duration,
+    slow: bool,
+}
+const QUICK: Patience = Patience { again: Duration::from_secs(1), within: SHAKE, slow: false };
+fn patience(hop: &Hop) -> Patience {
+    if hop.slow() { Patience { again: Duration::from_secs(5), within: Duration::from_secs(30), slow: true } } else { QUICK }
+}
+
 /// A tunnel's keys, and what its messages are on the wire.
 #[derive(Default)]
 struct Keypair {
@@ -847,6 +860,8 @@ struct Messages {
     dressed: Vec<u8>,
     /// the initiations sent since the last answer
     unanswered: u32,
+    /// nothing goes only to be heard (`Patience`)
+    slow: bool,
 }
 
 impl Messages {
@@ -958,11 +973,12 @@ pub(crate) async fn send_batch(socket: &tokio::net::UdpSocket, mut packets: &[im
 /// on a flow of its own: what they look like may be the very thing a filter drops, and the server knows nothing of them.
 async fn shaken(hop: &Hop, to: SocketAddr, keys: &Keypair, addresses: Vec<(IpAddr, u8)>, noise: Option<&Noise>) -> Result<Link, String> {
     if !keys.awg.as_ref().is_some_and(|a| a.pretends()) {
-        return wireguard(udp(hop, to, keys.awg.is_none() && keys.veil.is_none()).await?, keys, addresses, noise, SHAKE).await;
+        return wireguard(udp(hop, to, keys.awg.is_none() && keys.veil.is_none()).await?, keys, addresses, noise, patience(hop)).await;
     }
     let mut why = String::new();
-    for seconds in [1, 1, 2, 2] {
-        match wireguard(udp(hop, to, false).await?, keys, addresses.clone(), noise, Duration::from_secs(seconds)).await {
+    let patience = patience(hop);
+    for times in [1, 1, 2, 2] {
+        match wireguard(udp(hop, to, false).await?, keys, addresses.clone(), noise, Patience { within: patience.again * times, ..patience }).await {
             Ok(link) => return Ok(link),
             Err(e) => why = e,
         }
@@ -971,9 +987,9 @@ async fn shaken(hop: &Hop, to: SocketAddr, keys: &Keypair, addresses: Vec<(IpAdd
     Err(why)
 }
 
-async fn wireguard(wire: Wire, keys: &Keypair, addresses: Vec<(IpAddr, u8)>, noise: Option<&Noise>, within: Duration) -> Result<Link, String> {
+async fn wireguard(wire: Wire, keys: &Keypair, addresses: Vec<(IpAddr, u8)>, noise: Option<&Noise>, Patience { again, within, slow }: Patience) -> Result<Link, String> {
     if let (Some(veil), Wire::Udp(socket)) = (&keys.veil, &wire) {
-        veil.join(socket).await.map_err(|e| if e.kind() == std::io::ErrorKind::TimedOut { SILENT.into() } else { e.to_string() })?;
+        veil.join(socket, slow).await.map_err(|e| if e.kind() == std::io::ErrorKind::TimedOut { SILENT.into() } else { e.to_string() })?;
     }
     let mut index = [0u8; 4];
     let _ = getrandom::fill(&mut index);
@@ -981,17 +997,17 @@ async fn wireguard(wire: Wire, keys: &Keypair, addresses: Vec<(IpAddr, u8)>, noi
     let awg = keys.awg.as_ref().map(|a| crate::awg::Session::new(a.clone(), &keys.public, PublicKey::from(&own).as_bytes(), keys.bare.load(Ordering::Relaxed)));
     let rekey = keys.awg.as_ref().and_then(|a| a.rekey());
     // the veil has its own, at no regular time
-    let keepalive = keys.veil.is_none().then_some(crate::warp::KEEPALIVE);
+    let keepalive = (keys.veil.is_none() && !slow).then_some(crate::warp::KEEPALIVE);
     let mut tunn = Tunn::new(own, PublicKey::from(keys.public), keys.psk, keepalive, u32::from_le_bytes(index) >> 8, None);
-    let mut messages = Messages { wire, noise: noise.cloned(), reserved: keys.reserved, awg, veil: keys.veil.clone(), dressed: Vec::new(), unanswered: 0 };
+    let mut messages = Messages { wire, noise: noise.cloned(), reserved: keys.reserved, awg, veil: keys.veil.clone(), dressed: Vec::new(), unanswered: 0, slow };
     let (mut out, mut buf) = (vec![0u8; 65536 + 64], vec![0u8; 65536]);
-    // the handshake, sent again each second
+    // the handshake, sent again after each `again`
     let shake = async {
         loop {
             if let TunnResult::WriteToNetwork(b) = tunn.format_handshake_initiation(&mut out, true) {
                 messages.send(b).await.map_err(|e| e.to_string())?;
             }
-            let answer = tokio::time::timeout(Duration::from_secs(1), messages.recv(&mut buf)).await;
+            let answer = tokio::time::timeout(again, messages.recv(&mut buf)).await;
             let Ok(n) = answer else { continue };
             let n = n.map_err(|e| e.to_string())?;
             if let TunnResult::WriteToNetwork(b) = tunn.decapsulate(None, &buf[..n], &mut out) {
@@ -1194,7 +1210,7 @@ async fn carry(mut tunn: Tunn, mut messages: Messages, rekey: Option<Duration>, 
                     for message in veil.due().into_iter().flatten() {
                         if messages.wire.send(&message).await.is_err() { return }
                     }
-                    if veil.rests() && let TunnResult::WriteToNetwork(b) = tunn.encapsulate(&[], &mut out)
+                    if !messages.slow && veil.rests() && let TunnResult::WriteToNetwork(b) = tunn.encapsulate(&[], &mut out)
                         && messages.send(b).await.is_err() { return }
                 }
                 if let Some((shape, src)) = shape && tunn.stats().0.is_some() && let Some(ask) = shape.tick(Instant::now())
@@ -1349,7 +1365,7 @@ mod tests {
                 let noise = crate::noise::level("balanced", "", "", "")?;
                 let public = PublicKey::from(&StaticSecret::from(server_key)).to_bytes();
                 let keys = Keypair { private: client_key, public, ..Default::default() };
-                wireguard(Wire::Udp(socket), &keys, vec![("10.9.0.2".parse().unwrap(), 32)], noise.as_ref(), SHAKE).await
+                wireguard(Wire::Udp(socket), &keys, vec![("10.9.0.2".parse().unwrap(), 32)], noise.as_ref(), QUICK).await
             }).await.unwrap();
             let packet = crate::packet::udp("10.9.0.2".parse().unwrap(), 4000, "10.9.0.1".parse().unwrap(), 53, b"ask").unwrap();
             packets.send.send(packet.clone()).await.unwrap();

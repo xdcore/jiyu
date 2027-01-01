@@ -47,7 +47,7 @@ pub struct Plan {
     pub masque: Option<Masque>,
     /// the TLS tricks' fragments on WARP's API and MASQUE's TLS, as the core's applyMASQUETLS
     pub tricks: jiyu_net::fragment::Tricks,
-    /// MHR instead of a tunnel: the apps' TCP taken by the engine's stack, their requests relayed
+    /// MHR for web requests alone, instead of a tunnel: the apps' TCP taken by the engine's stack, their requests relayed
     pub mhr: Option<Mhr>,
     /// a layer-4 proxy instead of a tunnel: the apps' TCP and UDP taken by Jiyu TUN, each carried
     pub proxy: Option<Proxy>,
@@ -143,7 +143,7 @@ pub fn plan(start: &AdminBgStartRequest) -> Result<Plan, String> {
     let chain = if jiyu_net::chain::active(&s) {
         Some(jiyu_net::chain::Plan::new(&s, &start.config_content)?)
     } else { None };
-    let by_name = str_of(&s, "builtin-profile") == "mhr";
+    let by_name = jiyu_net::mhr::web_alone(&s);
     let remote_dns = Server::from_settings(&s, "remote-dns-address")?;
     let direct_dns = Server::from_settings(&s, "direct-dns-address")?;
     let n = s.get("wireguard-noise").cloned().unwrap_or(Value::Null);
@@ -187,13 +187,13 @@ pub fn plan(start: &AdminBgStartRequest) -> Result<Plan, String> {
                 _ => single()?,
             }
         }
-        "psiphon" | "tor" | "auto" => connections(Some(Proxy::Chain(jiyu_net::chain::Plan::single(&s, &start.config_content))))?,
+        "mhr" if by_name => mhr(&s)?,
+        "psiphon" | "tor" | "auto" | "mhr" => connections(Some(Proxy::Chain(jiyu_net::chain::Plan::single(&s, &start.config_content))))?,
         "fragment" => connections(Some(Proxy::Fragment(jiyu_net::fragment::Tricks::from_settings(&s, true)?)))?,
         "argo" => connections(Some(Proxy::Argo(jiyu_net::argo::Options::from_settings(&s)?)))?,
         "proton" => proton(&s)?,
         "warp" => warp(&s)?,
         "warp_masque" => warp_masque(&s)?,
-        "mhr" => mhr(&s)?,
         other => return Err(format!("the {other} profile")),
     }};
     if (!tun || router || fake_dns || advanced) && plan.proxy.is_none() && plan.mhr.is_none() {
@@ -766,6 +766,10 @@ mod tests {
         let m = p.mhr.unwrap();
         assert_eq!((m.options.ids, m.key.to_str().unwrap()), (vec!["AKfy".to_string()], "/home/u/.local/share/jiyu/mhr/ca.key"));
         assert_eq!((p.addresses, p.mtu, p.noise.is_none(), p.warp.is_none()), (vec![("172.19.0.1".parse().unwrap(), 30)], 9000, true, true));
+        // with a server of the user's behind the script it is a proxy like any other, and has names like any
+        s["mhr"] = json!({"deployment-ids": ["AKfy"], "auth-key": "k", "server": "http://b831381d-6324-4d53-ad4f-8cda48b30811@192.0.2.1:8000/p"});
+        let p = plan(&start(s.clone(), json!({}))).unwrap();
+        assert!(p.mhr.is_none() && matches!(p.proxy, Some(Proxy::Chain(_))) && p.fake_dns);
         s["builtin-profile"] = json!("warp");
         assert!(plan(&start(s, json!({}))).unwrap().fake_dns);
     }
