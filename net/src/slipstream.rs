@@ -259,7 +259,8 @@ impl Tunnel {
         // an empty one now and then is the price of never keeping the server waiting
         self.full += (if some { 1.0 } else { 0.0 } - self.full) / 16.0;
         let step = if self.full >= FULL || some && self.want < 32.0 { 1.0 } else { -1.0 };
-        self.want = (self.want + step).clamp(if some { 1.0 } else { 0.0 }, QUESTIONS);
+        let most = if self.connected && self.links.is_empty() { 1.0 } else { QUESTIONS };
+        self.want = (self.want + step).clamp(if some { 1.0 } else { 0.0 }, most);
         if some {
             self.active = now;
         }

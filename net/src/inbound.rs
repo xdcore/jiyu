@@ -4,14 +4,43 @@ use bytes::Bytes;
 use http_body_util::{BodyExt as _, Empty, combinators::UnsyncBoxBody};
 use hyper::{Request, Response, StatusCode, body::Incoming, header, service::service_fn};
 use hyper_util::rt::TokioIo;
-use std::{future::Future, io, net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr}, pin::Pin, sync::Arc, time::Duration};
-use tokio::{io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt}, net::{TcpListener, TcpStream, UdpSocket}, task::{JoinHandle, JoinSet}};
+use crate::stack::Counters;
+use std::{future::Future, io, net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr}, pin::Pin, sync::{Arc, atomic::Ordering::Relaxed}, task::{Context, Poll, ready}, time::Duration};
+use tokio::{io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf}, net::{TcpListener, TcpStream, UdpSocket}, task::{JoinHandle, JoinSet}};
 
 pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 type Connection = Box<dyn Stream>;
 pub type Dial = Arc<dyn Fn(String, u16) -> Pin<Box<dyn Future<Output = io::Result<Connection>> + Send>> + Send + Sync>;
 pub type DatagramDial = Arc<dyn Fn(String, u16) -> Pin<Box<dyn Future<Output = io::Result<Datagrams>> + Send>> + Send + Sync>;
+
+/// An upstream whose bytes are counted.
+struct Counted(Connection, Arc<Counters>);
+
+impl AsyncRead for Counted {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        ready!(Pin::new(&mut self.0).poll_read(cx, buf))?;
+        self.1.down.fetch_add((buf.filled().len() - before) as u64, Relaxed);
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for Counted {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let n = ready!(Pin::new(&mut self.0).poll_write(cx, buf))?;
+        self.1.up.fetch_add(n as u64, Relaxed);
+        Poll::Ready(Ok(n))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
 
 pub struct Datagrams {
     socket: UdpSocket,
@@ -77,14 +106,20 @@ impl Listener {
         TcpListener::bind(self.address).await
     }
 
-    pub fn serve(self, listener: TcpListener, dial: Dial, datagrams: DatagramDial) -> JoinHandle<()> {
+    /// `counters`: what goes through it, which no TUN sees.
+    pub fn serve(self, listener: TcpListener, dial: Dial, datagrams: DatagramDial, counters: Arc<Counters>) -> JoinHandle<()> {
+        let counted = counters.clone();
+        let dial: Dial = Arc::new(move |host, port| {
+            let (upstream, counters) = (dial(host, port), counted.clone());
+            Box::pin(async move { Ok(Box::new(Counted(upstream.await?, counters)) as Connection) })
+        });
         tokio::spawn(async move {
             let mut connections = JoinSet::new();
             loop {
                 tokio::select! {
                     accepted = listener.accept(), if connections.len() < 512 => {
                         let Ok((mut stream, peer)) = accepted else { break };
-                        let (dial, datagrams, password) = (dial.clone(), datagrams.clone(), self.password.clone());
+                        let (dial, datagrams, counters, password) = (dial.clone(), datagrams.clone(), counters.clone(), self.password.clone());
                         connections.spawn(async move {
                             let mut protocol = [0];
                             if !matches!(tokio::time::timeout(Duration::from_secs(10), stream.peek(&mut protocol)).await, Ok(Ok(1))) {
@@ -93,7 +128,7 @@ impl Listener {
                             if matches!(protocol[0], 4 | 5) {
                                 match tokio::time::timeout(Duration::from_secs(20), socks(&mut stream, dial, password)).await {
                                     Ok(Ok(Socks::Tcp(mut upstream))) => { let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await; }
-                                    Ok(Ok(Socks::Udp(port))) => { let _ = associate(&mut stream, peer, port, datagrams).await; }
+                                    Ok(Ok(Socks::Udp(port))) => { let _ = associate(&mut stream, peer, port, datagrams, counters).await; }
                                     _ => {}
                                 }
                             } else {
@@ -190,7 +225,7 @@ async fn socks_reply(stream: &mut TcpStream, version: u8, ok: bool, error: u8) -
 }
 
 /// A UDP association is bound to the peer of the authenticated control stream.
-async fn associate(stream: &mut TcpStream, peer: SocketAddr, port: u16, dial: DatagramDial) -> io::Result<()> {
+async fn associate(stream: &mut TcpStream, peer: SocketAddr, port: u16, dial: DatagramDial, counters: Arc<Counters>) -> io::Result<()> {
     use std::collections::HashMap;
     use tokio::sync::mpsc;
 
@@ -229,7 +264,7 @@ async fn associate(stream: &mut TcpStream, peer: SocketAddr, port: u16, dial: Da
                 let (send, mut receive) = mpsc::channel::<Vec<u8>>(16);
                 let _ = send.try_send(payload);
                 flows.insert(key.clone(), send);
-                let (socket, dial, header) = (socket.clone(), dial.clone(), packet[..header].to_vec());
+                let (socket, dial, counters, header) = (socket.clone(), dial.clone(), counters.clone(), packet[..header].to_vec());
                 tasks.spawn(async move {
                     let Ok(Ok(upstream)) = tokio::time::timeout(Duration::from_secs(15), dial(key.0, key.1)).await else { return };
                     let start = header.len();
@@ -239,9 +274,11 @@ async fn associate(stream: &mut TcpStream, peer: SocketAddr, port: u16, dial: Da
                         tokio::select! {
                             Some(data) = receive.recv() => {
                                 if upstream.socket.send(&data).await.is_err() { break }
+                                counters.up.fetch_add(data.len() as u64, Relaxed);
                             }
                             result = upstream.socket.recv(&mut reply[start..]) => {
                                 let Ok(n) = result else { break };
+                                counters.down.fetch_add(n as u64, Relaxed);
                                 if socket.send_to(&reply[..start + n], source).await.is_err() { break }
                             }
                             _ = tokio::time::sleep(Duration::from_secs(120)) => break,
@@ -342,7 +379,7 @@ mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
 
-    fn start(password: Option<&str>) -> impl Future<Output = (SocketAddr, JoinHandle<()>)> {
+    fn start(password: Option<&str>) -> impl Future<Output = (SocketAddr, JoinHandle<()>, Arc<Counters>)> {
         let password = password.map(str::to_owned);
         async move {
             let config = Listener { address: ([127, 0, 0, 1], 0).into(), password };
@@ -354,7 +391,8 @@ mod tests {
             let udp: DatagramDial = Arc::new(|host, port| Box::pin(async move {
                 Datagrams::direct(&crate::dns::Ways::plain(), SocketAddr::new(host.parse().unwrap(), port)).await
             }));
-            (address, config.serve(listener, dial, udp))
+            let counters = Arc::<Counters>::default();
+            (address, config.serve(listener, dial, udp, counters.clone()), counters)
         }
     }
 
@@ -369,7 +407,7 @@ mod tests {
     #[tokio::test]
     async fn http_forward_and_connect() {
         tokio::time::timeout(Duration::from_secs(8), async {
-            let (proxy, task) = start(Some("secret")).await;
+            let (proxy, task, counters) = start(Some("secret")).await;
             let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let to = origin.local_addr().unwrap();
             let upstream = tokio::spawn(async move {
@@ -392,12 +430,16 @@ mod tests {
             let mut body = [0; 2];
             http.read_exact(&mut body).await.unwrap();
             assert_eq!(&body, b"ok");
+            // its headers too, as they go to the site
+            let (up, down) = (counters.up.load(Relaxed), counters.down.load(Relaxed));
+            assert!(up > 20 && down == 40, "{up} {down}");
             http.write_all(format!("CONNECT {to} HTTP/1.1\r\nHost: {to}\r\nProxy-Authorization: Basic {auth}\r\n\r\n").as_bytes()).await.unwrap();
             assert!(read_header(&mut http).await.starts_with("HTTP/1.1 200"));
             http.write_all(b"ping").await.unwrap();
             let mut payload = [0; 4];
             http.read_exact(&mut payload).await.unwrap();
             assert_eq!(&payload, b"ping");
+            assert_eq!((counters.up.load(Relaxed), counters.down.load(Relaxed)), (up + 4, down + 4));
             upstream.await.unwrap();
             task.abort();
         }).await.unwrap();
@@ -406,7 +448,7 @@ mod tests {
     #[tokio::test]
     async fn socks_connect_and_udp_associate() {
         tokio::time::timeout(Duration::from_secs(8), async {
-            let (proxy, task) = start(None).await;
+            let (proxy, task, counters) = start(None).await;
             let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = origin.local_addr().unwrap().port();
             let mut socks = TcpStream::connect(proxy).await.unwrap();
@@ -436,6 +478,8 @@ mod tests {
             assert_eq!(from, relay);
             assert_eq!(&data[..n - 1], &packet[..packet.len() - 1]);
             assert_eq!(data[n - 1], b'z');
+            // one byte by TCP and one by UDP, and one back
+            assert_eq!((counters.up.load(Relaxed), counters.down.load(Relaxed)), (2, 1));
             task.abort();
         }).await.unwrap();
     }

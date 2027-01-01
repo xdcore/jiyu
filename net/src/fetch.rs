@@ -341,7 +341,7 @@ mod tests {
         let engine = crate::inbound::Listener::from_settings(&settings, false, false).unwrap().remove(0);
         let port = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let at = port.local_addr().unwrap().port();
-        engine.serve(port, sockets(), Arc::new(|_, _| Box::pin(async { Err(std::io::Error::other("no UDP here")) })));
+        engine.serve(port, sockets(), Arc::new(|_, _| Box::pin(async { Err(std::io::Error::other("no UDP here")) })), Default::default());
         set_live(Some(local_proxy(at, Some("secret")).unwrap()));
         assert_eq!(ask().await, Ok(204));
         set_live(Some(local_proxy(at, None).unwrap()));

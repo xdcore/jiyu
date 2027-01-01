@@ -35,6 +35,9 @@ const HANDSHAKE: Duration = Duration::from_secs(30);
 pub(crate) const STUCK: Duration = Duration::from_secs(40);
 /// Questions out at once, at the most
 const QUESTIONS: f32 = 512.0;
+/// A tunnel nobody has a stream on for so long ends, and the next stream makes another: kept, it asks for nothing thousands of
+/// times a day, all under one domain
+const UNUSED: Duration = Duration::from_secs(20);
 /// The least share of answers that is to have something in it
 const FULL: f32 = 0.4;
 /// The timed questions of a tunnel at rest
@@ -96,7 +99,15 @@ pub fn config(tunnel: &Value, bank: &[Resolver]) -> Result<String, String> {
     }
     let balance = tunnel["balance"].as_u64().unwrap_or(8) as usize;
     let mut resolvers: Vec<SocketAddr> = Vec::new();
-    for r in addresses(s("resolvers")).into_iter().chain(addresses(s("candidates"))).chain(bank.iter().map(|r| SocketAddr::new(IpAddr::V4(r.ip), 53))) {
+    // the bank's that let the tunnel's own records by, and then the others
+    let record = match s("protocol") {
+        "soar" => crate::soar::records(s("jiyu_a"))?.to_vec(),
+        "masterdns" if s("engine") == "cottenmax" => crate::soar::records("")?.to_vec(),
+        "vaydns" | "masterdns" => vec![RECORDS.iter().find(|r| r.0.eq_ignore_ascii_case(s("record"))).map_or(16, |r| r.1 & 0x7fff)],
+        _ => vec![16],
+    };
+    let (pass, others): (Vec<&Resolver>, Vec<&Resolver>) = bank.iter().partition(|b| b.records().any(|r| record.contains(&r.1)));
+    for r in addresses(s("resolvers")).into_iter().chain(addresses(s("candidates"))).chain(pass.into_iter().chain(others).map(|r| SocketAddr::new(IpAddr::V4(r.ip), 53))) {
         if resolvers.len() < balance && !resolvers.contains(&r) {
             resolvers.push(r);
         }
@@ -105,9 +116,14 @@ pub fn config(tunnel: &Value, bank: &[Resolver]) -> Result<String, String> {
         return Err("No resolver to go through: write some, or scan for the bank".into());
     }
     let list = resolvers.iter().map(|r| r.to_string()).collect::<Vec<_>>().join(", ");
+    if s("protocol") == "masterdns" && s("engine") == "cottenmax" {
+        let o = json!({"type": "soardns", "tag": "dnstt", "server": resolvers[0].ip().to_string(), "server_port": resolvers[0].port(), "resolvers": list, "domain": s("domain"), "secret": s("key"),
+            "copies": tunnel["copies"].as_u64().unwrap_or(1)});
+        return Ok(json!({"outbounds": [o]}).to_string());
+    }
     if s("protocol") == "masterdns" {
         let mut o = json!({"type": "masterdnsvpn", "tag": "dnstt", "server": resolvers[0].ip().to_string(), "server_port": resolvers[0].port(), "resolvers": list});
-        ["domain", "more_domains", "key", "method", "copies"].iter().filter(|k| !tunnel[**k].is_null()).for_each(|k| o[*k] = tunnel[*k].clone());
+        ["domain", "more_domains", "spare_domains", "key", "method", "copies", "engine", "record"].iter().filter(|k| !tunnel[**k].is_null()).for_each(|k| o[*k] = tunnel[*k].clone());
         return Ok(json!({"outbounds": [o]}).to_string());
     }
     let ssh = || {
@@ -120,7 +136,7 @@ pub fn config(tunnel: &Value, bank: &[Resolver]) -> Result<String, String> {
     };
     if s("protocol") == "soar" {
         let mut all = vec![json!({"type": "soardns", "tag": "soar", "server": resolvers[0].ip().to_string(), "server_port": resolvers[0].port(), "resolvers": list, "domain": s("domain"), "key": s("key"),
-            "copies": tunnel["copies"].as_u64().unwrap_or(1), "tcp": s("tcp")})];
+            "copies": tunnel["copies"].as_u64().unwrap_or(1), "tcp": s("tcp"), "jiyu_a": s("jiyu_a")})];
         if s("through") == "ssh" {
             // its server opens each connection itself: the SSH server is one it reaches
             let host = Some(s("ssh_host").trim()).filter(|h| !h.is_empty()).unwrap_or("127.0.0.1");
@@ -342,7 +358,7 @@ impl Tunnel {
         // streams' bytes for the server (none: the end), and how much of theirs was read
         let (data, mut up) = mpsc::channel::<(u32, Vec<u8>)>(8);
         let (read, mut consumed) = mpsc::unbounded_channel::<(u32, u32)>();
-        let mut wanted = true;
+        let (mut wanted, mut used) = (true, start);
         #[cfg(test)]
         let mut last = start;
         let why = loop {
@@ -387,6 +403,12 @@ impl Tunnel {
             }
             if self.kcp.forgotten {
                 break "the DNS tunnel's server started over".into();
+            }
+            if !self.streams.is_empty() {
+                used = Instant::now();
+            } else if ready && used.elapsed() > UNUSED {
+                // one that waits in there still comes
+                opens.close();
             }
             if !wanted && self.streams.is_empty() && self.kcp.idle() {
                 break String::new();
@@ -463,7 +485,8 @@ impl Tunnel {
         self.full += (if packets.is_empty() { 0.0 } else { 1.0 } - self.full) / 16.0;
         // at the start of something each that has some doubles them
         let step = if self.full >= FULL || !packets.is_empty() && self.want < 32.0 { 1.0 } else { -1.0 };
-        self.want = (self.want + step).clamp(if packets.is_empty() { 0.0 } else { 1.0 }, QUESTIONS);
+        let most = if self.ciphers.is_some() && self.streams.is_empty() { 1.0 } else { QUESTIONS };
+        self.want = (self.want + step).clamp(if packets.is_empty() { 0.0 } else { 1.0 }, most);
         if packets.is_empty() {
             return Ok(());
         }

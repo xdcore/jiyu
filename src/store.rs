@@ -276,6 +276,8 @@ pub struct Dnstt {
     pub count: String,
     pub most: String,
     pub domain: String,
+    /// the records looked for, by name
+    pub records: String,
 }
 
 /// The Argo profile's settings (hiddify-core config/argo.go ArgoOptions): ArgoVPN's network, its

@@ -8,7 +8,7 @@ use crate::proto::hcore::{ConnectionInfo, ConnectionList, CoreInfoResponse, Core
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio_stream::Stream;
 use tonic::{Request, Response, Status};
@@ -31,14 +31,15 @@ fn rss() -> i64 {
 }
 
 impl Api {
-    /// The apps' bytes, up and down: through the tunnel, and direct.
+    /// The apps' bytes, up and down: through the tunnel, the local proxy, and direct.
     fn total(&self) -> (u64, u64) {
         let stats = &self.0.stats;
         let mut past = stats.direct.lock().unwrap();
         if let Ok(now) = direct::bytes() {
             *past = now;
         }
-        (stats.up.load(Ordering::Relaxed) + past.0, stats.down.load(Ordering::Relaxed) + past.1)
+        let (proxy, all) = (&stats.inbound, |a: &AtomicU64, b: &AtomicU64| a.load(Ordering::Relaxed) + b.load(Ordering::Relaxed));
+        (all(&stats.up, &proxy.up) + past.0, all(&stats.down, &proxy.down) + past.1)
     }
 
     fn info(&self, last: &mut (u64, u64)) -> SystemInfo {

@@ -2,9 +2,12 @@
 //! acknowledged on its own, over several resolvers (crate::dnstt::ways). A question is encrypted; an answer is not: a
 //! resolver can read what comes, which TLS inside it alone hides. The server answers at once, with nothing if it has
 //! nothing, so it is asked again and again.
+//!
+//! CottenDNS's servers take that too, and a format of their own, which a config asks for by name: answers encrypted and bound
+//! to their question, in any of several records, downloads with error correction, and a list of the server's other domains.
 
 use crate::dnstt::ways::Ways;
-use crate::dnstt::wire::{name, word};
+use crate::dnstt::wire::{name, placed, word};
 use crate::dnstt::{Tube, addresses};
 use crate::noise::random_bytes;
 use crate::pool::Buffer;
@@ -13,7 +16,9 @@ use crate::v2ray::Outbound;
 use btls::symm::{self, Cipher};
 use chacha20::ChaCha20;
 use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
+use ring::hmac;
 use serde_json::Value;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
@@ -43,14 +48,21 @@ const REFUSED: std::ops::RangeInclusive<u8> = 0x1C..=0x2E;
 const CONNECTED: u8 = 0x30;
 const CLOSE: u8 = 0x36;
 const BUSY: u8 = 0x37;
+const SHARD: u8 = 0x38;
+const DOMAINS: u8 = 0x39;
 const UNKNOWN: u8 = 0xFF;
 
 /// Bytes of a question's name, as text
 const NAME: usize = 253;
 /// The header before data
 const HEADER: usize = 11;
-/// What a test asks an answer to carry
+/// What a test asks an answer to carry, as much as there may be room for in its record
 const DOWN: [usize; 5] = [1150, 900, 650, 400, 200];
+const DOWN_AAAA: [usize; 5] = [1150, 900, 430, 200, 80];
+const DOWN_A: [usize; 5] = [700, 400, 130, 80, 30];
+const DOWN_CNAME: [usize; 4] = [100, 70, 45, 30];
+/// The records CottenDNS answers in
+const RECORDS: [(&str, u16); 6] = [("txt", 16), ("cname", 5), ("a", 1), ("aaaa", 28), ("null", 10), ("https", 65)];
 const TEST: Duration = Duration::from_secs(4);
 const AGAIN: Duration = Duration::from_millis(700);
 /// A connection's units under way, and what of the server's its app may leave unread
@@ -61,6 +73,13 @@ const STUCK: Duration = Duration::from_secs(40);
 const QUESTIONS: f32 = 512.0;
 /// The least share of answers that is to have something in it
 const FULL: f32 = 0.4;
+const SILENT: &str = "no answer from the server through these resolvers";
+
+type Labels = Vec<Vec<u8>>;
+
+fn labels(domain: &str) -> Labels {
+    domain.to_ascii_lowercase().trim_end_matches('.').split('.').map(|l| l.as_bytes().to_vec()).collect()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Method {
@@ -70,13 +89,20 @@ enum Method {
     Aes(u16),
 }
 
+#[derive(Clone)]
 pub(crate) struct Client {
-    domains: Vec<Vec<Vec<u8>>>,
+    /// those asked under; they come first here, and after them those for when no answer comes: till then nobody sees these
+    domains: Vec<Labels>,
+    groups: Arc<Mutex<VecDeque<Vec<Labels>>>>,
     method: Method,
     key: Vec<u8>,
+    /// CottenDNS's own format, and what opens its answers; with neither it is MasterDNS's
+    own: bool,
+    back: Option<Vec<u8>>,
+    record: u16,
     resolvers: Vec<SocketAddr>,
     copies: usize,
-    tunnel: Mutex<Option<(mpsc::Sender<Asked>, Arc<OnceLock<String>>)>>,
+    tunnel: Arc<Mutex<Option<mpsc::Sender<Asked>>>>,
 }
 
 /// A connection asked for: the app's end of it, where to, and why it ended.
@@ -85,8 +111,8 @@ struct Asked(DuplexStream, Vec<u8>, Arc<OnceLock<String>>);
 impl Client {
     pub fn parse(o: &Value) -> Result<Client, String> {
         let s = |k: &str| o[k].as_str().unwrap_or("").trim();
-        let labels = |d: &str| d.to_ascii_lowercase().trim_end_matches('.').split('.').map(|l| l.as_bytes().to_vec()).collect::<Vec<_>>();
-        let domains: Vec<_> = [s("domain")].into_iter().chain(s("more_domains").split([',', ' '])).filter(|d| !d.is_empty()).map(labels).collect();
+        let all = |text: &str| text.split([',', ' ']).filter(|d| !d.is_empty()).map(labels).collect::<Vec<Labels>>();
+        let domains = [all(s("domain")), all(s("more_domains"))].concat();
         // keys as the server makes them: a digest, or the text itself with zeros after it
         let text = s("key").as_bytes();
         let padded = |n: usize| { let mut key = text.to_vec(); key.resize(n, 0); key };
@@ -100,7 +126,18 @@ impl Client {
             5 => (Method::Aes(256), sha256()),
             n => return Err(format!("MasterDNS: no encryption {n}")),
         };
-        let client = Client { domains, method, key, resolvers: addresses(s("resolvers")), copies: o["copies"].as_u64().unwrap_or(1) as usize, tunnel: Default::default() };
+        let own = s("engine") == "cottendns";
+        // the answers' key is another one, so that no question of ours comes back as an answer
+        let back = (own && method != Method::None).then(|| {
+            hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &key), b"CottenDNS downstream v1\0").as_ref()[..key.len()].to_vec()
+        });
+        let record = match s("record") {
+            "" => 16,
+            _ if !own => return Err("MasterDNS answers in TXT records alone".into()),
+            name => RECORDS.iter().find(|r| r.0 == name).ok_or_else(|| format!("CottenDNS: no record {name}"))?.1,
+        };
+        let groups = Arc::new(Mutex::new([domains.clone()].into_iter().chain(all(s("spare_domains")).into_iter().map(|d| vec![d])).collect()));
+        let client = Client { domains, groups, method, key, own, back, record, resolvers: addresses(s("resolvers")), copies: o["copies"].as_u64().unwrap_or(1) as usize, tunnel: Default::default() };
         if client.resolvers.is_empty() {
             return Err("MasterDNS: no resolver".into());
         }
@@ -117,7 +154,7 @@ impl Client {
         let bytes = letters / 11 * 7 + [0, 0, 1, 1, 2, 3, 3, 4, 5, 5, 6][letters % 11];
         let sealed = match self.method { Method::None | Method::Xor => 0, Method::ChaCha20 => 16, Method::Aes(_) => 12 + 16 };
         // the server's own limit for a client
-        bytes.saturating_sub(sealed + HEADER).min(150)
+        bytes.saturating_sub(sealed + HEADER + usize::from(self.own)).min(150)
     }
 
     fn seal(&self, packet: &[u8]) -> Vec<u8> {
@@ -134,13 +171,46 @@ impl Client {
                 cipher.apply_keystream(&mut out[16..]);
                 out
             }
-            Method::Aes(bits) => {
-                let cipher = match bits { 128 => Cipher::aes_128_gcm(), 192 => Cipher::aes_192_gcm(), _ => Cipher::aes_256_gcm() };
+            Method::Aes(_) => {
                 let (nonce, mut tag) = (random_bytes(12), [0; 16]);
-                let sealed = symm::encrypt_aead(cipher, &self.key, Some(&nonce), &[], packet, &mut tag).expect("a short packet");
+                let sealed = symm::encrypt_aead(self.aes(), &self.key, Some(&nonce), &[], packet, &mut tag).expect("a short packet");
                 [nonce, sealed, tag.to_vec()].concat()
             }
         }
+    }
+
+    /// An answer's bytes as they were before the server sealed them for the question `of`.
+    fn opened(&self, sealed: Vec<u8>, of: &[u8]) -> Option<Vec<u8>> {
+        let Some(key) = &self.back else { return Some(sealed) };
+        match self.method {
+            Method::None => Some(sealed),
+            Method::Xor => Some(sealed.iter().zip(key.iter().cycle()).map(|(b, k)| b ^ k).collect()),
+            Method::ChaCha20 => {
+                let (nonce, mut data) = (sealed.get(..16)?, sealed.get(16..)?.to_vec());
+                let mut cipher = ChaCha20::new(key.as_slice().into(), nonce[4..].into());
+                cipher.try_seek(64 * u64::from(u32::from_le_bytes(nonce[..4].try_into().expect("4 bytes")))).ok()?;
+                cipher.try_apply_keystream(&mut data).ok()?;
+                Some(data)
+            }
+            Method::Aes(_) => {
+                let (nonce, rest) = sealed.split_at_checked(12)?;
+                let (data, tag) = rest.split_at_checked(rest.len().checked_sub(16)?)?;
+                symm::decrypt_aead(self.aes(), key, Some(nonce), of, data, tag).ok()
+            }
+        }
+    }
+
+    fn aes(&self) -> Cipher {
+        match self.method { Method::Aes(128) => Cipher::aes_128_gcm(), Method::Aes(192) => Cipher::aes_192_gcm(), _ => Cipher::aes_256_gcm() }
+    }
+
+    /// The first byte of what begins a session: how the server is to answer.
+    fn mode(&self) -> u8 {
+        if self.back.is_some() { 0x80 } else { 0 }
+    }
+
+    fn down(&self) -> &'static [usize] {
+        match self.record { 5 => &DOWN_CNAME, 1 => &DOWN_A, 28 => &DOWN_AAAA, _ => &DOWN }
     }
 
     /// The question that carries `packet`, under one of the domains.
@@ -165,15 +235,17 @@ impl Client {
             rest = &rest[n..];
         }
         domain.iter().for_each(|label| add(label));
-        // TXT, and EDNS: 4096 bytes
-        out.extend_from_slice(&[0, 0, 16, 0, 1, 0, 0, 41, 16, 0, 0, 0, 0, 0, 0, 0]);
+        // the record, and EDNS: 4096 bytes
+        out.push(0);
+        out.extend_from_slice(&self.record.to_be_bytes());
+        out.extend_from_slice(&[0, 1, 0, 0, 41, 16, 0, 0, 0, 0, 0, 0, 0]);
         out
     }
 }
 
 impl Protocol for Client {
     fn name(&self) -> &'static str {
-        "MasterDNS"
+        if self.own { "CottenDNS" } else { "MasterDNS" }
     }
     fn datagram(&self) -> usize {
         0
@@ -184,7 +256,7 @@ impl Protocol for Client {
             let over = Arc::new(OnceLock::new());
             let mut asked = Some(Asked(far, crate::trojan::address(target)?, over.clone()));
             let mut kept = self.tunnel.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((opens, _)) = kept.as_ref() {
+            if let Some(opens) = kept.as_ref() {
                 match opens.try_send(asked.take().expect("there")) {
                     Ok(()) => return Ok((Box::new(Tube::new(near, over, true)) as _, Buffer::default())),
                     Err(mpsc::error::TrySendError::Full(_)) => return Err(io::Error::other("too many connections wait for the DNS tunnel")),
@@ -194,11 +266,63 @@ impl Protocol for Client {
             let (ways, answers) = Ways::new(outbound, &self.resolvers, Vec::new(), self.copies)?;
             let (opens, queue) = mpsc::channel(256);
             opens.try_send(asked.expect("there")).expect("room for the first");
-            let client = Client { domains: self.domains.clone(), method: self.method, key: self.key.clone(), resolvers: self.resolvers.clone(), copies: self.copies, tunnel: Default::default() };
-            *kept = Some((opens, Default::default()));
+            let domains = self.groups.lock().unwrap_or_else(|e| e.into_inner())[0].clone();
+            let client = Client { domains, tunnel: Default::default(), ..self.clone() };
+            *kept = Some(opens);
             tokio::spawn(run(client, ways, answers, queue));
             Ok((Box::new(Tube::new(near, over, true)) as _, Buffer::default()))
         })
+    }
+}
+
+/// Where the domains a server told of are kept, a line each after a digest of its key; none till a chain has its folder.
+static LEARNED: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+pub(crate) fn folder(data: &std::path::Path) {
+    if !data.as_os_str().is_empty() {
+        let _ = LEARNED.set(data.join("cottendns_domains.txt"));
+    }
+}
+
+impl Client {
+    /// A question, kept to know its answer by.
+    fn noted(&self, id: u16, packet: &[u8], asks: &RefCell<&mut HashMap<u16, (Vec<u8>, Instant)>>) -> Vec<u8> {
+        let question = self.question(id, packet);
+        if self.back.is_some() {
+            asks.borrow_mut().insert(id, (question[12..question.len() - 11].to_vec(), Instant::now()));
+        }
+        question
+    }
+
+    /// Goes over to the next of the spare domains, for the connects after this one too; whether there is one.
+    fn turn(&mut self) -> bool {
+        let mut groups = self.groups.lock().unwrap_or_else(|e| e.into_inner());
+        groups.rotate_left(1);
+        self.domains.clone_from(&groups[0]);
+        groups.len() > 1
+    }
+
+    /// Takes the domains the server tells of, a line each, as spare ones, with those it told of before, and keeps them.
+    fn learned(&self, told: &[u8]) {
+        let Some(file) = LEARNED.get().filter(|_| self.own) else { return };
+        let mark = ring::digest::digest(&ring::digest::SHA256, &self.key).as_ref()[..6].iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let mut lines: Vec<String> = std::fs::read_to_string(file).unwrap_or_default().lines().map(str::to_string).collect();
+        let old = lines.len();
+        for domain in String::from_utf8_lossy(told).lines().map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase()) {
+            let line = format!("{mark} {domain}");
+            if domain.contains('.') && domain.len() < 200 && domain.split('.').all(|l| (1..64).contains(&l.len())) && !domain.contains(char::is_whitespace) && !lines.contains(&line) && lines.len() < 256 {
+                lines.push(line);
+            }
+        }
+        if lines.len() > old {
+            let _ = std::fs::write(file, lines.join("\n"));
+        }
+        let mut groups = self.groups.lock().unwrap_or_else(|e| e.into_inner());
+        for domain in lines.iter().filter_map(|l| l.strip_prefix(&mark)?.strip_prefix(' ')).map(labels) {
+            if !groups.iter().flatten().any(|d| *d == domain) {
+                groups.push_back(vec![domain]);
+            }
+        }
     }
 }
 
@@ -216,6 +340,17 @@ fn base36(data: &[u8]) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Bytes out of such letters, as a CNAME brings them.
+fn from_base36(text: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() * 7 / 11 + 1);
+    for block in text.chunks(11) {
+        let n = [0, 2, 4, 5, 7, 8, 10, 11].iter().position(|l| *l == block.len())?;
+        let value = block.iter().try_fold(0u64, |v, l| Some(v * 36 + u64::from((*l as char).to_digit(36)?)))?;
+        out.extend_from_slice(&value.to_be_bytes()[8 - n..]);
+    }
+    Some(out)
 }
 
 /// What a kind of packet has in its header: a stream and number, a fragment, a kind of compression.
@@ -236,7 +371,7 @@ fn check(header: &[u8]) -> u8 {
 
 #[derive(Default)]
 struct Packet {
-    session: u8,
+    session: u16,
     cookie: u8,
     kind: u8,
     stream: u16,
@@ -246,9 +381,11 @@ struct Packet {
 }
 
 impl Packet {
-    fn bytes(&self) -> Vec<u8> {
+    /// `own`: CottenDNS's format, a session's number in two bytes.
+    fn bytes(&self, own: bool) -> Vec<u8> {
         let (numbered, fragment, compressed) = parts(self.kind);
-        let mut out = vec![self.session, self.kind];
+        let mut out = self.session.to_be_bytes()[usize::from(!own)..].to_vec();
+        out.push(self.kind);
         if numbered {
             out.extend(self.stream.to_be_bytes());
             out.extend(self.number.to_be_bytes());
@@ -265,14 +402,19 @@ impl Packet {
         out
     }
 
-    fn read(b: &[u8]) -> Option<Packet> {
-        let mut p = Packet { session: *b.first()?, kind: *b.get(1)?, ..Default::default() };
+    fn read(b: &[u8], own: bool) -> Option<Packet> {
+        let short = |at: usize| Some(u16::from_be_bytes([*b.get(at)?, *b.get(at + 1)?]));
+        let mut at = 1 + usize::from(own);
+        let mut p = Packet { session: if own { short(0)? } else { (*b.first()?).into() }, kind: *b.get(at)?, ..Default::default() };
         let (numbered, fragment, compressed) = parts(p.kind);
-        let mut at = 2;
+        at += 1;
+        if numbered || p.kind == SHARD {
+            p.stream = short(at)?;
+            at += 2;
+        }
         if numbered {
-            p.stream = u16::from_be_bytes([*b.get(2)?, *b.get(3)?]);
-            p.number = u16::from_be_bytes([*b.get(4)?, *b.get(5)?]);
-            at = 6;
+            p.number = short(at)?;
+            at += 2;
         }
         if fragment {
             p.fragment = (*b.get(at)?, *b.get(at + 1)?);
@@ -289,44 +431,115 @@ impl Packet {
     }
 }
 
-/// The packet an answer carries, from its TXT records in any order.
-fn answer(message: &[u8]) -> Option<Packet> {
+/// The question's section, and the packet that an answer carries in the records `client` asks for, in any order.
+fn answer<'a>(message: &'a [u8], client: &Client) -> Option<(&'a [u8], Packet)> {
     let short = |at: usize| Some(u16::from_be_bytes([*message.get(at)?, *message.get(at + 1)?]));
-    if message.get(2)? & 0x82 != 0x80 || message.get(3)? & 0x0f != 0 {
+    if message.get(2)? & 0x82 != 0x80 || message.get(3)? & 0x0f != 0 || short(4)? != 1 {
         return None;
     }
-    let mut at = 12;
-    for _ in 0..short(4)? {
-        at = name(message, at)?.1 + 4;
-    }
-    let mut parts: Vec<Vec<u8>> = Vec::new();
+    let (labels, end) = name(message, 12)?;
+    let mut at = end + 4;
+    let question = message.get(12..at)?;
+    let (mut parts, mut addresses, mut whole): (Vec<Vec<u8>>, Vec<&[u8]>, _) = (Vec::new(), Vec::new(), None);
     for _ in 0..short(6)? {
         at = name(message, at)?.1;
         let (kind, size) = (short(at)?, usize::from(short(at + 8)?));
-        let mut record = message.get(at + 10..at + 10 + size)?;
+        let (start, mut record) = (at + 10, message.get(at + 10..at + 10 + size)?);
         at += 10 + size;
-        if kind != 16 {
-            continue;
+        match kind {
+            16 if client.record == 16 => {
+                let mut text = Vec::with_capacity(size);
+                while let Some((n, rest)) = record.split_first() {
+                    let (part, rest) = rest.split_at_checked((*n).into())?;
+                    text.extend_from_slice(part);
+                    record = rest;
+                }
+                parts.push(text);
+            }
+            1 | 28 if client.record == kind && (size == 4 || size == 16) => addresses.push(record),
+            10 if client.record == 10 => whole = Some(record.to_vec()),
+            // its priority, no name, and one parameter of a private number
+            65 if client.record == 65 && record.starts_with(&[0, 1, 0, 255, 0]) => whole = Some(record.get(7..)?.to_vec()),
+            // in the place of addresses too, where the server makes none or they have no room for it
+            5 if client.record != 16 => {
+                let labels = name(message, start)?.0;
+                let under = |d: &&Labels| labels.len() > d.len() && labels[labels.len() - d.len()..].iter().zip(*d).all(|(a, b)| a.eq_ignore_ascii_case(b));
+                let domain = client.domains.iter().find(under)?;
+                whole = Some(from_base36(&labels[..labels.len() - domain.len()].concat().to_ascii_lowercase())?);
+            }
+            _ => {}
         }
-        let mut text = Vec::with_capacity(size);
-        while let Some((n, rest)) = record.split_first() {
-            let (part, rest) = rest.split_at_checked((*n).into())?;
-            text.extend_from_slice(part);
-            record = rest;
+    }
+    if !addresses.is_empty() {
+        whole = Some(placed(addresses)?);
+    }
+    let sealed = match whole {
+        Some(whole) => whole,
+        None if client.back.is_some() => {
+            // each has its number and how many there are
+            parts.sort_by_key(|p| p.first().copied());
+            parts.dedup();
+            if parts.is_empty() || parts.iter().enumerate().any(|(i, p)| p.len() < 3 || usize::from(p[0]) != i || usize::from(p[1]) != parts.len()) {
+                return None;
+            }
+            parts.iter().flat_map(|p| &p[2..]).copied().collect()
         }
-        parts.push(text);
+        None if parts.len() == 1 => parts.remove(0),
+        None => {
+            // the first says how many there are, before the header; each its number
+            parts.sort_by_key(|p| p.first().copied());
+            let count = usize::from(*parts.first().filter(|p| p.first() == Some(&0))?.get(1)?);
+            if parts.len() != count || parts.iter().enumerate().any(|(i, p)| p.first().map(|n| usize::from(*n)) != Some(i)) {
+                return None;
+            }
+            parts.iter().enumerate().flat_map(|(i, p)| &p[if i == 0 { 2 } else { 1 }..]).copied().collect()
+        }
+    };
+    let of = [&labels.join(&b'.').to_ascii_lowercase()[..], &[0], &question[question.len() - 4..]].concat();
+    Some((question, Packet::read(&client.opened(sealed, &of)?, client.own)?))
+}
+
+/// Shards of a connection's packets that came, by block: as many as there were packets bring all of them back.
+#[derive(Default)]
+struct Blocks(BTreeMap<u32, Block>);
+
+struct Block {
+    data: usize,
+    shards: Vec<Option<Vec<u8>>>,
+    done: bool,
+}
+
+impl Blocks {
+    /// The packets this one brings, which are numbered on their own: its own at once, and the lost ones once they can be had.
+    fn take(&mut self, frame: &[u8]) -> Vec<Packet> {
+        let Some((head, shard)) = frame.split_at_checked(9) else { return Vec::new() };
+        let (block, [at, data, parity]) = (u32::from_be_bytes([head[0], head[1], head[2], head[3]]), [head[4], head[5], head[6]].map(usize::from));
+        if data == 0 || parity == 0 || at >= data + parity || data + parity > 256 || shard.len() != usize::from(u16::from_be_bytes([head[7], head[8]])) {
+            return Vec::new();
+        }
+        // its length, a number, a fragment, and the bytes
+        let packet = |s: &[u8]| {
+            let unit = s.get(2..2 + usize::from(u16::from_be_bytes([*s.first()?, *s.get(1)?])))?;
+            Some(Packet { kind: DATA, number: u16::from_be_bytes([*unit.first()?, *unit.get(1)?]), fragment: (*unit.get(2)?, 0), data: unit[3..].to_vec(), ..Default::default() })
+        };
+        let one = self.0.entry(block).or_insert_with(|| Block { data, shards: vec![None; data + parity], done: false });
+        if one.done || one.data != data || one.shards.len() != data + parity || one.shards[at].is_some() || one.shards.iter().flatten().any(|s| s.len() != shard.len()) {
+            return Vec::new();
+        }
+        one.shards[at] = Some(shard.to_vec());
+        let mut packets: Vec<Packet> = if at < data { packet(shard).into_iter().collect() } else { Vec::new() };
+        if one.shards.iter().flatten().count() >= data {
+            let lost = (0..data).filter(|i| one.shards[*i].is_none());
+            if let Some(whole) = crate::erasure::restored(data, &one.shards) {
+                packets.extend(lost.filter_map(|i| packet(&whole[i])));
+            }
+            (one.done, one.shards) = (true, vec![None; data + parity]);
+        }
+        while self.0.len() > 64 {
+            self.0.pop_first();
+        }
+        packets
     }
-    if parts.len() == 1 {
-        return Packet::read(&parts[0]);
-    }
-    // the first says how many there are, before the header; each its number
-    parts.sort_by_key(|p| p.first().copied());
-    let count = usize::from(*parts.first().filter(|p| p[0] == 0)?.get(1)?);
-    if parts.len() != count || parts.iter().enumerate().any(|(i, p)| usize::from(p[0]) != i) {
-        return None;
-    }
-    let whole = parts.iter().enumerate().flat_map(|(i, p)| &p[if i == 0 { 2 } else { 1 }..]).copied().collect::<Vec<_>>();
-    Packet::read(&whole)
 }
 
 /// a after b, on a counter that comes round again
@@ -362,12 +575,13 @@ struct Link {
     expected: u16,
     /// the numbers past a gap: since when each is missing, or was last said to be
     missing: HashMap<u16, Instant>,
+    blocks: Blocks,
 }
 
 struct Tunnel {
     client: Client,
     ways: Ways,
-    session: u8,
+    session: u16,
     cookie: u8,
     up: usize,
     links: HashMap<u16, Link>,
@@ -386,17 +600,26 @@ struct Tunnel {
     asked: Instant,
     active: Instant,
     heard: Instant,
+    /// each question asked, where an answer is bound to its own: no old one is taken for a new one's
+    asks: HashMap<u16, (Vec<u8>, Instant)>,
 }
 
 /// The tunnel, from its tests to its end.
-async fn run(client: Client, mut ways: Ways, mut answers: mpsc::Receiver<(usize, Vec<u8>)>, mut opens: mpsc::Receiver<Asked>) {
-    let begun = begin(&client, &mut ways, &mut answers).await;
+async fn run(mut client: Client, mut ways: Ways, mut answers: mpsc::Receiver<(usize, Vec<u8>)>, mut opens: mpsc::Receiver<Asked>) {
+    let called = client.name();
+    // the domains its server told of before
+    client.learned(&[]);
+    let mut begun = begin(&client, &mut ways, &mut answers).await;
+    // once a connect, as the apps do not wait for more: the next one begins where this one ended
+    if begun == Err(SILENT) && client.turn() {
+        begun = begin(&client, &mut ways, &mut answers).await;
+    }
     let (session, cookie, up) = match begun {
         Ok(begun) => begun,
         Err(why) => {
             opens.close();
             while let Ok(asked) = opens.try_recv() {
-                let _ = asked.2.set(format!("MasterDNS: {why}"));
+                let _ = asked.2.set(format!("{called}: {why}"));
             }
             return;
         }
@@ -404,8 +627,12 @@ async fn run(client: Client, mut ways: Ways, mut answers: mpsc::Receiver<(usize,
     let now = Instant::now();
     let mut t = Tunnel {
         client, ways, session, cookie, up, links: HashMap::new(), last: 0, control: Vec::new(), acks: VecDeque::new(), said: VecDeque::new(), turn: false,
-        srtt: 0.0, variation: 0.0, want: 1.0, full: 1.0, asked: now, active: now, heard: now,
+        srtt: 0.0, variation: 0.0, want: 1.0, full: 1.0, asked: now, active: now, heard: now, asks: HashMap::new(),
     };
+    if t.client.own {
+        // three times at the most: a server that tells of none says nothing
+        t.control.push(Said { packet: Packet { data: random_bytes(7), ..t.packet(DOMAINS, 0, 0) }, due: now, wait: Duration::from_secs(3), times: 9 });
+    }
     let (data, mut from) = mpsc::channel::<(u16, Vec<u8>)>(8);
     let (broken, mut broke) = mpsc::unbounded_channel::<u16>();
     let mut wanted = true;
@@ -434,39 +661,43 @@ async fn run(client: Client, mut ways: Ways, mut answers: mpsc::Receiver<(usize,
         if !wanted && t.links.is_empty() && t.control.is_empty() {
             // told, so that it does not keep our place: it has 255
             for _ in 0..3 {
-                let bye = Packet { session, cookie, kind: CLOSE, ..Default::default() }.bytes();
+                let bye = Packet { session, cookie, kind: CLOSE, ..Default::default() }.bytes(t.client.own);
                 t.ways.ask(|id| t.client.question(id, &bye));
             }
             return;
         }
     };
     for link in t.links.into_values() {
-        let _ = link.over.set(format!("MasterDNS: {why}"));
+        let _ = link.over.set(format!("{called}: {why}"));
     }
 }
 
 /// Tests how much each resolver lets through, leaves out those that let too little, and begins a session: its number and
 /// cookie, and the most bytes of a question.
-async fn begin(client: &Client, ways: &mut Ways, answers: &mut mpsc::Receiver<(usize, Vec<u8>)>) -> Result<(u8, u8, usize), &'static str> {
+async fn begin(client: &Client, ways: &mut Ways, answers: &mut mpsc::Receiver<(usize, Vec<u8>)>) -> Result<(u16, u8, usize), &'static str> {
+    let down_sizes = client.down();
     let most = client.most();
     let ups = [most, most * 2 / 3, most * 2 / 5].map(|n| n.max(20));
     let code = random_bytes(4);
     let test = |kind: u8, up: usize, down: usize| {
-        let mut data = [&[0][..], &code, &(down as u16).to_be_bytes(), &random_bytes(up)].concat();
+        let mut data = [&[client.mode()][..], &code, &(down as u16).to_be_bytes(), &random_bytes(up)].concat();
         if kind == UP_TEST {
             data.drain(5..7);
         }
         data.truncate(up);
-        Packet { kind, fragment: (0, 1), data, ..Default::default() }.bytes()
+        // 255: none yet
+        Packet { session: if client.own { 255 } else { 0 }, kind, fragment: (0, 1), data, ..Default::default() }.bytes(client.own)
     };
     // the most that passed, up and down, by way
     let mut passed = vec![(0usize, 0usize); client.resolvers.len()];
     let start = Instant::now();
     let mut asked: Option<Instant> = None;
+    // not as long where there are other domains to try
+    let patience = if client.groups.lock().unwrap_or_else(|e| e.into_inner()).len() > 1 { TEST * 3 / 2 } else { TEST * 4 };
     loop {
-        let whole = passed.iter().all(|p| *p == (ups[0], DOWN[0]));
+        let whole = passed.iter().all(|p| *p == (ups[0], down_sizes[0]));
         let some = passed.iter().any(|p| p.0 > 0 && p.1 > 0);
-        if whole || some && start.elapsed() > TEST / 2 || start.elapsed() > TEST * 4 {
+        if whole || some && start.elapsed() > TEST / 2 || start.elapsed() > patience {
             break;
         }
         if asked.is_none_or(|at| at.elapsed() >= AGAIN) {
@@ -476,7 +707,7 @@ async fn begin(client: &Client, ways: &mut Ways, answers: &mut mpsc::Receiver<(u
                     ways.ask_way(way, |id| client.question(id, &test(UP_TEST, up, 0)));
                 }
                 // with as long a question as data's, whose name the answer has too
-                for down in DOWN.into_iter().filter(|down| *down > p.1) {
+                for down in down_sizes.iter().copied().filter(|down| *down > p.1) {
                     ways.ask_way(way, |id| client.question(id, &test(DOWN_TEST, p.0.max(ups[2]), down)));
                 }
             }
@@ -484,7 +715,7 @@ async fn begin(client: &Client, ways: &mut Ways, answers: &mut mpsc::Receiver<(u
         let left = AGAIN.saturating_sub(asked.map_or(AGAIN, |at| at.elapsed()));
         if let Ok(Some((way, message))) = tokio::time::timeout(left, answers.recv()).await
             && ways.known(way, &message)
-            && let Some(p) = answer(&message)
+            && let Some((_, p)) = answer(&message, client)
             && p.data.len() >= 6
             && p.data[..4] == code[..]
         {
@@ -499,28 +730,32 @@ async fn begin(client: &Client, ways: &mut Ways, answers: &mut mpsc::Receiver<(u
     }
     // what all that let it through carry together
     let best = |sizes: &[usize], of: fn(&(usize, usize)) -> usize| sizes.iter().copied().max_by_key(|s| s * passed.iter().filter(|p| of(p) >= *s).count()).unwrap_or(0);
-    let (up, down) = (best(&ups, |p| p.0), best(&DOWN, |p| p.1));
+    let (up, down) = (best(&ups, |p| p.0), best(down_sizes, |p| p.1));
     if !passed.iter().any(|p| p.0 >= up && p.1 >= down) {
-        return Err("no answer from the server through these resolvers");
+        return Err(SILENT);
     }
     for (way, p) in passed.iter().enumerate() {
         if p.0 < up || p.1 < down {
             ways.leave(way);
         }
     }
-    let begin = [&[0, 0][..], &(up as u16).to_be_bytes(), &(down as u16).to_be_bytes(), &code].concat();
-    let begin = Packet { kind: BEGIN, data: begin, ..Default::default() }.bytes();
+    let begin = [&[client.mode(), 0][..], &(up as u16).to_be_bytes(), &(down as u16).to_be_bytes(), &code].concat();
+    let begin = Packet { kind: BEGIN, data: begin, ..Default::default() }.bytes(client.own);
     for _ in 0..12 {
         ways.ask(|id| client.question(id, &begin));
         let until = tokio::time::Instant::now() + AGAIN;
         while let Ok(Some((way, message))) = tokio::time::timeout_at(until, answers.recv()).await {
-            let Some(p) = answer(&message).filter(|_| ways.known(way, &message)) else { continue };
+            let Some((_, p)) = answer(&message, client).filter(|_| ways.known(way, &message)) else { continue };
             ways.answered(&message);
             match p.kind {
-                ACCEPT if p.data.len() >= 7 && p.data[3..7] == code[..] => {
+                ACCEPT => {
+                    let (session, rest) = p.data.split_at_checked(1 + usize::from(client.own)).unwrap_or_default();
+                    if rest.len() < 6 || rest[2..6] != code[..] {
+                        continue;
+                    }
                     // the most a question may bring this server
-                    let up = p.data.get(8).map_or(up, |most| up.min(usize::from(*most).max(20)));
-                    return Ok((p.data[0], p.data[1], up));
+                    let up = rest.get(7).map_or(up, |most| up.min(usize::from(*most).max(20)));
+                    return Ok((session.iter().fold(0, |n, b| n << 8 | u16::from(*b)), rest[0], up));
                 }
                 BUSY => return Err("the server is full"),
                 _ => {}
@@ -552,7 +787,7 @@ impl Tunnel {
         let (id, now) = (self.last, Instant::now());
         self.links.insert(id, Link {
             incoming: None, unread: Default::default(), window: Arc::new(Semaphore::new(AHEAD)), pipe: Some(pipe), over, sent: VecDeque::new(), next: 0,
-            ended: false, ends: false, came: BTreeMap::new(), expected: 0, missing: HashMap::new(),
+            ended: false, ends: false, came: BTreeMap::new(), expected: 0, missing: HashMap::new(), blocks: Blocks::default(),
         });
         let count = target.chunks(self.up).len() as u8;
         for (i, part) in target.chunks(self.up).enumerate() {
@@ -651,7 +886,11 @@ impl Tunnel {
             return Ok(());
         }
         // none of the server's: a censor's, whose true one may come yet
-        let Some(p) = answer(message) else { return Ok(()) };
+        let Some((question, p)) = answer(message, &self.client) else { return Ok(()) };
+        let id = u16::from_be_bytes([message[0], message[1]]);
+        if self.client.back.is_some() && !self.asks.remove(&id).is_some_and(|asked| asked.0.eq_ignore_ascii_case(question)) {
+            return Ok(());
+        }
         self.ways.answered(message);
         if p.kind == UNKNOWN {
             return Err("the server no longer knows this session");
@@ -663,7 +902,8 @@ impl Tunnel {
         let some = p.kind == PACKED || p.stream != 0;
         self.full += (if some { 1.0 } else { 0.0 } - self.full) / 16.0;
         let step = if self.full >= FULL || some && self.want < 32.0 { 1.0 } else { -1.0 };
-        self.want = (self.want + step).clamp(if some { 1.0 } else { 0.0 }, QUESTIONS);
+        let most = if self.links.is_empty() { 1.0 } else { QUESTIONS };
+        self.want = (self.want + step).clamp(if some { 1.0 } else { 0.0 }, most);
         if some {
             self.active = self.heard;
         }
@@ -705,6 +945,12 @@ impl Tunnel {
                 self.acknowledge(DATA_ACK, &p);
                 self.deliver(id);
             }
+            SHARD => {
+                let Some(link) = self.links.get_mut(&id) else { return self.reset_unknown(id) };
+                for packet in link.blocks.take(&p.data) {
+                    self.hear(Packet { stream: id, ..packet }, data, broken);
+                }
+            }
             DATA_ACK => {
                 let Some(link) = self.links.get_mut(&id) else { return };
                 if let Some(at) = link.sent.iter().position(|s| s.0 == p.number) {
@@ -733,7 +979,7 @@ impl Tunnel {
                 self.acknowledge(kind + 1, &p);
                 self.control.retain(|c| c.packet.stream != id);
                 if let Some(link) = self.links.remove(&id) {
-                    let _ = link.over.set(format!("MasterDNS: its server cannot reach that: {}", match kind {
+                    let _ = link.over.set(format!("{}: its server cannot reach that: {}", self.client.name(), match kind {
                         0x1E => "its rules forbid it",
                         0x20 => "no network",
                         0x22 => "no such host",
@@ -756,11 +1002,14 @@ impl Tunnel {
                 self.acknowledge(p.kind + 1, &p);
                 self.control.retain(|c| c.packet.stream != id);
                 if let Some(link) = self.links.remove(&id) {
-                    let _ = link.over.set("MasterDNS: the server ended the connection".into());
+                    let _ = link.over.set(format!("{}: the server ended the connection", self.client.name()));
                 }
             }
             // the acknowledgement of a control packet is the number after its own
             kind => {
+                if kind == DOMAINS + 1 {
+                    self.client.learned(&p.data);
+                }
                 self.control.retain(|c| !(c.packet.kind + 1 == kind && c.packet.stream == id && c.packet.fragment.0 == p.fragment.0));
                 if kind == NO_MORE + 1 && let Some(link) = self.links.get_mut(&id) {
                     link.ended = true;
@@ -844,11 +1093,16 @@ impl Tunnel {
                 }
                 None => break,
             };
-            let bytes = packet.bytes();
-            self.ways.ask(|id| self.client.question(id, &bytes));
+            let (bytes, asks) = (packet.bytes(self.client.own), RefCell::new(&mut self.asks));
+            self.ways.ask(|id| self.client.noted(id, &bytes, &asks));
             self.asked = now;
         }
-        self.ways.probe(|id| self.client.question(id, &Packet { session: self.session, cookie: self.cookie, kind: PING, data: b"PO:probe".to_vec(), ..Default::default() }.bytes()));
+        let ping = Packet { session: self.session, cookie: self.cookie, kind: PING, data: b"PO:probe".to_vec(), ..Default::default() }.bytes(self.client.own);
+        let asks = RefCell::new(&mut self.asks);
+        self.ways.probe(|id| self.client.noted(id, &ping, &asks));
+        if self.asks.len() > 2048 {
+            self.asks.retain(|_, a| a.1.elapsed() < Duration::from_secs(20));
+        }
     }
 
     /// How long after a question the next is asked, with nothing to say: the server has no other way to say anything.
@@ -873,6 +1127,54 @@ impl Tunnel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CottenDNS's answer, made here as its server does: taken for its own question alone, and never unsealed.
+    #[test]
+    fn an_answer_is_bound_to_its_question() {
+        let o = |engine: &str| serde_json::json!({"domain": "t.example.com", "resolvers": "127.0.0.1", "method": 3, "key": "k", "engine": engine});
+        let client = Client::parse(&o("cottendns")).unwrap();
+        let question = client.question(7, b"something");
+        let frame = Packet { session: 300, cookie: 9, kind: PING + 1, data: b"PO".to_vec(), ..Default::default() }.bytes(true);
+        // the question again in other letters' case, as some resolvers ask, and one TXT record
+        let message = |question: &[u8], text: &[u8]| {
+            let (mut out, n) = (question[..question.len() - 11].to_ascii_uppercase(), text.len() as u8);
+            out[..12].copy_from_slice(&[0, 7, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
+            [&out[..], &[0xc0, 12, 0, 16, 0, 1, 0, 0, 0, 0, 0, n + 1, n], text].concat()
+        };
+        let of = |question: &[u8]| {
+            let name = name(question, 12).unwrap().0.join(&b'.').to_ascii_lowercase();
+            [&name[..], &[0, 0, 16, 0, 1]].concat()
+        };
+        let sealed = |key: &[u8], of: &[u8]| {
+            let (nonce, mut tag) = ([5; 12], [0; 16]);
+            let data = symm::encrypt_aead(Cipher::aes_128_gcm(), key, Some(&nonce), of, &frame, &mut tag).unwrap();
+            [&[0, 1][..], &nonce, &data, &tag].concat()
+        };
+        let back = client.back.clone().unwrap();
+        let (_, p) = answer(&message(&question, &sealed(&back, &of(&question))), &client).unwrap();
+        assert_eq!((p.session, p.cookie, p.kind, &p.data[..]), (300, 9, PING + 1, &b"PO"[..]));
+        // another question's, one sealed as ours are, and one in the open
+        let other = client.question(7, b"something");
+        assert!(answer(&message(&other, &sealed(&back, &of(&question))), &client).is_none());
+        assert!(answer(&message(&question, &sealed(&client.key, &of(&question))), &client).is_none());
+        assert!(answer(&message(&question, &frame), &client).is_none());
+        // MasterDNS's own answers are as they were, and it has one record
+        let master = Client::parse(&o("")).unwrap();
+        let frame = Packet { session: 200, cookie: 9, kind: PING + 1, data: b"PO".to_vec(), ..Default::default() }.bytes(false);
+        assert_eq!(answer(&message(&question, &frame), &master).unwrap().1.session, 200);
+        let mut cname = o("");
+        cname["record"] = "cname".into();
+        assert!(Client::parse(&cname).is_err());
+    }
+
+    #[test]
+    fn letters_are_read_back() {
+        for n in 0..40 {
+            let data = random_bytes(n);
+            assert_eq!(from_base36(&base36(&data)).unwrap(), data);
+        }
+        assert!(from_base36(b"abc").is_none() && from_base36(b"a-").is_none());
+    }
 
     #[test]
     fn the_filters_word_is_in_no_label() {

@@ -753,6 +753,7 @@ impl Chain {
         }
         let [direct, remote] = dns::Client::both(&plan.settings, &ways)?;
         let servers = [remote, direct];
+        crate::masterdns::folder(data);
         // a test without the app's folder keeps nothing
         let folder = (!data.as_os_str().is_empty()).then(|| data.join("psiphon"));
         if !plan.is_single() {

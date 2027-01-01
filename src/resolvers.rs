@@ -1,6 +1,6 @@
 //! DNSTT's resolver bank and the scan that fills it, on the page of both apps.
 
-use jiyu_net::resolvers::{Bank, DOMAIN, Event, FASTEST, Scan, Targets};
+use jiyu_net::resolvers::{Bank, DOMAIN, Event, FASTEST, RECORDS, Scan, Targets};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::cell::RefCell;
 use std::path::Path;
@@ -62,6 +62,26 @@ pub fn bind(ui: &AppWindow, folder: &Path) {
     });
 }
 
+/// The records ticked on the page, in the order of `RECORDS`.
+fn wanted(ui: &AppWindow) -> [bool; RECORDS.len()] {
+    [ui.get_dnstt_txt(), ui.get_dnstt_a(), ui.get_dnstt_cname(), ui.get_dnstt_aaaa()]
+}
+
+/// The same for the settings, by name; "" is all of them.
+pub fn ticked(ui: &AppWindow) -> String {
+    let names: Vec<_> = RECORDS.iter().zip(wanted(ui)).filter(|r| r.1).map(|r| r.0.0).collect();
+    match names.len() { 0 => "none".into(), n if n == RECORDS.len() => String::new(), _ => names.join(",") }
+}
+
+/// Ticks them as the settings have it.
+pub fn tick(ui: &AppWindow, records: &str) {
+    let on = |name: &str| records.is_empty() || records.split(',').any(|r| r == name);
+    ui.set_dnstt_txt(on("txt"));
+    ui.set_dnstt_a(on("a"));
+    ui.set_dnstt_cname(on("cname"));
+    ui.set_dnstt_aaaa(on("aaaa"));
+}
+
 /// The file the bank is saved in for other apps.
 pub const EXPORT: &str = "jiyu-resolvers.txt";
 
@@ -85,7 +105,7 @@ fn saved(ui: &AppWindow, bank: &Bank) {
 fn show(ui: &AppWindow, bank: &Bank) {
     let rows: Vec<_> = bank.sorted().iter().map(|r| ResolverRow {
         ip: r.ip.to_string().into(),
-        detail: format!("{} ms{}", r.ms, if r.large { "" } else { " · small answers" }).into(),
+        detail: format!("{} ms · {}{}", r.ms, r.records().map(|r| r.0.to_uppercase()).collect::<Vec<_>>().join(" "), if r.large || !r.passes[0] { "" } else { " · small answers" }).into(),
     }).collect();
     // the same model refilled: a new one would scroll the list back to the top
     match ui.get_dnstt_bank().as_any().downcast_ref::<VecModel<ResolverRow>>() {
@@ -114,8 +134,13 @@ fn planned(ui: &AppWindow, bank: &Bank) -> Result<Scan, String> {
     if targets.total == 0 {
         return Err("No IPv4 address in it.".into());
     }
+    let records = wanted(ui);
+    if !records.contains(&true) {
+        return Err("Tick a record to look for.".into());
+    }
     let domain = ui.get_dnstt_domain();
     Ok(Scan {
+        records,
         targets,
         count,
         passes,
@@ -127,12 +152,12 @@ fn planned(ui: &AppWindow, bank: &Bank) -> Result<Scan, String> {
 
 /// Scans until the end or the stop, on this thread: what it finds is in the bank, and saved, as it comes.
 fn run(scan: Scan, stopped: tokio::sync::oneshot::Receiver<()>, weak: &slint::Weak<AppWindow>, bank: &Shared) {
-    let (total, skipped) = (scan.total(), scan.targets.skipped);
+    let (total, skipped, wanted) = (scan.total(), scan.targets.skipped, scan.records);
     let (mut asked, mut found, mut new, mut told) = (0, 0, false, Instant::now());
     let tell = |event| {
         let speed = match event {
             Event::Found(r) => {
-                locked(bank).found.insert(r.ip, r);
+                locked(bank).add(r, wanted);
                 (found, new) = (found + 1, true);
                 return;
             }
@@ -191,8 +216,8 @@ mod tests {
     fn a_bank_for_other_apps() {
         let folder = std::env::temp_dir().join(format!("jiyu-export-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join("resolver_bank.txt"), "5.1.1.1 90 small\n5.2.2.2 200 large\n5.3.3.3 60 large\n").unwrap();
-        assert_eq!(super::exported(&folder), "5.3.3.3\n5.2.2.2\n5.1.1.1\n");
+        std::fs::write(folder.join("resolver_bank.txt"), "5.1.1.1 90 small\n5.2.2.2 200 large txt,a\n5.3.3.3 60 large\n5.4.4.4 9 small a,cname\n").unwrap();
+        assert_eq!(super::exported(&folder), "5.3.3.3\n5.2.2.2\n5.1.1.1\n5.4.4.4\n");
         std::fs::remove_dir_all(folder).unwrap();
     }
 }

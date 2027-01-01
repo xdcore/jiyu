@@ -12,10 +12,10 @@ pub(crate) struct Sample {
     pub(crate) down_total: i64,
 }
 
-/// Both Android packet engines count bytes at the application-facing VPN fd.
+/// The engines count at the VPN's interface, and the local proxy, whose bytes are not seen there, for itself.
 #[cfg(target_os = "android")]
-pub(crate) fn track(tun: &Tun) {
-    *SESSION.lock().unwrap() = Some(Meter::new(tun.counters.clone(), Instant::now()));
+pub(crate) fn track(counters: &Arc<Counters>) {
+    *SESSION.lock().unwrap() = Some(Meter::new(counters.clone(), Instant::now()));
 }
 
 struct Meter {

@@ -62,6 +62,8 @@ pub struct FlowStat {
 pub struct Stats {
     pub up: AtomicU64,
     pub down: AtomicU64,
+    /// what went through the local proxy, past the TUN or with none
+    pub inbound: Arc<jiyu_net::stack::Counters>,
     pub flows: Mutex<HashMap<Flow, FlowStat>>,
     /// what the kernel counted last of what goes direct by its routes (`direct`)
     pub direct: Mutex<(u64, u64)>,
@@ -1728,7 +1730,8 @@ impl Running {
             direct: direct_dns.clone(), remote: remote_dns.clone(),
         });
         if !plan.tun {
-            let mut tasks: Vec<_> = bound.into_iter().map(|(spec, listener)| spec.serve(listener, inbound.dial(), inbound.udp())).collect();
+            let stats = Arc::<Stats>::default();
+            let mut tasks: Vec<_> = bound.into_iter().map(|(spec, listener)| spec.serve(listener, inbound.dial(), inbound.udp(), stats.inbound.clone())).collect();
             if let Some(carrier) = &proxy {
                 let (carrier, log) = (carrier.clone(), log.clone());
                 tasks.push(tokio::spawn(carrier.keep(move |level, text| { let _ = log.send(Line { level, text }); })));
@@ -1736,7 +1739,7 @@ impl Running {
             let (stop, _) = watch::channel(false);
             let (ended_tx, ended) = watch::channel(false);
             return Ok(Running {
-                stats: Arc::default(), log, early: Mutex::new(Some(early)), name: plan.name, system_proxy: plan.system_proxy,
+                stats, log, early: Mutex::new(Some(early)), name: plan.name, system_proxy: plan.system_proxy,
                 tun: false, stop, tasks: Mutex::new(tasks), proxy, ended, ended_tx: Arc::new(ended_tx),
                 runtime: Mutex::new(None), lanes: Lanes::new(clock, 1),
                 #[cfg(windows)]
@@ -1896,7 +1899,10 @@ impl Running {
             shared.clone().spawn_udp_reader();
         }
         let ended_tx = Arc::new(ended_tx);
-        let mut tasks: Vec<_> = bound.into_iter().map(|(spec, listener)| spec.serve(listener, inbound.dial(), inbound.udp())).collect();
+        // WireGuard's and MASQUE's go into the TUN from there, and are counted in it
+        // shortcut: what a rule sends direct from the local proxy is not counted then; count it in `Explicit` if it is missed
+        let counters = if takes_tcp { shared.stats.inbound.clone() } else { Arc::default() };
+        let mut tasks: Vec<_> = bound.into_iter().map(|(spec, listener)| spec.serve(listener, inbound.dial(), inbound.udp(), counters.clone())).collect();
         // MASQUE's packets into the TUN; a stream that ends is dialed again, 1 s to 30 s apart
         if let Some((link, mut receive, over)) = masque {
             let (shared, mut stop) = (shared.clone(), stop_rx.clone());

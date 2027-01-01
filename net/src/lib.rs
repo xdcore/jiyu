@@ -40,6 +40,7 @@ pub mod https;
 mod kcp;
 pub mod masque;
 pub mod mux;
+mod erasure;
 mod masterdns;
 pub mod mhr;
 mod naive;

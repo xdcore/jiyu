@@ -352,9 +352,10 @@ links of its Tor are read in **Settings > DNSTT > Protocol**, and under **Mine**
 
 **Built in > DNSTT** connects through DNS resolvers: DNSTT, NoizDNS, VayDNS,
 MasterDNS, Slipstream and Soar, spread over 1, 8, 12 or 16 of them. Paste a link in
-**Settings > DNSTT > Protocol**, or pick the protocol and write its domain and key.
+**Settings > DNSTT > Protocol**, or pick the protocol and write its domain and key; each keeps as
+many configs as you like, one of them picked. MasterDNS's page has CottenDNS too.
 **Resolver Bank** finds resolvers: among Iran's ranges, among 60,000 known ones there,
-in a file, or in a list you write. MasterDNS's answers are not encrypted, and Slipstream's server is not
+in a file, or in a list you write, and says which records pass through each (TXT, A, CNAME, AAAA). MasterDNS's answers are not encrypted (CottenDNS's are), and Slipstream's server is not
 verified: only HTTPS or SSH inside them is private.
 
 ### Routing and OpenVPN

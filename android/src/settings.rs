@@ -235,6 +235,7 @@ pub(crate) fn show(ui: &AppWindow, value: &Value) {
     ui.set_dnstt_count(text(&dnstt["count"]));
     ui.set_dnstt_most(text(&dnstt["most"]));
     ui.set_dnstt_domain(text(&dnstt["domain"]));
+    crate::resolvers::tick(ui, dnstt["records"].as_str().unwrap_or_default());
 
     let spoof = &value["spoof"];
     ui.set_spoof_on(flag(&spoof["enabled"]));
@@ -383,6 +384,7 @@ pub(crate) fn snapshot(ui: &AppWindow) -> Value {
             "count": ui.get_dnstt_count().trim(),
             "most": ui.get_dnstt_most().trim(),
             "domain": ui.get_dnstt_domain().trim(),
+            "records": crate::resolvers::ticked(ui),
         },
         // the other modes send packets of their own, which takes root
         "spoof": {

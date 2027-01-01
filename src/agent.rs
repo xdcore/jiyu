@@ -732,7 +732,7 @@ impl Proxy {
                 }
             })
         };
-        Ok((Proxy { tasks: [spec.serve(listener, dial, udp), seconds], all }, at))
+        Ok((Proxy { tasks: [spec.serve(listener, dial, udp, Arc::default()), seconds], all }, at))
     }
 
     /// Closes it and what is open through it, whose lines come now: the bytes up and down in all.

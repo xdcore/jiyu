@@ -2,7 +2,8 @@
 //!
 //! One socket asks every address for a name nobody has asked for before, so only a resolver that reaches the
 //! internet can answer. What it asks is made from the address alone: nothing is kept of the millions that stay
-//! silent. Those that answer are then asked, each on a socket of its own, for what a tunnel needs.
+//! silent. Those that answer are then asked, each on a socket of its own, which records pass through it: some networks
+//! drop TXT, so none is thrown away for that alone, and the scan itself asks for A where the user looks for that too.
 //!
 //! A home router holds a few hundred addresses that do not answer, and past those drops everything, the user's
 //! own connections too (the owner's: about 50 new ones a second, 2026-12-22). So the scan goes in batches with
@@ -13,7 +14,7 @@ use crate::dns::Udp;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, RandomState};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -21,11 +22,15 @@ use std::time::{Duration, Instant};
 pub const DOMAIN: &str = "google.com";
 const IRAN: &str = include_str!("iran_ipv4.txt");
 const RESOLVERS: &str = include_str!("iran_resolvers.txt");
+/// The records a tunnel's answers may be in, as the bank writes them.
+pub const RECORDS: [(&str, u16); 4] = [("txt", 16), ("a", 1), ("cname", 5), ("aaaa", 28)];
+/// A name that is another's, for CNAME
+const ALIAS: &str = "www.github.com";
 /// An address no one has (TEST-NET-1): an answer from it is the network's own.
 const NOBODY: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 53);
 /// How long an answer may take: the resolver asks abroad first.
 const WAIT: Duration = Duration::from_secs(3);
-/// How many that answered are tested at once: each is a few new connections to the router.
+/// How many that answered are tested at once: each is a new connection to the router.
 const AT_ONCE: usize = 20;
 /// The control resolvers, besides those of the bank: a network cut off from the world has only the latter.
 const CONTROLS: [Ipv4Addr; 2] = [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)];
@@ -40,8 +45,16 @@ pub struct Resolver {
     pub ip: Ipv4Addr,
     /// how long it takes for a name it has not seen, as every question of a tunnel is
     pub ms: u32,
-    /// whether an answer over 512 bytes gets through it
+    /// whether an answer over 512 bytes gets through it, by TXT
     pub large: bool,
+    /// which of `RECORDS` pass
+    pub passes: [bool; RECORDS.len()],
+}
+
+impl Resolver {
+    pub fn records(&self) -> impl Iterator<Item = (&'static str, u16)> {
+        RECORDS.into_iter().zip(self.passes).filter(|r| r.1).map(|r| r.0)
+    }
 }
 
 /// The addresses to scan, no address twice.
@@ -129,31 +142,33 @@ pub(crate) fn shuffled(total: u64, seed: u64) -> impl Iterator<Item = u64> + Clo
         .filter(move |&x| x < total)
 }
 
-/// A TXT question with room for an answer of 1232 bytes, a DNS tunnel's usual.
-fn query(id: u16, name: &str) -> Vec<u8> {
+/// A question with room for an answer of 1232 bytes, a DNS tunnel's usual.
+fn query(id: u16, name: &str, record: u16) -> Vec<u8> {
     let mut q = vec![0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 1];
     q[..2].copy_from_slice(&id.to_be_bytes());
     for label in name.split('.') {
         q.push(label.len() as u8);
         q.extend(label.as_bytes());
     }
-    q.extend([0, 0, 16, 0, 1]);
+    q.push(0);
+    q.extend([record, 1].map(u16::to_be_bytes).concat());
     q.extend(OPT);
     q
 }
 
 const OPT: [u8; 11] = [0, 0, 41, (1232u16 >> 8) as u8, 1232u16 as u8, 0, 0, 0, 0, 0, 0];
 
-/// The code of the answer, if it is one to that question.
-fn code(query: &[u8], answer: &[u8]) -> Option<u8> {
+/// Whether it is an answer to that question.
+fn answers(query: &[u8], answer: &[u8]) -> bool {
     let end = query.len() - OPT.len();
-    let same = answer.len() >= end && answer[..2] == query[..2] && answer[2] & 0x80 != 0 && answer[12..end].eq_ignore_ascii_case(&query[12..end]);
-    same.then(|| answer[3] & 0x0f)
+    answer.len() >= end && answer[..2] == query[..2] && answer[2] & 0x80 != 0 && answer[12..end].eq_ignore_ascii_case(&query[12..end])
 }
 
-/// No error, or no such name: the resolver found out.
-fn knows(code: u8) -> bool {
-    matches!(code, 0 | 3)
+/// No error, or no such name: the resolver found out. An address of no public place is what a filter says.
+fn knows(answer: &[u8]) -> bool {
+    matches!(answer[3] & 0x0f, 0 | 3) && crate::ech::a_records(answer).is_some_and(|all| {
+        !all.iter().any(|ip| matches!(ip, IpAddr::V4(ip) if ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified()))
+    })
 }
 
 pub(crate) fn random() -> u64 {
@@ -164,42 +179,50 @@ fn new_name(random: u64, domain: &str) -> String {
     format!("{random:016x}.{domain}")
 }
 
-/// The resolver's answer and how long it took, asked again as often as `tries`: a filtered network loses packets.
-async fn ask(udp: &Udp, to: SocketAddrV4, name: &str, tries: u32) -> Option<(Duration, Vec<u8>)> {
-    let to = SocketAddr::V4(to);
-    let socket = udp(to).ok()?;
-    socket.connect(to).await.ok()?;
-    let mut buf = vec![0; 4096];
+/// The resolver's answers and how long each took, a question asked again as often as `tries`: a filtered network loses packets.
+/// All on one socket, as a router counts those. The first question is the slowest, a name it has not seen: once that is
+/// answered the others are not waited for as long.
+async fn ask(udp: &Udp, to: SocketAddrV4, questions: &[(&str, u16)], tries: u32) -> Vec<Option<(Duration, Vec<u8>)>> {
+    let (mut got, mut wait, mut buf) = (vec![None; questions.len()], WAIT, vec![0; 4096]);
+    let Ok(socket) = udp(to.into()) else { return got };
     for _ in 0..tries {
-        let query = query(random() as u16, name);
         let sent = Instant::now();
-        let _ = socket.send(&query).await;
-        let answer = async {
-            loop {
-                let n = socket.recv(&mut buf).await.ok()?;
-                if code(&query, &buf[..n]).is_some() {
-                    return Some(n);
+        let asked: Vec<_> = questions.iter().map(|(name, record)| query(random() as u16, name, *record)).collect();
+        for (query, _) in asked.iter().zip(&got).filter(|q| q.1.is_none()) {
+            let _ = socket.send_to(query, SocketAddr::from(to)).await;
+        }
+        while got.iter().any(Option::is_none) {
+            let Ok(Ok((n, from))) = tokio::time::timeout(wait.saturating_sub(sent.elapsed()), socket.recv_from(&mut buf)).await else { break };
+            if from == to.into() && let Some(i) = asked.iter().position(|q| answers(q, &buf[..n])) {
+                let took = sent.elapsed();
+                got[i].get_or_insert((took, buf[..n].to_vec()));
+                if i == 0 {
+                    wait = WAIT.min(took * 3 + Duration::from_millis(500));
                 }
             }
-        };
-        if let Ok(Some(n)) = tokio::time::timeout(WAIT, answer).await {
-            buf.truncate(n);
-            return Some((sent.elapsed(), buf));
         }
     }
-    None
+    got
 }
 
-/// What a tunnel needs of a resolver: TXT records, and names it has not seen.
-async fn test(udp: Udp, to: SocketAddrV4, domain: String) -> Option<Resolver> {
-    let (_, txt) = ask(&udp, to, &domain, 3).await?;
+/// What a tunnel needs of a resolver: names it has not seen, and one of the `wanted` records that passes.
+async fn test(udp: Udp, to: SocketAddrV4, domain: String, wanted: [bool; RECORDS.len()]) -> Option<Resolver> {
+    let new = new_name(random(), &domain);
+    let records = RECORDS.iter().zip(wanted).filter(|r| r.1).map(|((_, record), _)| (if *record == 5 { ALIAS } else { &domain[..] }, *record));
+    let mut got = ask(&udp, to, &[(&new[..], found_by(wanted))].into_iter().chain(records).collect::<Vec<_>>(), 3).await;
+    // each in its own place: one that was not asked for has no answer
+    RECORDS.iter().enumerate().filter(|(i, _)| !wanted[*i]).for_each(|(i, _)| got.insert(i + 1, None));
+    let took = got[0].as_ref().filter(|a| knows(&a.1))?.0;
     // cut short, it has the record but no room for it
-    let cut = txt[2] & 2 != 0;
-    if txt[3] & 0x0f != 0 || (txt[6..8] == [0, 0] && !cut) {
-        return None;
-    }
-    let (took, new) = ask(&udp, to, &new_name(random(), &domain), 3).await?;
-    knows(new[3] & 0x0f).then(|| Resolver { ip: *to.ip(), ms: took.as_millis() as u32, large: !cut && txt.len() > 512 })
+    let cut = |a: &[u8]| a[2] & 2 != 0;
+    let passes = std::array::from_fn(|i| got[i + 1].as_ref().is_some_and(|(_, a)| a[3] & 0x0f == 0 && (a[6..8] != [0, 0] || cut(a)) && knows(a)));
+    let large = got[1].as_ref().is_some_and(|(_, a)| !cut(a) && a.len() > 512);
+    passes.contains(&true).then(|| Resolver { ip: *to.ip(), ms: took.as_millis() as u32, large, passes })
+}
+
+/// The record a scan's own question is for: A, which the fewest networks drop, where that is one of the wanted.
+fn found_by(wanted: [bool; RECORDS.len()]) -> u16 {
+    RECORDS.iter().zip(wanted).filter(|r| r.1).map(|r| r.0.1).min_by_key(|r| *r != 1).unwrap_or(1)
 }
 
 /// How fast to ask: faster while the network keeps up; once it did not, slower for good.
@@ -248,6 +271,8 @@ pub struct Scan {
     /// addresses a second, at most
     pub most: u32,
     pub domain: String,
+    /// which of `RECORDS` are looked for: who passes one of them is found
+    pub records: [bool; RECORDS.len()],
     /// resolvers that worked before
     pub known: Vec<Ipv4Addr>,
 }
@@ -271,21 +296,22 @@ impl Scan {
             return Err("No IPv4 address to scan.".into());
         }
         let to = move |ip| SocketAddrV4::new(ip, port);
+        let record = found_by(self.records);
         // whether the resolver answers, for a name of its own
-        let answers = |ip: Ipv4Addr, tries| {
+        let works = |ip: Ipv4Addr, tries| {
             let (udp, name) = (udp.clone(), new_name(random(), &self.domain));
-            async move { ask(&udp, to(ip), &name, tries).await.map(|_| ip) }
+            async move { ask(&udp, to(ip), &[(&name, record)], tries).await[0].is_some().then_some(ip) }
         };
-        let (fake, works) = tokio::join!(answers(nobody, 2), futures_util::future::join_all(controls.iter().map(|&ip| answers(ip, 2))));
+        let (fake, working) = tokio::join!(works(nobody, 2), futures_util::future::join_all(controls.iter().map(|&ip| works(ip, 2))));
         if fake.is_some() {
             return Err("This network answers every DNS question itself, whatever address it is for: a scan here finds only fakes.".into());
         }
-        let controls = RefCell::new(works.into_iter().flatten().collect::<Vec<_>>());
+        let controls = RefCell::new(working.into_iter().flatten().collect::<Vec<_>>());
         let socket = udp(to(nobody).into()).map_err(|e| e.to_string())?;
         let key = RandomState::new();
         let question = |ip: Ipv4Addr| {
             let of_ip = key.hash_one(ip);
-            query(of_ip as u16, &new_name(of_ip, &self.domain))
+            query(of_ip as u16, &new_name(of_ip, &self.domain), record)
         };
         if controls.borrow().is_empty() {
             socket.send_to(&question(nobody), to(nobody)).await.map_err(|e| format!("The network is not there: {e}"))?;
@@ -296,13 +322,13 @@ impl Scan {
             let (mut waiting, mut tests, mut buf) = (VecDeque::new(), tokio::task::JoinSet::new(), [0; 4096]);
             loop {
                 while tests.len() < AT_ONCE && let Some(ip) = waiting.pop_front() {
-                    tests.spawn(test(udp.clone(), to(ip), self.domain.clone()));
+                    tests.spawn(test(udp.clone(), to(ip), self.domain.clone(), self.records));
                 }
                 testing.set(tests.len());
                 tokio::select! {
                     Ok((n, SocketAddr::V4(from))) = socket.recv_from(&mut buf) => {
                         let ip = *from.ip();
-                        if from.port() == port && let Some(code) = code(&question(ip), &buf[..n]) && answered.borrow_mut().insert(ip) && knows(code) {
+                        if from.port() == port && answers(&question(ip), &buf[..n]) && answered.borrow_mut().insert(ip) && knows(&buf[..n]) {
                             waiting.push_back(ip);
                         }
                     }
@@ -331,7 +357,7 @@ impl Scan {
                         if checks.len() as f64 <= start.elapsed().as_secs_f64() * 3.0 {
                             let control = controls.borrow().get(checks.len() % controls.borrow().len().max(1)).copied();
                             if let Some(ip) = control {
-                                checks.spawn(answers(ip, 1));
+                                checks.spawn(works(ip, 1));
                             }
                         }
                         while sent < start.elapsed().as_secs_f64() * pace.rate {
@@ -360,7 +386,7 @@ impl Scan {
                     for _ in 0..60 {
                         tokio::time::sleep(Duration::from_secs(5)).await;
                         let control = controls.borrow()[0];
-                        back = answers(control, 1).await.is_some();
+                        back = works(control, 1).await.is_some();
                         if back {
                             break;
                         }
@@ -383,7 +409,7 @@ impl Scan {
     }
 }
 
-/// The resolvers found, kept until the user removes them: a text file, `address ms large|small` a line.
+/// The resolvers found, kept until the user removes them: a text file, `address ms large|small txt,a` a line.
 pub struct Bank {
     file: PathBuf,
     pub found: BTreeMap<Ipv4Addr, Resolver>,
@@ -394,15 +420,27 @@ impl Bank {
         let file = folder.join("resolver_bank.txt");
         let line = |l: &str| {
             let mut words = l.split_whitespace();
-            let r = Resolver { ip: words.next()?.parse().ok()?, ms: words.next()?.parse().ok()?, large: words.next()? == "large" };
+            let (ip, ms, large) = (words.next()?.parse().ok()?, words.next()?.parse().ok()?, words.next()? == "large");
+            // one from before 1.6.0 was found by TXT
+            let passes = words.next().unwrap_or("txt");
+            let r = Resolver { ip, ms, large, passes: RECORDS.map(|r| passes.split(',').any(|p| p == r.0)) };
             Some((r.ip, r))
         };
         let found = std::fs::read_to_string(&file).unwrap_or_default().lines().filter_map(line).collect();
         Bank { file, found }
     }
 
+    /// Takes one that a scan for the `wanted` records found: of the others it is known what was known.
+    pub fn add(&mut self, mut r: Resolver, wanted: [bool; RECORDS.len()]) {
+        if let Some(old) = self.found.get(&r.ip) {
+            (0..wanted.len()).filter(|i| !wanted[*i]).for_each(|i| r.passes[i] = old.passes[i]);
+            r.large |= !wanted[0] && old.large;
+        }
+        self.found.insert(r.ip, r);
+    }
+
     pub fn save(&self) -> Result<(), String> {
-        let text: String = self.found.values().map(|r| format!("{} {} {}\n", r.ip, r.ms, if r.large { "large" } else { "small" })).collect();
+        let text: String = self.found.values().map(|r| format!("{} {} {} {}\n", r.ip, r.ms, if r.large { "large" } else { "small" }, r.records().map(|r| r.0).collect::<Vec<_>>().join(","))).collect();
         let part = self.file.with_extension("part");
         let folder = self.file.parent().map_or(Ok(()), std::fs::create_dir_all);
         folder.and_then(|_| std::fs::write(&part, text)).and_then(|_| std::fs::rename(&part, &self.file)).map_err(|e| format!("Could not save the resolver bank: {e}"))
@@ -417,9 +455,10 @@ impl Bank {
 }
 
 /// Where a resolver goes in the bank, the lowest first: the tunnels take them from the top.
-fn rank(r: &Resolver) -> (bool, u32) {
-    // what makes a resolver better for a tunnel: large answers first, then speed, until the owner says otherwise
-    (!r.large, r.ms)
+fn rank(r: &Resolver) -> (bool, bool, u32) {
+    // what makes a resolver better for a tunnel: TXT, which most of them need, large answers, then speed, until the owner
+    // says otherwise
+    (!r.passes[0], !r.large, r.ms)
 }
 
 #[cfg(test)]
@@ -458,18 +497,28 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("jiyu-bank-{:x}", random()));
         std::fs::create_dir(&folder).unwrap();
         let mut bank = Bank::load(&folder);
-        for (ip, ms, large) in [("1.1.1.1", 90, true), ("2.2.2.2", 10, false), ("3.3.3.3", 40, true)] {
+        for (ip, ms, large, passes) in [("1.1.1.1", 90, true, [true; 4]), ("2.2.2.2", 10, false, [false, true, false, true]), ("3.3.3.3", 40, true, [true, false, true, false])] {
             let ip = ip.parse().unwrap();
-            bank.found.insert(ip, Resolver { ip, ms, large });
+            bank.found.insert(ip, Resolver { ip, ms, large, passes });
         }
         bank.save().unwrap();
         assert_eq!(Bank::load(&folder).found, bank.found);
-        assert_eq!(bank.sorted().len(), 3);
+        assert_eq!(bank.sorted().iter().map(|r| r.ms).collect::<Vec<_>>(), [40, 90, 10]);
+        // looked at again for A alone: what it does with TXT is as it was
+        let ip = "1.1.1.1".parse().unwrap();
+        bank.add(Resolver { ip, ms: 5, large: false, passes: [false, true, false, false] }, [false, true, false, false]);
+        assert_eq!(bank.found[&ip], Resolver { ip, ms: 5, large: true, passes: [true; 4] });
+        bank.add(Resolver { ip, ms: 5, large: false, passes: [false, true, false, false] }, [true; 4]);
+        assert_eq!(bank.found[&ip].passes, [false, true, false, false]);
+        // a line of an older version
+        std::fs::write(folder.join("resolver_bank.txt"), "1.1.1.1 90 large\n").unwrap();
+        assert_eq!(Bank::load(&folder).sorted()[0].records().collect::<Vec<_>>(), [("txt", 16)]);
         std::fs::remove_dir_all(folder).unwrap();
     }
 
-    /// A resolver on a loopback address: `txt` is how long its TXT answer is, 0 for one cut short.
-    fn resolver(ip: &str, port: u16, txt: usize, rcode: u8, mut deaf: u32) {
+    /// A resolver on a loopback address: `txt` is how long its TXT answer is, 0 for one cut short. It drops questions for
+    /// the records `drops`, and its address for every name is `address`.
+    fn resolver(ip: &str, port: u16, txt: usize, rcode: u8, mut deaf: u32, drops: &'static [u8], address: Option<[u8; 4]>) {
         let socket = std::net::UdpSocket::bind((ip, port)).unwrap();
         std::thread::spawn(move || {
             let mut buf = [0; 512];
@@ -479,11 +528,25 @@ mod tests {
                     continue;
                 }
                 let mut a = buf[..n - OPT.len()].to_vec();
+                let record = a[a.len() - 3];
+                if drops.contains(&record) {
+                    continue;
+                }
                 (a[2], a[3], a[11]) = (0x81, 0x80 | rcode, 0);
-                // the domain itself, a.test, or a new name under it
-                if a[12] == 1 && rcode == 0 {
-                    if txt == 0 { a[2] |= 2 } else { a[7] = 1 }
-                    a.resize(a.len() + txt, 0);
+                let data = match record {
+                    1 => address.unwrap_or([192, 0, 2, 9]).to_vec(),
+                    28 => vec![0x20; 16],
+                    5 => vec![0],
+                    _ => vec![0; txt],
+                };
+                // the domain itself, a.test, or the other's; else a new name under it
+                if rcode == 0 && (a[12] == 1 || record == 5 || address.is_some()) {
+                    if data.is_empty() {
+                        a[2] |= 2;
+                    } else {
+                        a[7] = 1;
+                        a.extend([&[0xc0, 12, 0, record, 0, 1, 0, 0, 0, 9][..], &(data.len() as u16).to_be_bytes(), &data].concat());
+                    }
                 } else if rcode == 0 {
                     a[3] |= 3;
                 }
@@ -492,12 +555,12 @@ mod tests {
         });
     }
 
-    async fn scan(list: &str, port: u16, nobody: &str) -> Result<Vec<(String, bool)>, String> {
-        let scan = Scan { targets: Targets::parse(list), count: u64::MAX, passes: 2, most: FASTEST, domain: "a.test".into(), known: vec![] };
+    async fn scan(list: &str, port: u16, nobody: &str, records: [bool; 4]) -> Result<Vec<(String, bool, String)>, String> {
+        let scan = Scan { targets: Targets::parse(list), count: u64::MAX, passes: 2, most: FASTEST, domain: "a.test".into(), records, known: vec![] };
         let (mut found, mut asked) = (Vec::new(), 0);
         let (udp, controls) = (crate::dns::Ways::plain().udp, ["127.9.0.3".parse().unwrap()]);
         let end = scan.run_on(&udp, port, nobody.parse().unwrap(), &controls, |e| match e {
-            Event::Found(r) => found.push((r.ip.to_string(), r.large)),
+            Event::Found(r) => found.push((r.ip.to_string(), r.large, r.records().map(|r| r.0).collect::<Vec<_>>().join(","))),
             Event::Asked(n, _) => asked = n,
         });
         end.await?;
@@ -509,17 +572,26 @@ mod tests {
     #[tokio::test]
     async fn finds_what_a_tunnel_can_use() {
         let port = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        resolver("127.9.0.3", port, 900, 0, 0);
-        resolver("127.9.0.20", port, 0, 0, 0);
+        resolver("127.9.0.3", port, 900, 0, 0, &[], None);
+        resolver("127.9.0.20", port, 0, 0, 0, &[28], None);
         // answers only from the second question on, as after a lost packet
-        resolver("127.9.0.40", port, 100, 0, 1);
+        resolver("127.9.0.40", port, 100, 0, 1, &[], None);
+        // no TXT comes through it
+        resolver("127.9.0.50", port, 900, 0, 0, &[16], None);
+        // a filter's answer, whatever the name
+        resolver("127.9.0.55", port, 900, 0, 0, &[], Some([10, 10, 34, 34]));
         // refuses
-        resolver("127.9.0.60", port, 900, 5, 0);
-        let expected = [("127.9.0.20", false), ("127.9.0.3", true), ("127.9.0.40", false)].map(|(ip, large)| (ip.to_string(), large));
-        assert_eq!(scan("127.9.0.0/26", port, "127.9.0.200").await.unwrap(), expected);
+        resolver("127.9.0.60", port, 900, 5, 0, &[], None);
+        let expected = [("127.9.0.20", false, "txt,a,cname"), ("127.9.0.3", true, "txt,a,cname,aaaa"), ("127.9.0.40", false, "txt,a,cname,aaaa"), ("127.9.0.50", false, "a,cname,aaaa")];
+        let expected = expected.map(|(ip, large, passes)| (ip.to_string(), large, passes.to_string()));
+        assert_eq!(scan("127.9.0.0/26", port, "127.9.0.200", [true; 4]).await.unwrap(), expected);
+        // for some records alone: the one that drops TXT is none of the first's, and the one that lies is, as it does so of A
+        let some = |all: Vec<(String, bool, String)>| all.into_iter().map(|(ip, large, passes)| format!("{} {large} {passes}", ip.rsplit('.').next().unwrap())).collect::<Vec<_>>();
+        assert_eq!(some(scan("127.9.0.0/26", port, "127.9.0.200", [true, false, false, false]).await.unwrap()), ["20 false txt", "3 true txt", "40 false txt", "55 true txt"]);
+        assert_eq!(some(scan("127.9.0.0/26", port, "127.9.0.200", [false, false, true, true]).await.unwrap()), ["20 false cname", "3 false cname,aaaa", "40 false cname,aaaa", "50 false cname,aaaa", "55 false cname,aaaa"]);
         // a network that answers for an address no one has
-        assert!(scan("127.9.0.0/26", port, "127.9.0.3").await.unwrap_err().contains("fakes"));
-        assert!(scan("nothing", port, "127.9.0.200").await.is_err());
+        assert!(scan("127.9.0.0/26", port, "127.9.0.3", [true; 4]).await.unwrap_err().contains("fakes"));
+        assert!(scan("nothing", port, "127.9.0.200", [true; 4]).await.is_err());
     }
 
     #[test]
@@ -551,12 +623,12 @@ mod tests {
     async fn live() {
         let list = std::env::var("LIST").map(|f| std::fs::read_to_string(f).unwrap());
         let targets = list.map_or_else(|_| Targets::iran(), |l| Targets::parse(&l));
-        let scan = Scan { targets, count: 1000, passes: 1, most: 50, domain: DOMAIN.into(), known: vec![] };
+        let scan = Scan { targets, count: 1000, passes: 1, most: 50, domain: DOMAIN.into(), records: [true; 4], known: vec![] };
         let (start, mut found) = (Instant::now(), Vec::new());
         let udp = crate::argo::past_tunnel().udp;
         let end = scan.run(&udp, |e| if let Event::Found(r) = e { found.push(r) }).await;
         found.sort_by_key(rank);
-        println!("{end:?}: {} found of {} asked in {:?}, {} carry large answers; the best {:?}", found.len(), scan.total(), start.elapsed(),
-            found.iter().filter(|r| r.large).count(), &found[..found.len().min(5)]);
+        println!("{end:?}: {} found of {} asked in {:?}, {} carry large answers; by record {:?}; the best {:?}", found.len(), scan.total(), start.elapsed(),
+            found.iter().filter(|r| r.large).count(), RECORDS.map(|k| (k.0, found.iter().filter(|r| r.records().any(|r| r == k)).count())), &found[..found.len().min(5)]);
     }
 }

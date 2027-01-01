@@ -1,5 +1,6 @@
 //! DNSTT's Protocol tab, on both apps: every tunnel's config, read from a link or written by hand, and the config a
-//! connect runs. They are in a file of their own, `dns_tunnels.json`: `picked`, `tunnels` by protocol, `key`.
+//! connect runs. They are in a file of their own, `dns_tunnels.json`: `picked`, `tunnels`, the one that connects by protocol,
+//! `others`, a list of more by protocol, `key`.
 
 use jiyu_net::dnstt::config;
 use jiyu_net::resolvers::Bank;
@@ -52,14 +53,17 @@ const fn only(f: Field, key: &'static str, value: &'static str) -> Field {
     Field { with: Some((key, value)), ..f }
 }
 
-const FIELDS: [Field; 36] = [
+const FIELDS: [Field; 40] = [
     field("name", "Name", Kind::Text, "Any name", ALL),
     field("name", "Name", Kind::Text, "Any name", TOR),
     field("bridge", "Bridge", Kind::Pick(&jiyu_net::tor::CHOICES), "", TOR),
     only(field("lines", "Bridges, one on a line", Kind::Long, "obfs4 192.0.2.1:443 0123… cert=… iat-mode=0", TOR), "bridge", "custom"),
     field("exit", "Exit country", Kind::Pick(&jiyu_net::tor::EXITS), "", TOR),
     field("domain", "Domain", Kind::Text, "t.example.com", ALL),
+    field("engine", "Server", Kind::Pick(&[("masterdns", "MasterDNS or StormDNS"), ("cottendns", "CottenDNS: answers encrypted"), ("cottenmax", "CottenDNS, its CottenMax")]), "", MASTER),
     field("more_domains", "More domains of the server", Kind::Text, "None", MASTER),
+    only(field("spare_domains", "Spare domains, for when the others fail", Kind::Text, "None, or what the server tells of", MASTER), "engine", "cottendns"),
+    only(field("record", "Record", Kind::Pick(&[("txt", "TXT"), ("cname", "CNAME"), ("a", "A"), ("aaaa", "AAAA"), ("null", "NULL"), ("https", "HTTPS")]), "", MASTER), "engine", "cottendns"),
     field("key", "Server's public key", Kind::Long, "64 hex digits", KCP),
     field("key", "Server's public key", Kind::Long, "Base64, or 64 hex digits", SOAR),
     field("key", "Encryption key", Kind::Secret, "The server's", MASTER),
@@ -73,6 +77,7 @@ const FIELDS: [Field; 36] = [
     field("username", "User", Kind::Text, "None", PROXY),
     field("password", "Password", Kind::Secret, "None", PROXY),
     field("tcp", "Resolvers are asked over", Kind::Pick(&[("auto", "UDP"), ("only", "TCP")]), "", SOAR),
+    field("jiyu_a", "A records, of Jiyu's server alone", Kind::Pick(&[("", "Never"), ("fallback", "When TXT and AAAA fail"), ("only", "From the first question")]), "", SOAR),
     field("through", "At the server", Kind::Pick(&[("", "Its own way out"), ("ssh", "SSH")]), "", SOAR),
     only(field("ssh_host", "SSH server, as Soar's server reaches it", Kind::Text, "127.0.0.1", SOAR), "through", "ssh"),
     only(field("ssh_port", "SSH port", Kind::Number, "22", SOAR), "through", "ssh"),
@@ -82,7 +87,7 @@ const FIELDS: [Field; 36] = [
     only(field("ssh_passphrase", "The key's passphrase", Kind::Secret, "None", ALL), "through", "ssh"),
     field("stealth", "Stealth: names of uneven parts, slower", Kind::Switch, "", &["noizdns"]),
     field("payload", "Most bytes a question carries", Kind::Number, "All there is room for", KCP),
-    field("record", "Record", Kind::Pick(&[("txt", "TXT"), ("cname", "CNAME"), ("a", "A"), ("aaaa", "AAAA"), ("mx", "MX"), ("ns", "NS"), ("srv", "SRV"), ("null", "NULL"), ("caa", "CAA")]), "", VAY),
+    field("record", "Record", Kind::Pick(&[("txt", "TXT"), ("cname", "CNAME"), ("a", "A"), ("a-numbered", "A, numbered: Jiyu's server alone"), ("aaaa", "AAAA"), ("mx", "MX"), ("ns", "NS"), ("srv", "SRV"), ("null", "NULL"), ("caa", "CAA")]), "", VAY),
     field("compat", "DNSTT's format", Kind::Switch, "", VAY),
     field("name_length", "Longest name", Kind::Number, "101", VAY),
     field("labels", "Most parts of a name", Kind::Number, "Any", VAY),
@@ -90,6 +95,9 @@ const FIELDS: [Field; 36] = [
     field("rate", "Most questions a second", Kind::Number, "Any", VAY),
     field("keepalive", "Keepalive, seconds", Kind::Number, "2", VAY),
 ];
+
+/// The field that says which of a protocol's configs the others are of.
+const CONFIG: &str = "config";
 
 fn file(folder: &Path) -> PathBuf {
     folder.join("dns_tunnels.json")
@@ -195,6 +203,29 @@ fn set(protocol: &str, tunnel: &mut Value, key: &str, typed: &str) -> bool {
     FIELDS.iter().any(|f| f.with.is_some_and(|w| w.0 == key))
 }
 
+/// A protocol's configs, the one that connects first.
+fn all(state: &Value, protocol: &str) -> Vec<Value> {
+    let others = state["others"][protocol].as_array().into_iter().flatten();
+    [&state["tunnels"][protocol]].into_iter().filter(|t| t.is_object()).chain(others).cloned().collect()
+}
+
+/// The same put back; one with nothing in it is kept only as the first, where it is being written.
+fn keep(state: &mut Value, protocol: &str, mut all: Vec<Value>) {
+    let others = all.split_off(all.len().min(1)).into_iter().filter(|t| t.as_object().is_some_and(|t| t.len() > 1)).collect::<Vec<_>>();
+    match all.pop() {
+        Some(first) => state["tunnels"][protocol] = first,
+        None => drop(state["tunnels"].as_object_mut().map(|t| t.remove(protocol))),
+    }
+    state["others"][protocol] = others.into();
+}
+
+/// Has the config at this place in the list connect; one past the last: a new one.
+fn pick(state: &mut Value, protocol: &str, at: usize) {
+    let mut all = all(state, protocol);
+    if at < all.len() { all.swap(0, at) } else { all.insert(0, json!({"protocol": protocol})) }
+    keep(state, protocol, all);
+}
+
 pub fn bind(ui: &AppWindow, folder: &Path) {
     let state = Rc::new(RefCell::new(load(folder)));
     rows(ui, &state.borrow());
@@ -212,6 +243,10 @@ pub fn bind(ui: &AppWindow, folder: &Path) {
         move |key, typed| {
             let (ui, mut state) = (weak.unwrap(), state.borrow_mut());
             let protocol = state["picked"].as_str().unwrap_or("dnstt").to_string();
+            if key == CONFIG {
+                pick(&mut state, &protocol, typed.parse().unwrap_or(0));
+                return show(&ui, &state, save(&folder, &state));
+            }
             let others = set(&protocol, &mut state["tunnels"][&protocol], &key, &typed);
             let saved = save(&folder, &state);
             // the fields made again only when it must be: what is typed in is one of them
@@ -223,7 +258,8 @@ pub fn bind(ui: &AppWindow, folder: &Path) {
         move || {
             let (ui, mut state) = (weak.unwrap(), state.borrow_mut());
             let protocol = state["picked"].as_str().unwrap_or("dnstt").to_string();
-            state["tunnels"].as_object_mut().map(|t| t.remove(&protocol));
+            let left = all(&state, &protocol).into_iter().skip(1).collect();
+            keep(&mut state, &protocol, left);
             show(&ui, &state, save(&folder, &state));
         }
     });
@@ -275,7 +311,7 @@ fn take(state: &mut Value, links: &str, secret: &str) -> Result<Taken, String> {
         state["key"] = secret.into();
     }
     let mut seen: Vec<String> = Vec::new();
-    let (mut left, mut configs, mut others) = (0, Vec::new(), 0);
+    let (mut more, mut configs, mut others) = (0, Vec::new(), 0);
     for mut tunnel in tunnels {
         if let Some(Value::Array(all)) = tunnel.get_mut("outbounds").map(Value::take) {
             // a name for each, by which it is reached through the one before it
@@ -292,21 +328,22 @@ fn take(state: &mut Value, links: &str, secret: &str) -> Result<Taken, String> {
             continue;
         }
         let protocol = tunnel["protocol"].as_str().unwrap_or("").to_string();
-        if seen.contains(&protocol) {
-            left += 1;
-            continue;
-        }
         // how many resolvers is the user's own choice, no link has it
         let balance = &state["tunnels"][&protocol]["balance"];
         if !balance.is_null() {
             tunnel["balance"] = balance.clone();
         }
-        state["tunnels"][&protocol] = tunnel;
-        seen.push(protocol);
+        // the one that is there stays among the others, but for the same one of before
+        let mut all = all(state, &protocol);
+        all.retain(|t| ["domain", "record", "engine", "through"].iter().any(|k| t[*k] != tunnel[*k]));
+        let first = !seen.contains(&protocol);
+        all.insert(if first { 0 } else { all.len() }, tunnel);
+        keep(state, &protocol, all);
+        if first { seen.push(protocol) } else { more += 1 }
     }
     let names: Vec<_> = seen.iter().map(|p| name(p)).collect();
-    if left > 0 {
-        notes.insert(0, format!("{left} more of the same protocols were left out: each keeps one, the first"));
+    if more > 0 {
+        notes.insert(0, format!("{more} more of the same protocols: pick one under Config, on their page"));
     }
     if others > 0 {
         notes.insert(0, format!("No DNS tunnel, so now in Home's configs, under Mine: {others}"));
@@ -339,7 +376,13 @@ fn show(ui: &AppWindow, state: &Value, saved: Result<(), String>) {
     rows(ui, state);
     let protocol = state["picked"].as_str().unwrap_or("dnstt");
     let tunnel = &state["tunnels"][protocol];
-    ui.set_tunnel_fields(ModelRc::new(VecModel::from(fields(protocol, tunnel))));
+    let configs = all(state, protocol);
+    let mut all_fields = fields(protocol, tunnel);
+    if !configs.is_empty() {
+        let names = configs.iter().map(|t| title(t).into()).chain(["New config".into()]).collect::<Vec<SharedString>>();
+        all_fields.insert(0, TunnelField { key: CONFIG.into(), label: "Config".into(), kind: "pick".into(), choices: ModelRc::new(VecModel::from(names)), ..Default::default() });
+    }
+    ui.set_tunnel_fields(ModelRc::new(VecModel::from(all_fields)));
     ui.set_tunnel_name(name(protocol).into());
     ui.set_tunnel_ends(tunnel["expires"].as_u64().map_or(String::new(), |ms| ends(ms, std::time::SystemTime::now())).into());
     note(ui, saved.err());
@@ -372,6 +415,31 @@ mod tests {
         assert_eq!((&taken.configs[0]["server"], &taken.configs[1]["server"], &taken.configs[1]["detour"]), (&json!("p.example"), &json!("s.example"), &taken.configs[0]["tag"]));
         let config = jiyu_net::import::parse(&json!({"outbounds": taken.configs}).to_string()).unwrap();
         assert!(config["outbounds"][1]["detour"] == config["outbounds"][0]["tag"], "{config}");
+    }
+
+    #[test]
+    fn a_protocol_keeps_several() {
+        let toml = |domain: &str, key: &str| format!("DOMAINS = [\"{domain}\"]\nENCRYPTION_KEY = \"{key}\"\n");
+        // as an older version left it
+        let mut state = json!({"picked": "masterdns", "tunnels": {"masterdns": {"protocol": "masterdns", "domain": "a.example.com", "balance": 12}}});
+        take(&mut state, &toml("b.example.com", "k"), "").unwrap();
+        let names = |state: &Value| all(state, "masterdns").iter().map(|t| title(t).to_string()).collect::<Vec<_>>();
+        assert_eq!((names(&state), &state["tunnels"]["masterdns"]["balance"]), (vec!["b.example.com".into(), "a.example.com".into()], &json!(12)));
+        // the same again, with another key: in its own place
+        take(&mut state, &toml("b.example.com", "new"), "").unwrap();
+        assert_eq!((names(&state).len(), &state["tunnels"]["masterdns"]["key"]), (2, &json!("new")));
+        pick(&mut state, "masterdns", 1);
+        assert_eq!(names(&state), ["a.example.com", "b.example.com"]);
+        // a new one, left with nothing in it
+        pick(&mut state, "masterdns", 2);
+        assert_eq!(names(&state), ["no name", "a.example.com", "b.example.com"]);
+        pick(&mut state, "masterdns", 2);
+        assert_eq!(names(&state), ["b.example.com", "a.example.com"]);
+        let left = all(&state, "masterdns").into_iter().skip(1).collect();
+        keep(&mut state, "masterdns", left);
+        assert_eq!(names(&state), ["a.example.com"]);
+        keep(&mut state, "masterdns", vec![]);
+        assert!(names(&state).is_empty() && state["tunnels"]["masterdns"].is_null());
     }
 
     #[test]
@@ -414,6 +482,24 @@ mod tests {
         set("dnstt", &mut t, "payload", "x");
         set("dnstt", &mut t, "copies", "5");
         assert_eq!(t, json!({"protocol": "dnstt", "domain": "t.example.com", "through": "ssh", "balance": 16, "copies": 0}));
+        // what only Jiyu's own server knows is there by its word alone
+        let mut soar = json!({"protocol": "soar", "domain": "t.example.com", "key": "ab".repeat(32), "resolvers": "192.0.2.1"});
+        let word = |t: &Value| serde_json::from_str::<Value>(&config(t, &[]).unwrap()).unwrap()["outbounds"][0]["jiyu_a"].clone();
+        assert_eq!(word(&soar), "");
+        set("soar", &mut soar, "jiyu_a", "1");
+        assert_eq!((word(&soar), &soar["jiyu_a"]), (json!("fallback"), &json!("fallback")));
+        set("soar", &mut soar, "jiyu_a", "0");
+        assert!(soar["jiyu_a"].is_null());
+        // CottenDNS's two protocols, and what only its own has
+        let mut cotten = json!({"protocol": "masterdns", "domain": "t.example.com", "key": "k", "resolvers": "192.0.2.1"});
+        let runs = |t: &Value| serde_json::from_str::<Value>(&config(t, &[]).unwrap()).unwrap()["outbounds"][0].clone();
+        let shows = |t: &Value| fields("masterdns", t).iter().any(|f| f.key == "record");
+        assert!(!shows(&cotten) && runs(&cotten)["engine"].is_null());
+        assert!(set("masterdns", &mut cotten, "engine", "1") && shows(&cotten));
+        set("masterdns", &mut cotten, "record", "1");
+        assert_eq!((&runs(&cotten)["engine"], &runs(&cotten)["record"]), (&json!("cottendns"), &json!("cname")));
+        set("masterdns", &mut cotten, "engine", "2");
+        assert_eq!((&runs(&cotten)["type"], &runs(&cotten)["secret"]), (&json!("soardns"), &json!("k")));
         // every choice the engine offers is one of the page's
         let Kind::Pick(all) = FIELDS.iter().find(|f| f.key == "balance").unwrap().kind else { panic!() };
         assert!(BALANCE.iter().all(|n| all.iter().any(|c| c.0 == n.to_string())));

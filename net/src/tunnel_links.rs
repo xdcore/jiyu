@@ -425,10 +425,15 @@ fn whitedns(scheme: &str, json: &[u8]) -> Result<Value, String> {
     t.set("key", key.as_str().unwrap_or("").trim(), "");
     if soar {
         t.set("settings", profile["soarSettings"].clone(), Value::Null);
+        // our own word: its server answers in numbered A records too
+        t.set("jiyu_a", server["jiyu_a"].as_str().unwrap_or("").trim(), "");
     } else {
         let method = either("encryption_method", "encryptionMethod");
         t.set("method", method.as_u64().or_else(|| method.as_str()?.trim().parse().ok()).unwrap_or(1), 1);
-        t.set("engine", said, "masterdns");
+        // the same server's other protocol
+        let settings = profile.get("cottenSettings").unwrap_or(profile);
+        let max = said == "cottendns" && settings["tunnelMode"].as_str().is_some_and(|m| m.trim().eq_ignore_ascii_case("cottenmax"));
+        t.set("engine", if max { "cottenmax".into() } else { said }, "masterdns");
     }
     t.set("resolvers", profile["resolvers"].as_array().map_or(String::new(), |r| r.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")), "");
     Ok(Value::Object(t.0))
@@ -651,6 +656,9 @@ mod tests {
         // in a post, with a name after it
         assert_eq!(one(&format!("کانفیگ:stormdns://{}#name @x", encode(&profile(server.clone())))), Ok(with(&expected, "engine", json!("stormdns"))));
         assert_eq!(one(&format!("COTTENDNS://{}", encode(&profile(server.clone())))), Ok(with(&expected, "engine", json!("cottendns"))));
+        let mut max = profile(server.clone());
+        max["profile"]["cottenSettings"] = json!({"tunnelMode": "cottenmax", "cottenMaxOptions": {"standbyDomains": ""}});
+        assert_eq!(one(&format!("cottendns://{}", encode(&max))), Ok(with(&expected, "engine", json!("cottenmax"))));
         // the desktop app's: every domain, and stormdns:// with the engine inside
         let desktop = with(&profile(with(&server, "domains", json!(["v.example.com", "w.example.com"]))), "import_type", json!("masterdns"));
         assert_eq!(one(&format!("stormdns://{}", encode(&desktop))), Ok(with(&expected, "more_domains", json!("w.example.com"))));
@@ -662,7 +670,9 @@ mod tests {
         soar["profile"]["resolvers"] = json!(["1.1.1.1", "8.8.8.8:5353"]);
         let expected = json!({"protocol": "soar", "name": "یک 🔥", "domain": "t.example.com", "key": key, "resolvers": "1.1.1.1, 8.8.8.8:5353"});
         assert_eq!(one(&format!("soar://{}", encode(&soar))), Ok(expected.clone()));
-        assert_eq!(one(&format!("stormdns://{}", encode(&with(&soar, "import_type", json!("soar"))))), Ok(expected));
+        assert_eq!(one(&format!("stormdns://{}", encode(&with(&soar, "import_type", json!("soar"))))), Ok(expected.clone()));
+        soar["profile"]["server"]["jiyu_a"] = json!("fallback");
+        assert_eq!(one(&format!("soar://{}", encode(&soar))), Ok(with(&expected, "jiyu_a", json!("fallback"))));
 
         // MasterDnsVPN's file, as it writes it
         let toml = "# Must match the server\nDOMAINS = [\"v.example.com\", \"w.example.com\"]\n\nDATA_ENCRYPTION_METHOD = 2 # 0 to 5\r\nENCRYPTION_KEY = \"a#b\\\"c\"\nPROTOCOL_TYPE = \"SOCKS5\"\n";

@@ -2,10 +2,13 @@
 //! says, sealed both ways and each answer bound to its question, over several resolvers (crate::dnstt::ways). An answer
 //! proves what its question carried arrived; what came is acknowledged. The server holds a question that brings nothing
 //! until it has something, so some are always there while a connection is open.
+//!
+//! CottenMax, which CottenDNS's servers have beside their own protocol, is this under another zone: with a secret that both
+//! sides share the server's key is made of it, and each place to connect to has a tag by it.
 
 use crate::dns;
 use crate::dnstt::ways::Ways;
-use crate::dnstt::wire::{Wire, name};
+use crate::dnstt::wire::{Wire, in_order, name, placed};
 use crate::dnstt::{Tube, addresses};
 use crate::noise::random_bytes;
 use crate::pool::Buffer;
@@ -41,6 +44,12 @@ const THEIRS: u64 = 1 << 15;
 const AHEAD: usize = 1 << 17;
 const HANDSHAKE: Duration = Duration::from_secs(30);
 const AGAIN: Duration = Duration::from_millis(700);
+/// So many questions lost one after the other, for so long, and a resolver may be dropping their record without a word. The
+/// time as well: many at once are given up that the server only holds
+const DEAF: u32 = 6;
+const DEAF_FOR: Duration = Duration::from_secs(2);
+/// How long after the other record got through this one has to, before it is left: longer than the server holds a question
+const CHANGE: Duration = Duration::from_secs(1);
 const STUCK: Duration = Duration::from_secs(20);
 /// The server forgets a session that says nothing for two minutes
 const IDLE: Duration = Duration::from_secs(90);
@@ -57,6 +66,9 @@ struct Inner {
     /// the resolvers, when they are asked over TCP
     tcp: Vec<dns::Server>,
     copies: usize,
+    records: &'static [u16],
+    /// CottenMax's secret
+    secret: Option<String>,
     tunnel: Mutex<Option<mpsc::Sender<Asked>>>,
     /// the DNS servers asked over HTTPS, by their name
     https: Mutex<HashMap<String, Arc<dns::Client>>>,
@@ -70,10 +82,39 @@ pub(crate) fn key(text: &str) -> Option<[u8; 32]> {
     crate::tunnel_links::hex(text).or_else(|| crate::tunnel_links::base64(text.trim())?.try_into().ok())
 }
 
+/// The records a tunnel asks for, TXT, AAAA and A, the best first. Only Jiyu's own server knows its A records, which the config
+/// then says by `jiyu_a`: no other is ever asked for one.
+pub(crate) fn records(jiyu_a: &str) -> Result<&'static [u16], String> {
+    match jiyu_a {
+        "" => Ok(&[16, 28]),
+        "fallback" => Ok(&[16, 28, 1]),
+        "only" => Ok(&[1]),
+        other => Err(format!("Soar: jiyu_a is fallback or only, not {other}")),
+    }
+}
+
+/// The public key of CottenMax's server, made of the secret it shares with its users.
+fn shared_key(secret: &str) -> [u8; 32] {
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    let mut seed = [0; 32];
+    let secret = ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, &[]).extract(secret.as_bytes());
+    secret.expand(&[b"CottenDNS CottenMax signing identity v1"], ring::hkdf::HKDF_SHA256).and_then(|made| made.fill(&mut seed)).expect("32 bytes");
+    Ed25519KeyPair::from_seed_unchecked(&seed).expect("any 32 bytes").public_key().as_ref().try_into().expect("32 bytes")
+}
+
+/// Where a connection goes, with the tag that lets it.
+fn tagged(secret: &str, to: &str) -> String {
+    use base64::Engine as _;
+    let tag = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes()), &[b"CottenMax stream admission v1\0", to.as_bytes()].concat());
+    format!("{}@{to}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&tag.as_ref()[..16]))
+}
+
 impl Client {
     pub fn parse(o: &Value) -> Result<Client, String> {
         let s = |k: &str| o[k].as_str().unwrap_or("").trim();
-        let domain: Vec<Vec<u8>> = s("domain").trim_end_matches('.').split('.').map(|l| l.as_bytes().to_vec()).collect();
+        let secret = o["secret"].as_str().filter(|s| !s.is_empty()).map(String::from);
+        let domain = if secret.is_some() { format!("cottenmax-v1.{}", s("domain").to_ascii_lowercase()) } else { s("domain").into() };
+        let domain: Vec<Vec<u8>> = domain.trim_end_matches('.').split('.').map(|l| l.as_bytes().to_vec()).collect();
         let wire = Wire { domain, short: true, client_id: 0, padding: (0, 0), name: LONG, labels: 0, label: 63..=63, record: 16, answer: 1232 };
         if wire.most() < 34 {
             return Err("Soar: the domain is too long".into());
@@ -83,8 +124,12 @@ impl Client {
             return Err("Soar: no resolver".into());
         }
         let tcp = if s("tcp") == "only" { resolvers.iter().map(|r| dns::Server::parse(&format!("tcp://{r}"))).collect::<Result<_, _>>()? } else { Vec::new() };
-        let key = key(s("key")).ok_or("Soar: the server's public key is 32 bytes, in base64 or hex")?;
-        Ok(Client(Arc::new(Inner { wire, key, resolvers, tcp, copies: o["copies"].as_u64().unwrap_or(1) as usize, tunnel: Default::default(), https: Default::default() })))
+        let records = records(s("jiyu_a"))?;
+        let key = match &secret {
+            Some(secret) => shared_key(secret),
+            None => key(s("key")).ok_or("Soar: the server's public key is 32 bytes, in base64 or hex")?,
+        };
+        Ok(Client(Arc::new(Inner { wire, key, resolvers, tcp, copies: o["copies"].as_u64().unwrap_or(1) as usize, records, secret, tunnel: Default::default(), https: Default::default() })))
     }
 
     /// A connection on the tunnel there is.
@@ -110,7 +155,7 @@ impl Client {
         let (ways, answers) = Ways::new(outbound, &self.0.resolvers, clients, self.0.copies)?;
         let (opens, queue) = mpsc::channel(256);
         *tunnel = Some(opens);
-        tokio::spawn(run(Arc::downgrade(&self.0), self.0.wire.clone(), self.0.key, ways, answers, queue));
+        tokio::spawn(run(Arc::downgrade(&self.0), self.0.wire.clone(), self.0.records, self.0.key, ways, answers, queue));
         Ok(())
     }
 
@@ -164,8 +209,10 @@ impl Protocol for Client {
                 Target::Name(name, port) => (name.clone(), *port),
             };
             self.ready(outbound)?;
-            if port != 53 {
+            // CottenMax's goes to any port
+            if port != 53 || self.0.secret.is_some() {
                 let to = format!("{host}:{port}");
+                let to = self.0.secret.as_ref().map_or(to.clone(), |secret| tagged(secret, &to));
                 if to.len() > 255 {
                     return Err(io::Error::other("a name too long"));
                 }
@@ -283,14 +330,14 @@ fn whole(largest: Option<u64>, short: u16) -> u64 {
 }
 
 /// An answer's code, its question, and the bytes its records carry.
-fn answer(message: &[u8]) -> Option<(u8, &[u8], Vec<u8>)> {
+pub(crate) fn answer(message: &[u8]) -> Option<(u8, &[u8], Vec<u8>)> {
     let short = |at: usize| Some(u16::from_be_bytes([*message.get(at)?, *message.get(at + 1)?]));
     if message.get(2)? & 0x82 != 0x80 || short(4)? != 1 {
         return None;
     }
     let mut at = name(message, 12)?.1 + 4;
     let question = message.get(12..at)?;
-    let (mut text, mut found, mut parts) = (Vec::new(), false, Vec::new());
+    let (mut text, mut found, mut parts, mut numbered) = (Vec::new(), false, Vec::new(), Vec::new());
     for _ in 0..short(6)? {
         at = name(message, at)?.1;
         let (kind, n) = (short(at)?, usize::from(short(at + 8)?));
@@ -306,16 +353,14 @@ fn answer(message: &[u8]) -> Option<(u8, &[u8], Vec<u8>)> {
                 }
             }
             28 if n == 16 => parts.push(record),
+            1 if asks(question) == 1 => numbered.push(record),
             _ => {}
         }
     }
-    if !found && !parts.is_empty() {
-        parts.sort_by_key(|p| p[0]);
-        if parts.iter().enumerate().any(|(i, p)| usize::from(p[0]) != i) {
-            return None;
-        }
-        let all: Vec<u8> = parts.iter().flat_map(|p| &p[1..]).copied().collect();
-        text = all.get(2..2 + usize::from(u16::from_be_bytes([all[0], all[1]])))?.to_vec();
+    if !numbered.is_empty() {
+        text = in_order(message, &numbered)?;
+    } else if !found && !parts.is_empty() {
+        text = placed(parts)?;
     }
     Some((message[3] & 15, question, text))
 }
@@ -446,8 +491,70 @@ impl Try {
 struct Path {
     long: Try,
     sizes: [Try; SIZES.len()],
-    /// it refuses TXT: asked for AAAA
-    aaaa: bool,
+    /// the records it may be asked for, the best first, and the one it is: a later one where those before are refused, or
+    /// dropped
+    records: &'static [u16],
+    at: usize,
+    /// the questions for that one lost since one was answered, and when the first was asked
+    silent: u32,
+    since: Option<Instant>,
+    /// then every other question is for one of the others, in turn; the best of them that it answers, and since when
+    turn: usize,
+    other: Option<(usize, Instant)>,
+}
+
+/// The record a question is for: before its class.
+fn asks(question: &[u8]) -> u16 {
+    let n = question.len();
+    u16::from_be_bytes([question[n - 4], question[n - 3]])
+}
+
+impl Path {
+    fn of(records: &'static [u16], at: usize) -> Path {
+        Path { records, at, ..Path::default() }
+    }
+
+    fn deaf(&self) -> bool {
+        self.silent >= DEAF && self.since.is_some_and(|s| s.elapsed() >= DEAF_FOR)
+    }
+
+    /// The record of its next question.
+    fn record(&mut self) -> u16 {
+        self.turn = if self.deaf() { self.turn + 1 } else { 0 };
+        let others = self.records.len() - 1;
+        if self.turn % 2 == 0 || others == 0 {
+            return self.records[self.at];
+        }
+        let other = self.turn / 2 % others;
+        self.records[other + usize::from(other >= self.at)]
+    }
+
+    fn refused(&mut self, record: u16) {
+        if record == self.records[self.at] && self.at + 1 < self.records.len() {
+            *self = Path::of(self.records, self.at + 1);
+        }
+    }
+
+    fn answered(&mut self, record: u16, asked: Instant) {
+        if record == self.records[self.at] {
+            (self.silent, self.since, self.other) = (0, None, None);
+        } else if self.deaf() && let Some(at) = self.records.iter().position(|r| *r == record) && self.other.is_none_or(|o| at < o.0) {
+            self.other = Some((at, asked));
+        }
+    }
+
+    /// Lost after one for another record got through: it is the record. Else it may be the network, which comes back, and a
+    /// question for AAAA brings three fifths of what one for TXT does.
+    fn missed(&mut self, record: u16, asked: Instant) {
+        if record != self.records[self.at] {
+            return;
+        }
+        self.silent += 1;
+        self.since.get_or_insert(asked);
+        if let Some((at, since)) = self.other && asked >= since && since.elapsed() >= CHANGE {
+            *self = Path::of(self.records, at);
+        }
+    }
 }
 
 struct Link {
@@ -527,9 +634,9 @@ struct Tunnel {
     down: Keys,
     next: u64,
     largest: Option<u64>,
-    /// the packets not answered, and the number and question of each question asked
+    /// the packets not answered, and the number and question of each question asked, when and which way
     packets: HashMap<u64, Packet>,
-    asked: HashMap<u16, (u64, Vec<u8>, Instant)>,
+    asked: HashMap<u16, (u64, Vec<u8>, Instant, usize)>,
     /// the server's packets that came, and those that want an acknowledgement
     came: BTreeSet<u64>,
     wants: Ranges,
@@ -547,16 +654,15 @@ struct Tunnel {
 }
 
 /// The tunnel, from its handshake to its end.
-async fn run(client: std::sync::Weak<Inner>, wire: Wire, key: [u8; 32], mut ways: Ways, mut answers: mpsc::Receiver<(usize, Vec<u8>)>, mut opens: mpsc::Receiver<Asked>) {
+async fn run(client: std::sync::Weak<Inner>, wire: Wire, records: &'static [u16], key: [u8; 32], mut ways: Ways, mut answers: mpsc::Receiver<(usize, Vec<u8>)>, mut opens: mpsc::Receiver<Asked>) {
     let long = wire;
     let zone: usize = long.domain.iter().map(|l| l.len() + 1).sum();
     // room for a hello, and for some bytes beside a packet's own
     let short = Wire { name: SHORT.max(zone + 60).min(LONG), ..long.clone() };
-    let why = match hello(&short, key, &mut ways, &mut answers).await {
+    let why = match hello(&short, records, key, &mut ways, &mut answers).await {
         Err(why) => why.to_string(),
-        Ok((session, [up, down])) => {
+        Ok((session, [up, down], paths)) => {
             let now = Instant::now();
-            let paths = (0..ways.len()).map(|_| Path::default()).collect();
             let mut t = Tunnel {
                 ways, wires: [short, long], paths, key, session, up, down, next: 0, largest: None, packets: HashMap::new(), asked: HashMap::new(), came: BTreeSet::new(), wants: Ranges::default(),
                 owed: None, lost: BTreeSet::new(), control: VecDeque::new(), links: BTreeMap::new(), last: 0, turn: 0, backlog: 0, active: now, heard: now, polled: now,
@@ -574,23 +680,25 @@ async fn run(client: std::sync::Weak<Inner>, wire: Wire, key: [u8; 32], mut ways
     }
 }
 
-/// Makes a session: its number and keys.
-async fn hello(wire: &Wire, key: [u8; 32], ways: &mut Ways, answers: &mut mpsc::Receiver<(usize, Vec<u8>)>) -> Result<([u8; 2], [Keys; 2]), &'static str> {
+/// Makes a session: its number and keys, and what is known of each way by then.
+async fn hello(wire: &Wire, records: &'static [u16], key: [u8; 32], ways: &mut Ways, answers: &mut mpsc::Receiver<(usize, Vec<u8>)>) -> Result<([u8; 2], [Keys; 2], Vec<Path>), &'static str> {
     let ours = x25519::StaticSecret::from(<[u8; 32]>::try_from(random_bytes(32)).expect("32 bytes"));
     let public = x25519::PublicKey::from(&ours).to_bytes();
     let hello = [&[0, 0][..], &public].concat();
     let (start, mut any) = (Instant::now(), false);
-    // one that refuses TXT may take AAAA
-    let mut wires = vec![wire.clone(); ways.len()];
+    let mut paths: Vec<Path> = (0..ways.len()).map(|_| Path::of(records, 0)).collect();
     while start.elapsed() < HANDSHAKE {
-        for (way, wire) in wires.iter().enumerate() {
+        for (way, path) in paths.iter_mut().enumerate() {
+            // nothing came so far, of the one question a round
+            (path.silent, path.since) = (DEAF, Some(start));
+            let wire = Wire { record: path.record(), ..wire.clone() };
             ways.ask_way(way, |id| wire.question(id, &[], &hello, false));
         }
         let until = tokio::time::Instant::now() + AGAIN;
         while let Ok(Some((way, message))) = tokio::time::timeout_at(until, answers.recv()).await {
-            let Some((code, _, said)) = answer(&message).filter(|_| ways.known(way, &message)) else { continue };
+            let Some((code, question, said)) = answer(&message).filter(|_| ways.known(way, &message)) else { continue };
             if code == 5 {
-                wires[way].record = 28;
+                paths[way].refused(asks(question));
             }
             let Some((theirs, rest)) = said.split_at_checked(32).filter(|_| said.len() >= 98) else { continue };
             let session = [rest[0], rest[1]];
@@ -604,7 +712,9 @@ async fn hello(wire: &Wire, key: [u8; 32], ways: &mut Ways, answers: &mut mpsc::
             if shared.as_bytes() == &[0; 32] {
                 return Err("the server's key is none");
             }
-            return Ok((session, keys(shared.as_bytes(), &transcript)));
+            // those that said nothing yet are likely as this one; of one that refused a record that is known
+            paths.iter_mut().for_each(|p| p.answered(if p.at > 0 { p.records[p.at] } else { asks(question) }, Instant::now()));
+            return Ok((session, keys(shared.as_bytes(), &transcript), paths));
         }
         ways.check();
     }
@@ -725,14 +835,14 @@ impl Tunnel {
         let plain = [&[hold << 4 | class][..], &frames].concat();
         let packet = [&self.session[..], &self.up.seal(number, &self.session, &[], &plain)].concat();
         for &way in ways {
-            let wire = Wire { record: if self.paths[way].aaaa { 28 } else { 16 }, ..wire.clone() };
+            let wire = Wire { record: self.paths[way].record(), ..wire.clone() };
             let mut question = Vec::new();
             let id = self.ways.ask_way(way, |id| {
                 question = wire.question(id, &[], &packet, false);
                 question.clone()
             });
             // the question alone: what is after it is EDNS
-            self.asked.insert(id, (number, question[12..question.len() - 11].to_vec(), Instant::now()));
+            self.asked.insert(id, (number, question[12..question.len() - 11].to_vec(), Instant::now(), way));
         }
         self.packets.insert(number, Packet { said, out: ways.len(), long: None, size: None });
     }
@@ -824,7 +934,8 @@ impl Tunnel {
             let room = self.wires[usize::from(long)].most() - OVERHEAD;
             let (frames, said, data) = self.frames(room);
             // the largest answers that pass all of them, or a try of larger ones on the first, when there is much to come
-            let good = |p: &Path| p.sizes.iter().position(|t| t.good).unwrap_or(SIZES.len());
+            // and small ones while another record is tried: what passes is known of the silent one
+            let good = |p: &Path| p.sizes.iter().position(|t| t.good && !p.deaf()).unwrap_or(SIZES.len());
             let mut size = ways.iter().map(|w| good(&self.paths[*w])).max().expect("one");
             let mut tried = None;
             if self.backlog > 2 && let Some(larger) = self.paths[ways[0]].sizes[..size].iter().position(Try::wanted) {
@@ -841,7 +952,8 @@ impl Tunnel {
 
     /// A question got no answer.
     fn missed(&mut self, id: u16) {
-        let Some(&(number, ..)) = self.asked.get(&id) else { return };
+        let Some(&(number, ref question, at, way)) = self.asked.get(&id) else { return };
+        self.paths[way].missed(asks(question), at);
         let Some(packet) = self.packets.get_mut(&number) else { return };
         packet.out -= 1;
         if packet.out > 0 {
@@ -880,7 +992,7 @@ impl Tunnel {
             return Ok(());
         }
         let Some((code, question, sealed)) = answer(message) else { return Ok(()) };
-        let Some((number, asked, _)) = self.asked.get(&u16::from_be_bytes([message[0], message[1]])) else { return Ok(()) };
+        let Some(&(number, ref asked, at, _)) = self.asked.get(&u16::from_be_bytes([message[0], message[1]])) else { return Ok(()) };
         if !question.eq_ignore_ascii_case(asked) {
             return Ok(());
         }
@@ -888,13 +1000,13 @@ impl Tunnel {
             0 => {}
             3 if sealed.len() == 64 && signed(&self.key, &[&b"soar v1 unknown session"[..], &asked.to_ascii_lowercase()].concat(), &sealed) => return Err("the server no longer knows this session"),
             5 => {
-                self.paths[way].aaaa = true;
+                self.paths[way].refused(asks(asked));
                 return Ok(());
             }
             _ => return Ok(()),
         }
-        let number = *number;
         let Some((theirs, plain)) = self.down.open(self.largest, &[], &number.to_be_bytes(), &sealed).filter(|p| p.1.len() >= 2) else { return Ok(()) };
+        self.paths[way].answered(asks(asked), at);
         self.ways.answered(message);
         self.heard = Instant::now();
         self.largest = self.largest.max(Some(theirs));
@@ -1095,6 +1207,74 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    #[test]
+    fn a_dropped_record_is_told_from_a_dead_network() {
+        let ago = |ms: u64| Instant::now().checked_sub(Duration::from_millis(ms)).unwrap();
+        let next = |path: &mut Path| [(); 4].map(|_| path.record());
+        let deaf = |records: &'static [u16], at: usize| {
+            let mut path = Path::of(records, at);
+            (0..DEAF).for_each(|_| path.missed(records[at], ago(5000)));
+            path
+        };
+        let (two, three): (&[u16], &[u16]) = (&[16, 28], &[16, 28, 1]);
+        // many at once are no silence yet
+        let mut path = Path::of(two, 0);
+        (0..50).for_each(|_| path.missed(16, ago(300)));
+        assert_eq!(next(&mut path), [16; 4]);
+        // the network is back: what was lost before that, or a moment ago, says nothing
+        let mut path = deaf(two, 0);
+        assert_eq!(next(&mut path), [28, 16, 28, 16]);
+        path.answered(28, ago(1500));
+        path.missed(16, ago(1600));
+        path.other = Some((1, ago(500)));
+        path.missed(16, ago(400));
+        path.answered(16, ago(300));
+        assert_eq!(next(&mut path), [16; 4]);
+        // TXT alone is lost; or, later, AAAA
+        for (at, other) in [(0, 28), (1, 16)] {
+            let mut path = deaf(two, at);
+            path.answered(other, ago(1500));
+            path.missed(two[at], ago(1400));
+            assert_eq!(next(&mut path), [other; 4]);
+        }
+        // the better of two that answer, whichever did first
+        let mut path = deaf(three, 0);
+        assert_eq!(next(&mut path), [28, 16, 1, 16]);
+        path.answered(1, ago(1500));
+        path.answered(28, ago(1400));
+        path.answered(1, ago(1300));
+        path.missed(16, ago(1200));
+        assert_eq!(next(&mut path), [28; 4]);
+        // refused: the next, as far as there are any
+        for (records, last) in [(two, 28), (three, 1), (&[1], 1)] {
+            let mut path = Path::of(records, 0);
+            [1, 16, 28, 1].iter().for_each(|r| path.refused(*r));
+            assert_eq!(next(&mut path), [last; 4]);
+        }
+        // only A: nothing else, however silent
+        assert_eq!(next(&mut deaf(&[1], 0)), [1; 4]);
+    }
+
+    /// As CottenDNS makes them (internal/cottenmax/keys.go, 2026-11-04).
+    #[test]
+    fn cottenmax_is_this_with_a_secret() {
+        let o = serde_json::json!({"domain": "V.example.com", "resolvers": "192.0.2.1", "secret": "test secret"});
+        let client = Client::parse(&o).unwrap();
+        assert_eq!(Some(client.0.key), key("bYCUJFCwUbV8PKi39+pGWWePgmCIOP52EcY67R7d2js="));
+        assert_eq!(client.0.wire.domain.join(&b'.'), b"cottenmax-v1.v.example.com");
+        assert_eq!(tagged("test secret", "example.com:443"), "1mHUkfDU9c7pGzoBDWBZ1g@example.com:443");
+    }
+
+    #[test]
+    fn a_records_by_the_configs_word_alone() {
+        let parse = |word: Value| Client::parse(&serde_json::json!({"domain": "t.example.com", "resolvers": "192.0.2.1", "key": "ab".repeat(32), "jiyu_a": word})).map(|c| c.0.records);
+        assert_eq!([parse(Value::Null), parse("".into()), parse("fallback".into()), parse("only".into())], [Ok(&[16, 28][..]), Ok(&[16, 28]), Ok(&[16, 28, 1]), Ok(&[1])]);
+        assert!(parse("yes".into()).unwrap_err().contains("jiyu_a"));
+        // an address put in the answer to a question for TXT is none of it
+        let injected = [&[0, 0, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0][..], b"\x01t\0\0\x10\0\x01\xc0\x0c\0\x01\0\x01\0\0\0\x3c\0\x04\x0a\x0a\x22\x22"].concat();
+        assert_eq!(answer(&injected).unwrap().2, b"");
     }
 
     #[test]

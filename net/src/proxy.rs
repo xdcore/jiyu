@@ -216,9 +216,9 @@ fn protocol(o: &Value, settings: &Value) -> Option<Result<Fixed, String>> {
         "anytls" => ("AnyTLS", &["password", "idle_session_check_interval", "idle_session_timeout", "min_idle_session", "client_metadata"]),
         // private_key_path is no key of a config: whoever runs it, root too, would read the file
         // not what sing-box had as masterdns (crate::proxy::removed)
-        "masterdnsvpn" => ("MasterDNS", &["domain", "more_domains", "key", "method", "resolvers", "copies"]),
+        "masterdnsvpn" => ("MasterDNS", &["domain", "more_domains", "key", "method", "resolvers", "copies", "engine", "record", "spare_domains"]),
         // nor as soar
-        "soardns" => ("Soar", &["domain", "key", "resolvers", "copies", "tcp"]),
+        "soardns" => ("Soar", &["domain", "key", "resolvers", "copies", "tcp", "jiyu_a", "secret"]),
         "ssh" => ("SSH", &["user", "password", "private_key", "private_key_passphrase", "host_key", "host_key_algorithms", "client_version", "cipher", "mac", "kex_algorithm", "udp_over_tcp", "payload"]),
         _ => return None,
     };

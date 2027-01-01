@@ -1452,6 +1452,7 @@ fn show_settings(ui: &AppWindow, s: &store::Settings) {
     ui.set_dnstt_count(s.dnstt.count.as_str().into());
     ui.set_dnstt_most(s.dnstt.most.as_str().into());
     ui.set_dnstt_domain(s.dnstt.domain.as_str().into());
+    resolvers::tick(ui, &s.dnstt.records);
     ui.set_spoof_on(s.spoof.on);
     ui.set_spoof_mode(jiyu_net::spoof::MODES.iter().position(|&m| m == s.spoof.mode).unwrap_or(0) as i32);
     ui.set_spoof_domain(s.spoof.domain.as_str().into());
@@ -1554,6 +1555,7 @@ fn read_settings(ui: &AppWindow, s: &mut store::Settings) {
         count: ui.get_dnstt_count().into(),
         most: ui.get_dnstt_most().into(),
         domain: ui.get_dnstt_domain().into(),
+        records: resolvers::ticked(ui),
     };
     s.spoof = store::Spoof {
         on: ui.get_spoof_on(),

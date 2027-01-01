@@ -183,6 +183,19 @@ for way in ${WAYS:-socks http https shadowsocks psiphon psiphon-meek psiphon-cdn
   $probe stop
   check "the TUN and any module gone" "! ip link show tun-jiyu && for i in \$(seq 20); do cat /proc/$svc/task/*/children | grep -q . || exit 0; sleep 0.1; done; exit 1"
 done
+for tun in false true; do
+  echo "--- the local proxy, a TUN beside it: $tun"
+  export SETTINGS="$(settings $tun | sed 's/^{/{"local-proxy-in-vpn":true,/')" CONFIG="{\"outbounds\":[{\"tag\":\"p\",\"type\":\"socks\",\"server\":\"10.99.0.1\",\"server_port\":1001,$login}]}"
+  $probe start
+  SECONDS=4 $probe speeds >"$work/speeds.log" &
+  watching=$!
+  sleep 1.5
+  check "a download through it, whole" "curl -s -m 8 -x http://127.0.0.1:12334 http://203.0.113.80:8080/random | cmp - '$work/www/random'"
+  wait $watching
+  check "Home shows its speed" "grep -q 'KB/s up [0-9]* down [1-9]' '$work/speeds.log'"
+  check "its bytes are counted once: 3 MB and some headers" "$probe streams | grep -qE '^total up [0-9]{2,3} down 3000[0-9]{3},'"
+  $probe stop
+done
 echo "--- refused"
 SETTINGS="$(settings true)" CONFIG='{"outbounds":[{"type":"socks","server":"10.99.0.1","server_port":1001,"username":"me","password":"wrong"}]}'
 check "a wrong password is the test's reason" "$probe delay | grep -q 'refused the username or password'"

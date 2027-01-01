@@ -1760,6 +1760,11 @@ export component AppWindow inherits Window {
     in-out property <string> dnstt-count;
     in-out property <string> dnstt-most;
     in-out property <string> dnstt-domain;
+    // the records a scan looks for
+    in-out property <bool> dnstt-txt: true;
+    in-out property <bool> dnstt-a: true;
+    in-out property <bool> dnstt-cname: true;
+    in-out property <bool> dnstt-aaaa: true;
     in-out property <string> dnstt-file;
     in-out property <string> dnstt-addresses;
     in property <bool> dnstt-scanning;
@@ -4376,7 +4381,7 @@ export component AppWindow inherits Window {
                 if root.section == 14 && root.dnstt-tab == 0 && root.tunnel-page == "": Card {
                     title: "FROM A LINK";
                     Note {
-                        text: "SlipNet's slipnet:// and slipnet-enc:// links, WhiteDNS's stormdns://, masterdns:// and soar://, or MasterDnsVPN's client_config.toml or JSON. Each lands on its own protocol, SlipNet's Tor too, which runs on Jiyu's Tor; its SSH, VLESS, SOCKS5 and Naive in Home's configs.";
+                        text: "SlipNet's slipnet:// and slipnet-enc:// links, WhiteDNS's stormdns://, masterdns://, cottendns:// and soar://, or MasterDnsVPN's client_config.toml or JSON. Each lands on its own protocol, beside those that are there, SlipNet's Tor too, which runs on Jiyu's Tor; its SSH, VLESS, SOCKS5 and Naive in Home's configs.";
                     }
                     HintTextEdit {
                         height: 84px;
@@ -4548,6 +4553,39 @@ export component AppWindow inherits Window {
                         text: "IPv4 addresses and ranges such as 2.188.21.0/24, on lines or apart by commas.";
                     }
                     Field {
+                        label: "Records to look for";
+                        HorizontalLayout {
+                            alignment: space-between;
+                            CheckBox {
+                                text: "TXT";
+                                enabled: !root.dnstt-scanning;
+                                checked <=> root.dnstt-txt;
+                                toggled => { root.settings-changed(); }
+                            }
+                            CheckBox {
+                                text: "A";
+                                enabled: !root.dnstt-scanning;
+                                checked <=> root.dnstt-a;
+                                toggled => { root.settings-changed(); }
+                            }
+                            CheckBox {
+                                text: "CNAME";
+                                enabled: !root.dnstt-scanning;
+                                checked <=> root.dnstt-cname;
+                                toggled => { root.settings-changed(); }
+                            }
+                            CheckBox {
+                                text: "AAAA";
+                                enabled: !root.dnstt-scanning;
+                                checked <=> root.dnstt-aaaa;
+                                toggled => { root.settings-changed(); }
+                            }
+                        }
+                        Note {
+                            text: "A resolver that passes any of these is kept, and the bank says which. Most tunnels need TXT.";
+                        }
+                    }
+                    Field {
                         label: "Test domain";
                         HintLineEdit {
                             enabled: !root.dnstt-scanning;
@@ -4556,7 +4594,7 @@ export component AppWindow inherits Window {
                             edited => { root.settings-changed(); }
                         }
                         Note {
-                            text: "Resolvers are asked for its TXT record and for new names under it. One with a TXT record of 513 to 1232 bytes also shows who carries large answers.";
+                            text: "Resolvers are asked for new names under it and for its records. One with a TXT record of 513 to 1232 bytes also shows who carries large answers.";
                         }
                     }
                     Field {

@@ -269,6 +269,8 @@ picked by `cfg` (`#[cfg_attr(windows, path = …)]`). A change to one side's fil
 - `resolvers.rs`: DNSTT's resolver scan and bank (`resolver_bank.txt` in the data folder). One socket, nothing kept of silent
   addresses; batches of 10 s with control questions, slower for good once those are lost. Never scan past 50 a second on the
   owner's network: 300 cut their internet. Its ranges `iran_ipv4.txt`, and `iran_resolvers.txt`, 60,000 known resolvers (Known resolvers on the page). Its test on the internet: `resolvers::tests::live`, `LIST=` a file.
+  It looks for the records ticked on its page (TXT, A, CNAME, AAAA): by A where that is one of them, as some networks drop TXT, then each found is asked for all the ticked
+  ones on one socket. The bank's last word says which pass (none: TXT, an older version's line), and `dnstt::config` takes those that pass the tunnel's own record first.
 - A filter drops the DNS question with `v2ra` in a label (found 2026-12-29), which the letters of data have by chance, one in thousands. What
   goes again must go in other letters, or the tunnel stands still: DNSTT, NoizDNS and VayDNS leave out a byte before the packet every other
   time (`Wire::question`, `Kcp::turn`), MasterDNS ends a label inside the word (`masterdns.rs` `question`), the others encrypt anew.
@@ -282,11 +284,20 @@ picked by `cfg` (`#[cfg_attr(windows, path = …)]`). A change to one side's fil
   on `Chain::single` as any other. `ways.rs` spreads the questions: a window for each resolver, set by what it answers, and one
   question at a time before its first answer. `slipstream.rs`, the same transport: QUIC in questions, on quinn-proto with packets as
   small as they are (`vendor/quinn-proto`, "Jiyu:"); its server's certificate is checked by nobody. `soar.rs`: getlantern/soar from its
-  SPEC.md, type `soardns`; its servers open ports 80 and 443 alone, so DNS goes to the same server's HTTPS.
+  SPEC.md, type `soardns`; its servers open ports 80 and 443 alone, so DNS goes to the same server's HTTPS. A resolver that refuses TXT, or drops it
+  without a word, is asked for AAAA (`Path`): after 2 s of silence every other question goes so, and it stays so only once one got through and TXT after it
+  did not, as a network that is gone for a moment looks the same. Test: `soar_where_a_record_is_dropped`, a few times over, as chance has a part in it.
+  Numbered A records (`wire::in_order`: each address's first byte says its place, as resolvers shuffle them) are Jiyu's own servers' alone, and asked for only by the
+  config's word, as users have the servers of others: VayDNS's record `a-numbered`, Soar's `jiyu_a` (`fallback` or `only`, in its link's `server`). The owner's
+  Soar server has them since 2027-01-01; the tests here are against `numbering` in `dnstt/tests.rs`. A DNSTT, NoizDNS or VayDNS tunnel with no stream for 20 s ends (`UNUSED`): test `one_that_nobody_uses_is_quiet`.
   `masterdns.rs`: MasterDnsVPN's own protocol over the same `ways.rs`, type `masterdnsvpn` in a config (sing-box's old `masterdns` is
-  refused); its answers are not encrypted, by the protocol itself.
+  refused); its answers are not encrypted, by the protocol itself. CottenDNS (`engine`: `cottendns`) is there too, in the format of its own servers: a session's number in two
+  bytes, answers encrypted and bound to their question (never one in the open once asked for so, which a server older than that does not do: for it pick MasterDNS), a `record`
+  of the user's choice, error correction (`erasure.rs`, as klauspost's), and the domains its server tells of, kept in the data folder's `cottendns_domains.txt` and tried only
+  when the others say nothing. Its CottenMax (`cottenmax`) is `soar.rs` with a `secret`; its error correction is left out. Upstream: WhiteDNS/CottenDNS, read at v2026.11.04.
 - Routing: `rules.rs` (domains, CIDRs, rule-sets), `flow_rules.rs` (process, package, port, source, network, protocol).
-- `inbound.rs`: the HTTP and SOCKS listener of the Proxy, System Proxy (desktops only) and Router modes. `chain.rs`. `fetch.rs`: downloads over a fetch
+- `inbound.rs`: the HTTP and SOCKS listener of the Proxy, System Proxy (desktops only) and Router modes; it counts its own bytes for Home, as no TUN sees them, but where
+  WireGuard or MASQUE has them in the TUN. `chain.rs`. `fetch.rs`: downloads over a fetch
   route, `ROUTES` of both apps (subscriptions, Psiphon's and Argo's lists, Proton's API); Tor and DNSTT are a chain opened for it, the
   latter's config put in the settings by `src/tunnels.rs` `for_route`. "Proxy" is the connection that runs (`set_live`: Linux's local
   listener, a stream of Android's engine), whichever profile, and an error while there is none; under MHR it takes the certificates of this
@@ -348,8 +359,8 @@ good for an hour from its first use. Never look for it, or for a key, in Jiyu's 
 - DNS tunnels: `dnstt::tests` (ignored) wants dnstt-, noizdns-, vaydns-, slipstream- and soar-server, and their clients, in
   `target/servers` (`git show 2e9401e:plan.md` says from where); `ONLY=` a protocol, `CASE=` a number. Judge a change to its sending by `spread` and `beside_their_clients` together: what helps a
   resolver with a limit easily hurts one that loses, and the other way round. `TRACE=1` says what each tunnel does.
-  MasterDNS's (`masterdns-server`, `-client`, from MasterDnsVPN) connects to no private address: run its tests under `unshare -rn` with
-  a public-looking address on a dummy device and `SITE=` it.
+  MasterDNS's (`masterdns-server`, `-client`, from MasterDnsVPN) and CottenDNS's (`cottendns-server`, built from its source with Go) connect to no private address: run their
+  tests under `unshare -rn`, with `ip addr add 198.51.100.7/32 dev lo` and `SITE=` that.
 - Psiphon on the internet: `a_tunnel_to_each` in `src/psiphon.rs`, eight real servers; `net/examples/psiphon.rs` alone as a SOCKS
   server, `PAST_TUNNEL=1` past a running VPN, `TRACE=1` with each try. A change to `meek.rs` or the windows wants a slow way there and
   back (`tc netem`, 100 ms and more): all is fast without.
@@ -395,7 +406,7 @@ Android's side of each is the file of the same name in `android/src/`.
 | Traffic: the connections each second, with program and pid, domain, direct / proxy / block | `service/src/wg/api.rs`, `direct.rs`, `src/main.rs` |
 | `jiyu open`: a tunnel for a program's tests, by a password good for an hour, with the time left and Revoke on the Inbound page; desktops alone | `src/agent.rs` |
 | URL test of Home and the config list, only on a tap | `net/src/url_test.rs`, `src/url_test.rs` |
-| DNSTT: DNS tunnels, a config for each protocol from a link or by hand (in `dns_tunnels.json`), spread over 1, 8, 12 or 16 resolvers; the resolver scanner (Global, a file, by hand; test domain, speed limit) and bank, saved as txt for other apps | `net/src/dnstt.rs`, `slipstream.rs`, `soar.rs`, `masterdns.rs`, `tunnel_links.rs`, `net/src/resolvers.rs`; `src/tunnels.rs`, `src/resolvers.rs` (the page, both apps) |
+| DNSTT: DNS tunnels, configs for each protocol from links or by hand, one of them the one that connects (in `dns_tunnels.json`), spread over 1, 8, 12 or 16 resolvers; the resolver scanner (Global, a file, by hand; test domain, speed limit, the records to look for) and bank, saved as txt for other apps | `net/src/dnstt.rs`, `slipstream.rs`, `soar.rs`, `masterdns.rs`, `tunnel_links.rs`, `net/src/resolvers.rs`; `src/tunnels.rs`, `src/resolvers.rs` (the page, both apps) |
 | MHR: web requests through the user's Apps Script, a CA per install (never in backups), Google front scanner, MHR fetch route | `net/src/mhr.rs`, `src/mhr_ca.rs` |
 | Argo: public / bridge / falcon, each at a Cloudflare address, `argo::IP` at first, the user's, or DNS's where it is blank; the ClientHello is cut only by the TLS tricks the user set; its servers close port 80; the session is signed out of at the end | `net/src/argo.rs`, `src/argo.rs` |
 

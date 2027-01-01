@@ -18,7 +18,7 @@ fn open_tun(env: &mut Env<'_>, service: &JObject<'_>, addresses: &str, mtu: u16,
     if fd < 0 { return Err("Cannot open the Android VPN interface.".into()) }
     // SAFETY: establishTunnel returns a detached fd and transfers its ownership.
     let tun = Tun::new(unsafe { OwnedFd::from_raw_fd(fd) }).map_err(|_| "Cannot monitor the VPN interface.")?;
-    traffic::track(&tun);
+    traffic::track(&tun.counters);
     Ok(tun)
 }
 
@@ -26,8 +26,7 @@ fn open_tun(env: &mut Env<'_>, service: &JObject<'_>, addresses: &str, mtu: u16,
 pub extern "system" fn Java_com_hiddify_hiddify_JiyuVpn_sampleTraffic<'a>(
     mut env: EnvUnowned<'a>, _service: JObject<'a>,
 ) -> JString<'a> {
-    // a local proxy alone has no interface to count at
-    let text = traffic::sample().map_or("Local proxy".to_owned(), |t| format!("↓ {} | {}   ↑ {} | {}", size(t.down_total), speed(t.down), size(t.up_total), speed(t.up)));
+    let text = traffic::sample().map_or_else(String::new, |t| format!("↓ {} | {}   ↑ {} | {}", size(t.down_total), speed(t.down), size(t.up_total), speed(t.up)));
     env.with_env(|env| JString::from_str(env, text)).resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
@@ -149,15 +148,20 @@ pub extern "system" fn Java_com_hiddify_hiddify_JiyuVpn_runTunnel<'a>(
                         }
                         let dial = carrier.clone().explicit_dial(routing.clone());
                         let udp = carrier.clone().explicit_udp(routing.clone());
-                        let _listeners: Vec<_> = bound.into_iter().map(|(spec, listener)| spec.serve(listener, dial.clone(), udp.clone())).collect();
+                        let counters = Arc::<jiyu_net::stack::Counters>::default();
+                        let _listeners: Vec<_> = bound.into_iter().map(|(spec, listener)| spec.serve(listener, dial.clone(), udp.clone(), counters.clone())).collect();
                         if proxy_only {
+                            traffic::track(&counters);
                             let _ = env.call_method(&service, jni_str!("onReady"), jni_sig!(() -> void), &[]);
                             let (mut live, routing) = (engine::Live::new(), Some(routing));
                             loop {
                                 engine::answer_live(live.asked().await, carrier.clone(), &routing);
                             }
                         } else {
-                            let tun = open_tun(env, &service, "172.19.0.1/30", mtu, routing::LISTENER)?;
+                            let mut tun = open_tun(env, &service, "172.19.0.1/30", mtu, routing::LISTENER)?;
+                            // one number for both
+                            tun.counters = counters;
+                            traffic::track(&tun.counters);
                             engine::run(tun, mtu, || carrier.clone(), Some(routing), || {
                                 let _ = env.call_method(&service, jni_str!("onReady"), jni_sig!(() -> void), &[]);
                             }).await

@@ -55,5 +55,5 @@ async fn main() {
             Datagrams::through(&exit, SocketAddr::new(ip, port)).await
         })
     });
-    listener.serve(bound, dial, udp).await.unwrap();
+    listener.serve(bound, dial, udp, Arc::default()).await.unwrap();
 }

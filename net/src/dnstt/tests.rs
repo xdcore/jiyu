@@ -233,6 +233,8 @@ async fn against_their_servers() {
         ("vaydns", "vaydns-server", vec!["-clientid-size", "5"], json!({"client_id": 5, "name_length": 253, "labels": 2})),
         ("vaydns", "vaydns-server", vec!["-record-type", "cname"], json!({"record": "cname"})),
         ("vaydns", "vaydns-server", vec!["-record-type", "a"], json!({"record": "a"})),
+        // only Jiyu's server has these: here the usual one, with answers that fit, behind `numbering`
+        ("vaydns", "vaydns-server", vec!["-mtu", "490"], json!({"record": "a-numbered"})),
         ("vaydns", "vaydns-server", vec!["-record-type", "aaaa"], json!({"record": "aaaa", "rate": 300.0})),
         ("vaydns", "vaydns-server", vec!["-record-type", "mx"], json!({"record": "mx"})),
         ("vaydns", "vaydns-server", vec!["-record-type", "ns"], json!({"record": "ns"})),
@@ -249,6 +251,7 @@ async fn against_their_servers() {
     let cases = cases.into_iter().filter(|c| only.as_ref().is_none_or(|o| o == c.0));
     let runs = cases.map(|(protocol, program, args, more)| async move {
         let (_server, at) = server(program, &args, proxy).await;
+        let at = if more["record"] == "a-numbered" { numbering(at, 16).await } else { at };
         let mut ways = Vec::new();
         for _ in 0..3 {
             ways.push(resolver(at, FINE).await.0);
@@ -274,6 +277,26 @@ fn makes() -> Vec<(&'static str, &'static str, Vec<&'static str>, Value)> {
         ("vaydns", "vaydns-server", vec!["-dnstt-compat"], json!({"compat": true})),
         ("vaydns", "vaydns-server", vec!["-clientid-size", "5"], json!({"client_id": 5, "name_length": 253, "labels": 2})),
     ]
+}
+
+#[test]
+fn a_tunnel_goes_by_resolvers_that_pass_its_record() {
+    let bank = [[true, false, true, false], [false, true, false, false], [false, false, false, true]].iter().zip(1..).map(|(passes, i)| Resolver { ip: [192, 0, 2, i].into(), ms: 1, large: false, passes: *passes });
+    let bank: Vec<_> = bank.collect();
+    let order = |t: Value| {
+        let content: Value = serde_json::from_str(&config(&t, &bank).unwrap()).unwrap();
+        let o = &content["outbounds"][0];
+        let list = o["resolvers"].as_str().or(o["transport"]["resolvers"].as_str()).unwrap();
+        list.split(", ").map(|r| r.as_bytes()[8] - b'0').collect::<Vec<_>>()
+    };
+    let with = |protocol: &str, more: Value| tunnel(protocol, &[], more);
+    assert_eq!(order(with("dnstt", json!({}))), [1, 2, 3]);
+    assert_eq!(order(with("vaydns", json!({"record": "a-numbered"}))), [2, 1, 3]);
+    assert_eq!(order(with("vaydns", json!({"record": "cname"}))), [1, 2, 3]);
+    // nothing is known of this one
+    assert_eq!(order(with("vaydns", json!({"record": "mx"}))), [1, 2, 3]);
+    assert_eq!(order(with("soar", json!({}))), [1, 3, 2]);
+    assert_eq!(order(with("soar", json!({"jiyu_a": "only"}))), [2, 1, 3]);
 }
 
 #[test]
@@ -531,6 +554,200 @@ async fn what_goes_wrong() {
     tokio::join!(tcp, key, soar, silent("dnstt"), silent("slipstream"), silent("soar"), again("dnstt"), again("slipstream"), again("soar"));
 }
 
+/// What Jiyu's own server adds to one that has no numbered A records: a question for A goes to that one as for `record`, and
+/// what it answers comes back three bytes in each address, in any order. Other questions go by as they are.
+async fn numbering(server: SocketAddr, record: u8) -> SocketAddr {
+    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let at = socket.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0; 4096];
+        while let Ok((n, from)) = socket.recv_from(&mut buf).await {
+            let (mut question, socket) = (buf[..n].to_vec(), socket.clone());
+            tokio::spawn(async move {
+                let a = question[n - 14] == 1;
+                if a {
+                    question[n - 14] = record;
+                }
+                let up = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                up.send_to(&question, server).await.unwrap();
+                let mut buf = [0; 4096];
+                let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(4), up.recv(&mut buf)).await else { return };
+                if let Some(answer) = if a { addresses_of(&buf[..n]) } else { Some(buf[..n].to_vec()) } {
+                    let _ = socket.send_to(&answer, from).await;
+                }
+            });
+        }
+    });
+    at
+}
+
+/// An answer's bytes as numbered A records; None: more than they take.
+fn addresses_of(message: &[u8]) -> Option<Vec<u8>> {
+    let (_, question, payload) = crate::soar::answer(message)?;
+    let name = &question[..question.len() - 4];
+    let first: Vec<u8> = (1..=223).filter(|b| ![10, 100, 127, 169, 172, 192, 198, 203].contains(b)).collect();
+    let turn: usize = name.to_ascii_lowercase().iter().map(|b| usize::from(*b)).sum();
+    let data = [&[u8::try_from(payload.len()).ok()?][..], &payload].concat();
+    let mut records: Vec<Vec<u8>> = data.chunks(3).enumerate().map(|(i, part)| {
+        let mut address = [first[(turn + i) % first.len()], 0, 0, 0];
+        address[1..1 + part.len()].copy_from_slice(part);
+        [&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4][..], &address].concat()
+    }).collect();
+    if message[7] == 0 {
+        records.clear();
+    }
+    records.sort_by_cached_key(|_| random_bytes(4));
+    Some([&message[..4], &[0, 1, 0, records.len() as u8, 0, 0, 0, 0], name, &[0, 1, 0, 1], &records.concat()].concat())
+}
+
+/// A filter before a resolver. `passes` says of each question, by its record (TXT 16, AAAA 28) and the time since this
+/// began, whether it goes by, and with None it is refused; beside it the records asked for.
+async fn filter(resolver: SocketAddr, passes: fn(u8, u128) -> Option<bool>) -> (SocketAddr, Arc<std::sync::Mutex<Vec<u8>>>) {
+    let (near, far) = (UdpSocket::bind("127.0.0.1:0").await.unwrap(), UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    far.connect(resolver).await.unwrap();
+    let (at, asked) = (near.local_addr().unwrap(), Arc::new(std::sync::Mutex::new(Vec::new())));
+    let all = asked.clone();
+    tokio::spawn(async move {
+        let (start, mut app, mut up, mut down) = (Instant::now(), at, [0; 4096], [0; 4096]);
+        loop {
+            tokio::select! {
+                Ok((n, from)) = near.recv_from(&mut up) => {
+                    app = from;
+                    // after it are the class and EDNS
+                    let record = up[n - 14];
+                    all.lock().unwrap().push(record);
+                    match passes(record, start.elapsed().as_millis()) {
+                        Some(true) => drop(far.send(&up[..n]).await),
+                        Some(false) => {}
+                        None => {
+                            (up[2], up[3]) = (0x81, 5);
+                            let _ = near.send_to(&up[..n], from).await;
+                        }
+                    }
+                }
+                Ok(n) = far.recv(&mut down) => drop(near.send_to(&down[..n], app).await),
+            }
+        }
+    });
+    (at, asked)
+}
+
+/// Soar through resolvers of one kind, each behind the same filter.
+#[derive(Clone, Copy)]
+struct Case {
+    what: &'static str,
+    kind: Kind,
+    passes: fn(u8, u128) -> Option<bool>,
+    /// how many such resolvers, and others beside them that let all by
+    such: usize,
+    others: usize,
+    /// the config's `jiyu_a`; then the server has numbered A records
+    word: &'static str,
+    /// the record it is to end on; 0: nothing gets through
+    ends: u8,
+}
+const CASE: Case = Case { what: "", kind: Kind { lost: 1, ..FINE }, passes: |_, _| Some(true), such: 1, others: 0, word: "", ends: 16 };
+
+impl Case {
+    async fn run(self, proxy: SocketAddr, site: SocketAddr) -> bool {
+        let (_server, at) = server("soar-server", &[], proxy).await;
+        let at = if self.word.is_empty() { at } else { numbering(at, 28).await };
+        let (way, asked) = filter(resolver(at, self.kind).await.0, self.passes).await;
+        let mut ways = vec![way];
+        for i in 1..self.such + self.others {
+            let way = resolver(at, self.kind).await.0;
+            ways.push(if i < self.such { filter(way, self.passes).await.0 } else { way });
+        }
+        let chain = chain(&tunnel("soar", &ways, json!({"jiyu_a": self.word}))).await;
+        let (start, mut io) = (Instant::now(), connection(&chain, site).await);
+        // for long enough that what comes in the middle is in the middle
+        let (mut first, mut times) = (None, 0);
+        let whole = tokio::spawn(async move {
+            tokio::time::timeout(Duration::from_secs(if self.ends == 0 { 12 } else { 50 }), async {
+                carry(&mut io, 1, 1).await;
+                first = Some(start.elapsed());
+                while start.elapsed() < Duration::from_secs(12) {
+                    carry(&mut io, 100_000, 1000).await;
+                    times += 1;
+                }
+            }).await.is_ok().then_some((first, times))
+        }).await.ok().flatten();
+        let asked = asked.lock().unwrap();
+        let count = |record| asked.iter().filter(|r| **r == record).count();
+        let last = &asked[asked.len().saturating_sub(10)..];
+        println!("{}: first answer, and times 100 KB: {whole:.1?}, questions for TXT {}, AAAA {}, A {}, the last {last:?}", self.what, count(16), count(28), count(1));
+        // a try of another one may be among the last
+        let right = if self.ends == 0 { whole.is_none() } else { whole.is_some() && last.iter().filter(|r| **r == self.ends).count() > 6 };
+        right && match self.word { "" => count(1) == 0, "only" => count(1) == asked.len(), _ => true }
+    }
+}
+
+/// Soar where a record is dropped without a word, from the start or in the middle, and where it only looks so: the network
+/// was gone for a while, or loses many. It ends on the record that is right there, and asks for A by the config's word alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "needs soar-server in target/servers"]
+async fn soar_where_a_record_is_dropped() {
+    let (proxy, site) = (socks("user", "pass").await, site().await);
+    let many = Kind { lost: 10, ..FINE };
+    let cases = [
+        Case { what: "all passes", ..CASE },
+        Case { what: "a fifth lost", kind: many, ..CASE },
+        Case { what: "TXT dropped", passes: |r, _| Some(r != 16), ends: 28, ..CASE },
+        Case { what: "TXT dropped, a fifth lost", kind: many, passes: |r, _| Some(r != 16), ends: 28, ..CASE },
+        Case { what: "TXT dropped after a second", passes: |r, t| Some(r != 16 || t < 1000), ends: 28, ..CASE },
+        Case { what: "TXT refused", passes: |r, _| (r != 16).then_some(true), ends: 28, ..CASE },
+        Case { what: "TXT dropped, AAAA after 4 s", passes: |r, t| Some((r == 28) == (t < 4000)), ..CASE },
+        Case { what: "nothing for 4 s", passes: |_, t| Some(!(1000..5000).contains(&t)), ..CASE },
+        Case { what: "4 s for an answer", kind: Kind { delay: 3900, ..FINE }, ..CASE },
+        Case { what: "TXT dropped by all three", passes: |r, _| Some(r != 16), such: 3, ends: 28, ..CASE },
+        Case { what: "TXT dropped by one of three", passes: |r, _| Some(r != 16), others: 2, ends: 28, ..CASE },
+        Case { what: "A passes alone, and no word of it", passes: |r, _| Some(r == 1), ends: 0, ..CASE },
+        Case { what: "fallback, all passes", word: "fallback", ..CASE },
+        Case { what: "fallback, TXT dropped", passes: |r, _| Some(r != 16), word: "fallback", ends: 28, ..CASE },
+        Case { what: "fallback, A passes alone", passes: |r, _| Some(r == 1), word: "fallback", ends: 1, ..CASE },
+        Case { what: "fallback, A alone after 2 s", passes: |r, t| Some(r == 1 || t < 2000), word: "fallback", ends: 1, ..CASE },
+        Case { what: "fallback, others refused", passes: |r, _| (r == 1).then_some(true), word: "fallback", ends: 1, ..CASE },
+        Case { what: "only A", word: "only", ends: 1, ..CASE },
+        Case { what: "only A, a fifth lost", kind: many, word: "only", ends: 1, ..CASE },
+    ];
+    // ONLY= some, by what is in their names
+    let only = std::env::var("ONLY").unwrap_or_default();
+    let runs = cases.into_iter().filter(|c| c.what.contains(&only)).map(|c| async move { (!c.run(proxy, site).await).then_some(c.what) });
+    let failed: Vec<_> = futures_util::future::join_all(runs).await.into_iter().flatten().collect();
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// How many questions a tunnel asks that nobody uses, ten seconds at a time, and a connection after that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "needs the tunnels' servers in target/servers"]
+async fn one_that_nobody_uses_is_quiet() {
+    let (proxy, site) = (socks("user", "pass").await, site().await);
+    let runs = ["dnstt", "noizdns", "vaydns", "slipstream", "soar"].map(|protocol| async move {
+        let (_server, at) = server(&format!("{protocol}-server"), &[], proxy).await;
+        let (way, asked) = resolver(at, FINE).await;
+        let chain = chain(&tunnel(protocol, &[way], json!({}))).await;
+        let mut io = connection(&chain, site).await;
+        carry(&mut io, 300_000, 1000).await;
+        drop(io);
+        // the download's own last ones, over a thousand a second
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut tens = Vec::new();
+        for _ in 0..4 {
+            let before = asked.load(Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            tens.push(asked.load(Ordering::Relaxed) - before);
+        }
+        let (start, before) = (Instant::now(), asked.load(Ordering::Relaxed));
+        // several at once, as a page's: none is lost to the tunnel that ended
+        let several = futures_util::future::join_all((0..5).map(|_| async { carry(&mut connection(&chain, site).await, 1000, 1000).await }));
+        let again = tokio::time::timeout(Duration::from_secs(20), several).await.is_ok();
+        println!("{protocol}: questions each ten seconds {tens:?}; then five connections: {again}, {:?}, {} questions", start.elapsed(), asked.load(Ordering::Relaxed) - before);
+        (!again || tens[3] > if protocol == "slipstream" { 3 } else { 0 } || tens[0] > 60).then_some(protocol)
+    });
+    let failed: Vec<_> = futures_util::future::join_all(runs).await.into_iter().flatten().collect();
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
 /// SlipNet's `_ssh` kinds: the server's end is an SSH server, and connections go through it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs the tunnels' servers in target/servers"]
@@ -551,16 +768,21 @@ async fn ssh_at_the_end() {
 
 /// MasterDnsVPN's own server, with a folder of its own for its config and key.
 async fn master(method: u64) -> (Process, SocketAddr, String) {
+    master_of("masterdns-server", method, "").await
+}
+
+/// One of that family, with more in its config.
+async fn master_of(program: &str, method: u64, more: &str) -> (Process, SocketAddr, String) {
     let port = free();
     let folder = std::env::temp_dir().join(format!("jiyu-master-{port}"));
     std::fs::create_dir_all(&folder).unwrap();
     // as long as the server wants it, for every method
     let key: String = random_bytes(16).iter().map(|b| format!("{b:02x}")).collect();
     std::fs::write(folder.join("encrypt_key.txt"), &key).unwrap();
-    let config = format!("DOMAIN = [\"m.example.com\", \"n.example.com\"]\nPROTOCOL_TYPE = \"SOCKS5\"\nUDP_HOST = \"127.0.0.1\"\nUDP_PORT = {port}\nDATA_ENCRYPTION_METHOD = {method}\nENCRYPTION_KEY_FILE = \"encrypt_key.txt\"\nLOG_LEVEL = \"INFO\"\n");
+    let config = format!("DOMAIN = [\"m.example.com\", \"n.example.com\"]\nPROTOCOL_TYPE = \"SOCKS5\"\nUDP_HOST = \"127.0.0.1\"\nUDP_PORT = {port}\nDATA_ENCRYPTION_METHOD = {method}\nENCRYPTION_KEY_FILE = \"encrypt_key.txt\"\nLOG_LEVEL = \"INFO\"\n{more}\n");
     std::fs::write(folder.join("server_config.toml"), config).unwrap();
     let log = std::fs::File::create(folder.join("log")).unwrap();
-    let process = Process(std::process::Command::new(servers() + "/masterdns-server").current_dir(&folder).stdout(log.try_clone().unwrap()).stderr(log).spawn().unwrap());
+    let process = Process(std::process::Command::new(format!("{}/{program}", servers())).current_dir(&folder).stdout(log.try_clone().unwrap()).stderr(log).spawn().unwrap());
     tokio::time::sleep(Duration::from_millis(500)).await;
     // the server may make the key its own way: what it says is the key
     let key = std::fs::read_to_string(folder.join("encrypt_key.txt")).unwrap().trim().to_string();
@@ -594,6 +816,57 @@ async fn masterdns_against_its_server() {
         }
     });
     futures_util::future::join_all(runs).await;
+}
+
+/// CottenDNS's own server by each of its formats, ciphers and records, and what its own clients alone have: error
+/// correction, and domains it tells of. In a network of its own, as MasterDNS's tests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "needs cottendns-server in target/servers"]
+async fn cottendns_against_its_server() {
+    let site = site().await;
+    let (lossy, plain) = (Kind { lost: 10, ..FINE }, json!({"engine": "cottendns"}));
+    let with = |more: Value| { let mut all = plain.clone(); all.as_object_mut().unwrap().extend(more.as_object().unwrap().clone()); all };
+    let fec = "FEC_DOWNLOAD_ENABLED = true\nFEC_BLOCK_SIZE = 4\nFEC_PARITY = 4";
+    let mut cases: Vec<(String, u64, Value, Kind, &str)> = (0..=5).map(|m| (format!("its own, method {m}"), m, plain.clone(), FINE, "")).collect();
+    cases.extend(["cname", "a", "aaaa", "null", "https"].map(|r| (format!("its own, by {r}"), 3, with(json!({"record": r})), FINE, "")));
+    cases.extend([
+        ("as MasterDNS, method 1".into(), 1, json!({}), FINE, ""),
+        ("as MasterDNS, method 5".into(), 5, json!({}), FINE, ""),
+        ("its own, a fifth lost".into(), 3, plain.clone(), lossy, "FEC_AUTO_ENABLED = false"),
+        ("its own, a fifth lost, corrected".into(), 3, plain.clone(), lossy, fec),
+        ("its own, CNAME without A records".into(), 3, with(json!({"record": "a"})), FINE, "A_RECORD_DATA_DELIVERY = false"),
+        ("its own, a spare domain".into(), 3, with(json!({"domain": "gone.example.com", "more_domains": "", "spare_domains": "m.example.com"})), FINE, ""),
+        ("its own, small questions, and domains told of".into(), 3, with(json!({"more_domains": ""})), FINE, "ADVERTISE_DOMAINS = [\"n.example.com\"]\nMAX_ALLOWED_CLIENT_UPLOAD_MTU = 50"),
+        ("its CottenMax".into(), 3, json!({"engine": "cottenmax"}), FINE, ""),
+        ("its CottenMax, TXT refused".into(), 3, json!({"engine": "cottenmax"}), Kind { word: "", ..FINE }, ""),
+    ]);
+    let only = std::env::var("ONLY").unwrap_or_default();
+    let told = &std::env::temp_dir().join("cottendns_domains.txt");
+    let _ = std::fs::remove_file(told);
+    let runs = cases.into_iter().filter(|c| c.0.contains(&only)).map(|(what, method, more, kind, config)| async move {
+        let (_server, at, key) = master_of("cottendns-server", method, config).await;
+        let mut ways = Vec::new();
+        for _ in 0..3 {
+            ways.push(resolver(at, kind).await.0);
+        }
+        if what.contains("refused") {
+            ways = vec![filter(ways[0], |r, _| (r != 16).then_some(true)).await.0];
+        }
+        let mut config = masters(&ways, &key, method, 1);
+        config.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let chain = chain(&config).await;
+        let start = Instant::now();
+        let mut io = connection(&chain, site).await;
+        let first = tokio::time::timeout(Duration::from_secs(45), carry(&mut io, 1, 1)).await.is_ok().then(|| start.elapsed());
+        let size = if what.contains("cname") || what.contains("CNAME") || what.ends_with("by a") { 40_000 } else { 150_000 };
+        match tokio::time::timeout(Duration::from_secs(40), carry(&mut io, size, 20_000)).await {
+            Ok(_) if what.contains("told") && !std::fs::read_to_string(told).is_ok_and(|t| t.ends_with(" n.example.com")) => { println!("{what}: not kept"); Some(what) }
+            Ok((down, up)) => { println!("{what}: first answer after {first:.1?}, {:.0} KB/s down, {:.0} up", down / 1e3, up / 1e3); None }
+            Err(_) => { println!("{what}: stuck, first answer {first:?}"); Some(what) }
+        }
+    });
+    let failed: Vec<_> = futures_util::future::join_all(runs).await.into_iter().flatten().collect();
+    assert!(failed.is_empty(), "{failed:?}");
 }
 
 /// Without a cipher the same bytes are always the same letters: those with the filter's word get through all the same.
@@ -660,8 +933,17 @@ async fn masterdns_beside_its_client() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs masterdns-server in target/servers"]
 async fn what_goes_wrong_with_masterdns() {
+    tokio::join!(goes_wrong("masterdns-server", json!({})), goes_wrong("cottendns-server", json!({"engine": "cottendns"})));
+}
+
+async fn goes_wrong(program: &str, more: Value) {
     let site = site().await;
-    let (first, at, key) = master(5).await;
+    let (first, at, key) = master_of(program, 5, "").await;
+    let masters = |ways: &[SocketAddr], key: &str, method: u64, copies: usize| {
+        let mut all = masters(ways, key, method, copies);
+        all.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        all
+    };
     let way = resolver(at, FINE).await.0;
     let live = chain(&masters(&[way], &key, 5, 1)).await;
     carry(&mut connection(&live, site).await, 1000, 1000).await;
@@ -701,7 +983,7 @@ async fn what_goes_wrong_with_masterdns() {
     // its server starts over, and knows nothing of the session
     drop(first);
     let folder = std::env::temp_dir().join(format!("jiyu-master-{}", at.port()));
-    let _second = Process(std::process::Command::new(servers() + "/masterdns-server").current_dir(folder).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap());
+    let _second = Process(std::process::Command::new(format!("{}/{program}", servers())).current_dir(folder).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap());
     let start = Instant::now();
     loop {
         let mut io = connection(&live, site).await;
