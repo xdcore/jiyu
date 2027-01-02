@@ -1872,6 +1872,9 @@ export component AppWindow inherits Window {
     in property <[PortTick]> cdn-ports;
     callback cdn-port-toggled(int, bool);
     in property <bool> cdn-scanning;
+    // the scan waits for the line, till cdn-go-on
+    in property <bool> cdn-waiting;
+    callback cdn-go-on();
     in property <float> cdn-progress;
     in property <string> cdn-note;
     in property <bool> cdn-failed;
@@ -3430,6 +3433,10 @@ export component AppWindow inherits Window {
                     if root.cdn-note != "": Note {
                         danger: root.cdn-failed;
                         text: root.cdn-note;
+                    }
+                    if root.cdn-waiting: Button {
+                        text: "Scan anyway";
+                        clicked => { root.cdn-go-on(); }
                     }
                     if root.android-ui && root.cdn-scanning: Note {
                         text: "It goes on with the screen off or another app open. Closing Jiyu ends it.";

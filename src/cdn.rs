@@ -7,8 +7,9 @@ use serde_json::Value;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 
 #[cfg(target_os = "android")]
 use crate::activity::{AppWindow, CdnRow, PortTick};
@@ -31,8 +32,9 @@ pub fn bind(ui: &AppWindow, settings: impl Fn() -> Result<Value, String> + 'stat
     });
     // dropped, the scan ends
     let running: Rc<RefCell<Option<oneshot::Sender<()>>>> = Default::default();
+    let force = Arc::<Notify>::default();
     ui.on_cdn_scan({
-        let (weak, running) = (ui.as_weak(), running.clone());
+        let (weak, running, force) = (ui.as_weak(), running.clone(), force.clone());
         move || {
             let ui = weak.unwrap();
             let ticked: Vec<u16> = PORTS.iter().zip(ports.iter()).filter(|p| p.1.on).map(|p| *p.0).collect();
@@ -49,10 +51,12 @@ pub fn bind(ui: &AppWindow, settings: impl Fn() -> Result<Value, String> + 'stat
             ui.set_cdn_progress(0.0);
             show(&ui, &[]);
             note(&ui, "Scanning…", false);
-            let (weak, cdn) = (weak.clone(), usize::try_from(ui.get_cdn_index() - 1).ok());
-            std::thread::spawn(move || run(&settings, &names(cdn), &ticked, stopped, &weak));
+            let (weak, force, cdn) = (weak.clone(), force.clone(), usize::try_from(ui.get_cdn_index() - 1).ok());
+            std::thread::spawn(move || run(&settings, &names(cdn), &ticked, &force, stopped, &weak));
         }
     });
+    // who waits hears it, and nobody later
+    ui.on_cdn_go_on(move || force.notify_waiters());
     ui.on_cdn_stop(move || drop(running.borrow_mut().take()));
     ui.on_cdn_list({
         let weak = ui.as_weak();
@@ -114,14 +118,17 @@ impl Count {
 }
 
 /// Scans until the end or the stop, on this thread: the page has what is found each second.
-fn run(settings: &Value, names: &[(usize, &str)], ports: &[u16], stopped: oneshot::Receiver<()>, weak: &slint::Weak<AppWindow>) {
+fn run(settings: &Value, names: &[(usize, &str)], ports: &[u16], force: &Notify, stopped: oneshot::Receiver<()>, weak: &slint::Weak<AppWindow>) {
     let (state, began) = (RefCell::new((Count::default(), Instant::now())), Instant::now());
     let tell = |event| {
         let (count, told) = &mut *state.borrow_mut();
         match event {
             Event::Site(one) => count.add(one),
-            Event::Waiting => {
-                let _ = weak.upgrade_in_event_loop(|ui| note(&ui, "Your line takes no new connections now: waiting until it does, then slower…", false));
+            Event::Waiting(waits) => {
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    ui.set_cdn_waiting(waits);
+                    note(&ui, if waits { "Your line seems to take no new connections: waiting until it does, then slower…" } else { "Scanning…" }, false);
+                });
                 return;
             }
         }
@@ -138,7 +145,10 @@ fn run(settings: &Value, names: &[(usize, &str)], ports: &[u16], stopped: onesho
         let part = looked as f32 / names.len() as f32;
         let _ = weak.upgrade_in_event_loop(move |ui| {
             ui.set_cdn_progress(part);
-            note(&ui, &text, false);
+            // why nothing moves stays there till it does
+            if !ui.get_cdn_waiting() {
+                note(&ui, &text, false);
+            }
             show(&ui, &found);
         });
     };
@@ -149,7 +159,7 @@ fn run(settings: &Value, names: &[(usize, &str)], ports: &[u16], stopped: onesho
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
         runtime.block_on(async {
             tokio::select! {
-                () = scan(names, ports, |name| addresses(servers.clone(), name), &ways.tcp, hello, tell) => Ok("Done"),
+                () = scan(names, ports, |name| addresses(servers.clone(), name), &ways.tcp, hello, force, tell) => Ok("Done"),
                 _ = stopped => Ok("Stopped"),
             }
         })
@@ -161,6 +171,7 @@ fn run(settings: &Value, names: &[(usize, &str)], ports: &[u16], stopped: onesho
     let text = end.map_or_else(|e| e, |how| format!("{how}. {}", count.says()));
     let _ = weak.upgrade_in_event_loop(move |ui| {
         ui.set_cdn_scanning(false);
+        ui.set_cdn_waiting(false);
         note(&ui, &text, failed);
         show(&ui, &count.found);
     });

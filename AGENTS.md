@@ -276,7 +276,8 @@ picked by `cfg` (`#[cfg_attr(windows, path = …)]`). A change to one side's fil
 - `cdn.rs`: the page's CDN scanner: on which addresses and ports the sites of `cdn/` (some 1,000 behind each of Cloudflare, Fastly and Akamai, each proven by its certificate
   from a free network, with no adult, betting or military ones) are reached. A router holds a TCP connection for minutes: at 25 a second the owner's took no new one after some
   500 to 2000, for 3 to 5 minutes, and only what was open went on, so a ping begun before shows nothing: judge it by new connections. So 12 a second, each ended by a reset, which a router forgets sooner; `lost` tells a full line from a
-  silent site, waits, asks again and goes slower. A filter's cut is quick and final; silence is asked twice. Test: `cdn::tests::live`, `N=`, `SKIP=`, `CDN=`.
+  silent site, waits, asks again and goes slower. It asks three addresses, those whose TLS was there first (`Proof`): the last that answered may be silent itself, as a filter that saw a
+  blocked name keeps its address so for minutes, and the scan stood still on a line that was fine till 1.9.0. Scan anyway (`force`) goes on all the same. A filter's cut is quick and final; silence is asked twice. Test: `cdn::tests::live`, `N=`, `SKIP=`, `CDN=`.
 - `resolvers.rs`: DNSTT's resolver scan and bank (`resolver_bank.txt` in the data folder). One socket, nothing kept of silent
   addresses; batches of 10 s with control questions, slower for good once those are lost. Never scan past 50 a second on the
   owner's network: 300 cut their internet. Its ranges `iran_ipv4.txt`, and `iran_resolvers.txt`, 60,000 known resolvers (Known resolvers on the page). Its test on the internet: `resolvers::tests::live`, `LIST=` a file.

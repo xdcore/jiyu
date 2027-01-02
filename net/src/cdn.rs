@@ -28,6 +28,8 @@ const LOOK: Duration = Duration::from_secs(5);
 const GONE: Duration = Duration::from_secs(600);
 /// What it is given then to forget more than the one connection it took
 const REST: Duration = Duration::from_secs(30);
+/// How many addresses are asked whether the line takes connections: one alone may be silent itself
+const WITNESSES: usize = 3;
 /// How often one is asked, where the line was full meanwhile; and how often where it was not and nothing came: one lost packet may be why
 const TRIES: usize = 4;
 const QUIET: usize = 2;
@@ -67,8 +69,8 @@ pub enum Outcome {
 pub enum Event {
     /// each name once
     Site(Outcome),
-    /// the line takes no new connection: it waits till it does
-    Waiting,
+    /// the line takes no new connection: it waits till it does, or till it is told to go on; and that this is over
+    Waiting(bool),
 }
 
 /// The sites behind one of `CDNS`, each with its place there; None: behind all, by turns.
@@ -110,18 +112,43 @@ struct Line {
     every: Duration,
     /// when it took connections again; what was asked before that is asked once more
     back: Instant,
+    /// the user said to go on: it is not judged till an address answers after that
+    forced: Option<Instant>,
 }
 
-/// Tries `ports` of every address that `find` has for each of `names`, and tells what each came to; dropped, it ends.
+/// What showed that the line takes connections: when the last one that did was begun, and the addresses, the last first. Those whose TLS
+/// was there too are the better ones, as a filter that saw a name it drops keeps its address silent for minutes.
+struct Proof {
+    begun: Instant,
+    good: Vec<SocketAddr>,
+    others: Vec<SocketAddr>,
+}
+
+impl Proof {
+    fn keep(list: &mut Vec<SocketAddr>, to: SocketAddr) {
+        list.retain(|known| known.ip() != to.ip());
+        list.insert(0, to);
+        list.truncate(WITNESSES);
+    }
+
+    fn witnesses(&self) -> Vec<SocketAddr> {
+        let mut all = self.good.clone();
+        all.extend(self.others.iter().filter(|other| self.good.iter().all(|good| good.ip() != other.ip())));
+        all.truncate(WITNESSES);
+        all
+    }
+}
+
+/// Tries `ports` of every address that `find` has for each of `names`, and tells what each came to; dropped, it ends. `force`: to go on,
+/// where it waits for the line.
 pub async fn scan<F: Future<Output = Vec<IpAddr>>>(
-    names: &[(usize, &str)], ports: &[u16], find: impl Fn(String) -> F, dial: &Dial, hello: &'static crate::tls::Hello, told: impl Fn(Event),
+    names: &[(usize, &str)], ports: &[u16], find: impl Fn(String) -> F, dial: &Dial, hello: &'static crate::tls::Hello, force: &tokio::sync::Notify, told: impl Fn(Event),
 ) {
     let now = Instant::now();
-    let (line, shaking) = (&tokio::sync::Mutex::new(Line { next: now, every: PACE, back: now }), &tokio::sync::Semaphore::new(SHAKING));
+    let (line, shaking) = (&tokio::sync::Mutex::new(Line { next: now, every: PACE, back: now, forced: None }), &tokio::sync::Semaphore::new(SHAKING));
     // whoever waits for a turn does so here, so that one that looks at the line comes before all of them
     let queue = &tokio::sync::Mutex::new(());
-    // the last address that took a connection, and when that one was begun
-    let proof: &Mutex<(Instant, Option<SocketAddr>)> = &Mutex::new((now, None));
+    let proof = &Mutex::new(Proof { begun: now, good: vec![], others: vec![] });
     // how often in a row each was silent: many sites share an address, and two times are enough of it
     let silent: &Mutex<HashMap<SocketAddr, u8>> = &Default::default();
     // of each CDN's port the addresses in a row without it, None once one had it
@@ -133,7 +160,8 @@ pub async fn scan<F: Future<Output = Vec<IpAddr>>>(
         // reset at its end, a router forgets it in seconds
         crate::spoof::ends_at_once(&tcp);
         let mut proof = proof.lock().unwrap();
-        *proof = (proof.0.max(began), Some(to));
+        proof.begun = proof.begun.max(began);
+        Proof::keep(&mut proof.others, to);
         Some(tcp)
     };
     // whether the line, and not the one that was asked, is why there was no answer since `began`: then once it takes connections again
@@ -142,24 +170,44 @@ pub async fn scan<F: Future<Output = Vec<IpAddr>>>(
         if line.back > began {
             return true;
         }
-        let (proven, known) = *proof.lock().unwrap();
-        let Some(known) = known.filter(|_| proven < began) else { return false };
-        let looked = Instant::now();
-        if connect(known).await.is_some() || connect(known).await.is_some() {
+        let (proven, known) = { let proof = proof.lock().unwrap(); (proof.begun, proof.witnesses()) };
+        if proven >= began || known.is_empty() || line.forced.is_some_and(|forced| proven < forced) {
             return false;
         }
-        told(Event::Waiting);
-        // one that was on its way may prove it too
-        while proof.lock().unwrap().0 < looked {
-            if looked.elapsed() > GONE {
+        let looked = Instant::now();
+        for _ in 0..2 {
+            if stream::iter(&known).map(|&to| connect(to)).buffer_unordered(WITNESSES).any(|tcp| future::ready(tcp.is_some())).await {
                 return false;
             }
-            sleep(LOOK).await;
-            connect(known).await;
         }
-        sleep(REST).await;
-        (line.back, line.every) = (Instant::now(), (line.every * 3 / 2).min(SLOWEST));
-        true
+        told(Event::Waiting(true));
+        let takes_again = async {
+            let mut next = known.iter().cycle();
+            // one that was on its way may prove it too
+            while proof.lock().unwrap().begun < looked {
+                if looked.elapsed() > GONE {
+                    return false;
+                }
+                sleep(LOOK).await;
+                connect(*next.next().expect("one at least")).await;
+            }
+            sleep(REST).await;
+            true
+        };
+        let again = tokio::select! {
+            () = force.notified() => {
+                (line.back, line.forced) = (Instant::now(), Some(Instant::now()));
+                true
+            }
+            again = takes_again => {
+                if again {
+                    (line.back, line.every) = (Instant::now(), (line.every * 3 / 2).min(SLOWEST));
+                }
+                again
+            }
+        };
+        told(Event::Waiting(false));
+        again
     };
     let turn = async || {
         let _first = queue.lock().await;
@@ -197,7 +245,10 @@ pub async fn scan<F: Future<Output = Vec<IpAddr>>>(
             let shaken = timeout(SHAKE, crate::tls::connect(tcp, name, hello)).await;
             drop(turn);
             match shaken {
-                Ok(Ok(_)) => return Port::Open(to.port(), connected + began.elapsed()),
+                Ok(Ok(_)) => {
+                    Proof::keep(&mut proof.lock().unwrap().good, to);
+                    return Port::Open(to.port(), connected + began.elapsed());
+                }
                 // a filter's own answer, and quick
                 Ok(Err(_)) => return Port::Cut,
                 Err(_) => if !lost(began).await {
@@ -306,7 +357,7 @@ mod tests {
         let silent: Vec<String> = (0..20).map(|i| format!("silent{i}.test")).collect();
         let names: Vec<_> = ["a.test", "other.test", "gone.test"].into_iter().chain(silent.iter().map(String::as_str)).map(|name| (0, name)).collect();
         let told = RefCell::new(vec![]);
-        scan(&names, &[443, 2053, 8443], find, &dial, crate::tls::hello(""), |one| told.borrow_mut().push(one)).await;
+        scan(&names, &[443, 2053, 8443], find, &dial, crate::tls::hello(""), &Default::default(), |one| told.borrow_mut().push(one)).await;
         let (mut found, mut others) = (vec![], [0; 3]);
         for one in told.into_inner() {
             match one {
@@ -314,7 +365,7 @@ mod tests {
                 Event::Site(Outcome::Cut) => others[0] += 1,
                 Event::Site(Outcome::Silent) => others[1] += 1,
                 Event::Site(Outcome::NoAddress) => others[2] += 1,
-                Event::Waiting => panic!("the line is there"),
+                Event::Waiting(_) => panic!("the line is there"),
             }
         }
         // other.test is answered with a.test's certificate
@@ -350,7 +401,7 @@ mod tests {
         let next = AtomicUsize::new(0);
         let find = async |name: String| vec![IpAddr::from([5 + (next.fetch_add(1, SeqCst) % 2) as u8, 1, 1, name.trim_end_matches(".test").parse().unwrap()])];
         let ends = Cell::new(0);
-        scan(&all, &[443, 2053], find, &dial, crate::tls::hello(""), |one| ends.set(ends.get() + usize::from(one == Event::Site(Outcome::Cut)))).await;
+        scan(&all, &[443, 2053], find, &dial, crate::tls::hello(""), &Default::default(), |one| ends.set(ends.get() + usize::from(one == Event::Site(Outcome::Cut)))).await;
         let dialled = dialled.lock().unwrap();
         // and the looks at the line, where nothing else had proven it
         assert!(ends.get() == 400 && dialled[&(5, 2053)] >= 200, "{ends:?} {dialled:?}");
@@ -390,13 +441,87 @@ mod tests {
             vec![IpAddr::from([5, 5, (n >> 8) as u8, n as u8])]
         };
         let (cut, waited) = (Cell::new(0), Cell::new(0));
-        scan(&all, &[443, 2053], find, &dial, crate::tls::hello(""), |one| match one {
+        scan(&all, &[443, 2053], find, &dial, crate::tls::hello(""), &Default::default(), |one| match one {
             Event::Site(Outcome::Cut) => cut.set(cut.get() + 1),
             Event::Site(other) => panic!("{other:?}"),
-            Event::Waiting => waited.set(waited.get() + 1),
+            Event::Waiting(waits) => waited.set(waited.get() + usize::from(waits)),
         }).await;
         assert_eq!(cut.get(), 1000);
         assert!((1..=8).contains(&waited.get()), "{waited:?}");
+    }
+
+    /// A filter that has seen a name it drops keeps that address silent for minutes. Many silent sites after it are no full line.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_witness_is_no_full_line() {
+        let asked: Arc<Mutex<HashMap<IpAddr, u32>>> = Default::default();
+        let dial: Dial = Arc::new(move |to| {
+            let times = { let mut asked = asked.lock().unwrap(); let n = asked.entry(to.ip()).or_default(); *n += 1; *n };
+            Box::pin(async move {
+                let IpAddr::V4(ip) = to.ip() else { unreachable!() };
+                // 6.0.0.0/8 never answers; of 5.0.0.0/8 each other one does once
+                if ip.octets()[0] == 6 || ip.octets()[3] % 2 == 1 && times > 1 {
+                    sleep(Duration::from_secs(60)).await;
+                }
+                let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+                crate::mhr::plain_dial()(listener.local_addr()?).await
+            })
+        });
+        // the last that answers before the silent ones is of those that do once
+        let all: Vec<String> = (0..220).map(|i| format!("{i}.test")).collect();
+        let all: Vec<(usize, &str)> = all.iter().map(|name| (0, name.as_str())).collect();
+        let find = async |name: String| {
+            let n: u8 = name.trim_end_matches(".test").parse().unwrap();
+            vec![IpAddr::from([if (10..210).contains(&n) { 6 } else { 5 }, 1, 1, n])]
+        };
+        let ends = RefCell::new([0; 2]);
+        scan(&all, &[443], find, &dial, crate::tls::hello(""), &Default::default(), |one| match one {
+            Event::Site(Outcome::Cut) => ends.borrow_mut()[0] += 1,
+            Event::Site(Outcome::Silent) => ends.borrow_mut()[1] += 1,
+            other => panic!("{other:?}"),
+        }).await;
+        assert_eq!(ends.into_inner(), [20, 200]);
+    }
+
+    /// The line takes ten connections and then none, ever: told to go on, the scan does, and does not wait again.
+    #[tokio::test(start_paused = true)]
+    async fn told_to_go_on_it_does() {
+        let taken = Arc::new(AtomicUsize::new(0));
+        let dial: Dial = Arc::new(move |_| {
+            let full = taken.fetch_add(1, SeqCst) >= 10;
+            Box::pin(async move {
+                if full {
+                    sleep(Duration::from_secs(60)).await;
+                }
+                let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+                crate::mhr::plain_dial()(listener.local_addr()?).await
+            })
+        });
+        let all: Vec<String> = (0..200).map(|i| format!("{i}.test")).collect();
+        let all: Vec<(usize, &str)> = all.iter().map(|name| (0, name.as_str())).collect();
+        let find = async |name: String| vec![IpAddr::from([5, 1, 1, name.trim_end_matches(".test").parse().unwrap()])];
+        let (force, seen, began) = (tokio::sync::Notify::new(), RefCell::new((0, vec![])), Instant::now());
+        scan(&all, &[443], find, &dial, crate::tls::hello(""), &force, |one| match one {
+            Event::Site(_) => seen.borrow_mut().0 += 1,
+            Event::Waiting(waits) => {
+                seen.borrow_mut().1.push(waits);
+                if waits { force.notify_one() }
+            }
+        }).await;
+        assert_eq!(seen.into_inner(), (200, vec![true, false]));
+        assert!(began.elapsed() < GONE, "{:?}", began.elapsed());
+    }
+
+    #[test]
+    fn who_is_asked_about_the_line() {
+        let at = |ip: u8, port| SocketAddr::from(([5, 1, 1, ip], port));
+        let mut proof = Proof { begun: Instant::now(), good: vec![], others: vec![] };
+        for ip in 1..=5 {
+            Proof::keep(&mut proof.others, at(ip, 443));
+        }
+        Proof::keep(&mut proof.others, at(5, 8443));
+        assert_eq!(proof.witnesses(), [at(5, 8443), at(4, 443), at(3, 443)], "the last, each address once");
+        Proof::keep(&mut proof.good, at(4, 2053));
+        assert_eq!(proof.witnesses(), [at(4, 2053), at(5, 8443), at(3, 443)], "those with TLS first");
     }
 
     /// From this network, past a VPN that runs: `CDN=` 0 to 2, `N=` how many of its sites after the first `SKIP=`, `DNS=` a server.
@@ -409,15 +534,15 @@ mod tests {
         let dns = std::env::var("DNS").unwrap_or("local".into());
         let servers = Client::both(&serde_json::json!({"direct-dns-address": dns, "remote-dns-address": "tcp://8.8.8.8"}), &ways).unwrap();
         let (began, seen) = (Instant::now(), RefCell::new(([0; 5], HashMap::<u16, usize>::new())));
-        scan(&names[..number("N").unwrap_or(60).min(names.len())], &PORTS, |name| addresses(servers.clone(), name), &ways.tcp, crate::tls::hello(""), |one| {
+        scan(&names[..number("N").unwrap_or(60).min(names.len())], &PORTS, |name| addresses(servers.clone(), name), &ways.tcp, crate::tls::hello(""), &Default::default(), |one| {
             let (count, by_port) = &mut *seen.borrow_mut();
-            count[match &one { Event::Site(Outcome::Reached(_)) => 0, Event::Site(Outcome::Cut) => 1, Event::Site(Outcome::Silent) => 2, Event::Site(Outcome::NoAddress) => 3, Event::Waiting => 4 }] += 1;
+            count[match &one { Event::Site(Outcome::Reached(_)) => 0, Event::Site(Outcome::Cut) => 1, Event::Site(Outcome::Silent) => 2, Event::Site(Outcome::NoAddress) => 3, Event::Waiting(_) => 4 }] += 1;
             match one {
                 Event::Site(Outcome::Reached(found)) => for f in found {
                     println!("{} {} {:?} {} ms", f.name, f.ip, f.ports, f.took.as_millis());
                     f.ports.iter().for_each(|&p| *by_port.entry(p).or_default() += 1);
                 },
-                Event::Waiting => println!("waiting, after {:?}", began.elapsed()),
+                Event::Waiting(waits) => println!("waiting: {waits}, after {:?}", began.elapsed()),
                 _ => {}
             }
         }).await;
